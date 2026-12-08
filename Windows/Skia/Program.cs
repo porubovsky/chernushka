@@ -108,6 +108,7 @@ sealed partial class WorkspaceWindow : Window
     private readonly Dictionary<Guid, List<Control>> turns = new();
     private readonly Dictionary<Engine, string> keys = new();
     private Engine? lastEngine;
+    private bool changingProvider;
     private string? session;
     private string? reference;
     private string? promptOverride;
@@ -121,7 +122,7 @@ sealed partial class WorkspaceWindow : Window
     private Action<bool>? updateViewControls;
     private string sidebarPage = "projects";
     private Engine Engine => (Engine)provider.SelectedItem!;
-    private bool UsesAccount => !image && Engine.SupportsAccount && account.IsChecked == true;
+    private bool UsesAccount => !image && UsesCliAccount(Engine);
     private (string, string, string) SessionKey => (Engine.Name, settings.Folder.ToUpperInvariant(), session ?? "");
 
     public WorkspaceWindow(Settings settings)
@@ -290,7 +291,7 @@ sealed partial class WorkspaceWindow : Window
         profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; promptOverride = null; };
         request.TextChanged += (_, _) => promptOverride = null;
         scope.TextChanged += (_, _) => promptOverride = null;
-        history.SelectionChanged += (_, _) =>
+        history.SelectionChanged += async (_, _) =>
         {
             if (updatingHistory || running is not null) return;
             session = (history.SelectedItem as SavedSession)?.Id;
@@ -310,11 +311,13 @@ sealed partial class WorkspaceWindow : Window
             lastPrompt = null;
             repeat.IsEnabled = false;
             ShowConversation();
+            if (Engine.Gemini && session is { } id && !turns.ContainsKey(chatId))
+                await LoadImportedGemini(chatId, settings.Folder, id);
         };
         foreach (var item in new[] { allCommands, allFolders, outsideSandbox, account, web })
             item.IsCheckedChanged += (_, _) => SaveAccess();
         send.Click += async (_, _) => await Run();
-        stop.Click += (_, _) => running?.Cancel();
+        stop.Click += (_, _) => { stopRequested = true; running?.Cancel(); };
         repeat.Click += async (_, _) => await Run(lastPrompt);
         Closing += (_, _) => running?.Cancel();
         ActualThemeVariantChanged += (_, _) => RefreshPalette();
@@ -358,8 +361,12 @@ sealed partial class WorkspaceWindow : Window
 
     private void SaveAccess()
     {
-        settings = settings with { AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
-            OutsideSandbox = outsideSandbox.IsChecked == true, UseCliAccount = account.IsChecked == true, AllowWeb = web.IsChecked == true };
+        if (changingProvider) return;
+        var accountModes = new Dictionary<string, bool>(settings.AccountModes ?? []);
+        if (!image && provider.SelectedItem is Engine current && current.SupportsAccount)
+            accountModes[current.Name] = account.IsChecked == true;
+        settings = settings with { AccountModes = accountModes, AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
+            OutsideSandbox = outsideSandbox.IsChecked == true, AllowWeb = web.IsChecked == true };
         key.IsVisible = !UsesAccount;
         Save();
     }
@@ -380,12 +387,27 @@ sealed partial class WorkspaceWindow : Window
                 Action(T("Открыть папку…", "Open folder…"), ChooseFolder), recent, history]);
             if (Engine.Codex && !image)
                 items.Children.Add(Action(T("Импортировать из Codex", "Import from Codex"), ImportCodex));
+            if (Engine.Gemini && !image)
+                items.Children.Add(Action(T("Импортировать из Antigravity", "Import from Antigravity"), ImportGemini));
+            if (!image)
+            {
+                items.Children.Add(Action(T("Скрыть разговор", "Hide conversation"), HideConversation));
+                if (settings.HiddenSessions is { Length: > 0 })
+                    items.Children.Add(Action(T("Вернуть скрытые", "Restore hidden"), () =>
+                    {
+                        settings = settings with { HiddenSessions = [] };
+                        Save();
+                        RefreshHistory();
+                        RefreshSidebar();
+                    }));
+            }
         }
         else
         {
-            items.Children.AddRange([Heading(T("Модель и подключение", "Model and connection")), provider, model, effort, key,
+            items.Children.AddRange([Heading(T("Подключение", "Connection")), provider, Action(T("Настройки подключения…", "Connection settings…"), ConnectionSettings),
+                Heading(T("Запуск", "Run settings")), model, effort,
                 Action(T("Загрузить модели Antigravity", "Load Antigravity models"), LoadModels),
-                account, Action(T("Сохранить ключ", "Save key"), SaveKey), plan,
+                plan, TimeoutPicker(),
                 Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox, web]);
         }
         // Controls move between cards when the sidebar changes.
@@ -397,6 +419,9 @@ sealed partial class WorkspaceWindow : Window
     private void ChangeProvider()
     {
         if (provider.SelectedItem is not Engine selected) return;
+        changingProvider = true;
+        account.IsChecked = UsesCliAccount(selected);
+        changingProvider = false;
         if (lastEngine is { } previous) keys[previous] = key.Text ?? "";
         lastEngine = selected;
         model.ItemsSource = selected.Gemini && modelCatalog.Count > 0
@@ -494,7 +519,8 @@ sealed partial class WorkspaceWindow : Window
         {
             history.IsVisible = !image;
             var available = (settings.Sessions ?? []).Where(item => item.Engine == selected.Name &&
-                string.Equals(item.Folder, settings.Folder, StringComparison.OrdinalIgnoreCase)).ToArray();
+                string.Equals(item.Folder, settings.Folder, StringComparison.OrdinalIgnoreCase) &&
+                !(settings.HiddenSessions ?? []).Contains(item.Id)).ToArray();
             history.ItemsSource = new object[] { T("Новый разговор", "New conversation") }.Concat(available);
             history.SelectedIndex = session is null ? 0 : Math.Max(0, 1 + Array.FindIndex(available, item => item.Id == session));
         }
@@ -615,6 +641,9 @@ sealed partial class WorkspaceWindow : Window
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""), plan.IsChecked == true,
             settings, payload, false, new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
         using var cancellation = new CancellationTokenSource();
+        if (settings.TimeoutSeconds is >= 30 and <= 900)
+            cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
+        stopRequested = false;
         running = cancellation;
         lastPrompt = text;
         send.IsVisible = false;
@@ -732,7 +761,7 @@ sealed partial class WorkspaceWindow : Window
             }
             if (!cancellation.IsCancellationRequested) status.Text = T("Готово", "Done");
         }
-        catch (OperationCanceledException) { status.Text = T("Остановлено", "Stopped"); }
+        catch (OperationCanceledException) { status.Text = stopRequested ? T("Остановлено", "Stopped") : T("Время задачи истекло", "Task time limit reached"); }
         catch (Exception error) { status.Text = T("Ошибка", "Error"); message.Text = Redact(error.Message); }
         finally
         {

@@ -4,12 +4,16 @@ using Avalonia.Styling;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
+using System.Globalization;
 using static L10n;
 
 sealed partial class WorkspaceWindow
 {
     private readonly ToggleSwitch automatic = new();
-    private sealed record ModelChoice(Engine Provider, string Id, string Label)
+    private ModelChoice[] routerCatalog = [];
+    private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null)
     {
         public override string ToString() => $"{Provider.Name} · {Label}";
     }
@@ -17,7 +21,7 @@ sealed partial class WorkspaceWindow
     private string? Credential(Engine engine)
     {
         if (engine == Engine) return UsesAccount ? "" : Present(key.Text);
-        if (engine.SupportsAccount && settings.UseCliAccount) return engine.Find() is not null ? "" : null;
+        if (UsesCliAccount(engine)) return engine.Find() is not null ? "" : null;
         if (keys.TryGetValue(engine, out var cached)) return Present(cached);
         try
         {
@@ -35,6 +39,7 @@ sealed partial class WorkspaceWindow
         return Engine.All.Where(engine => Credential(engine) is not null).SelectMany(engine =>
         {
             IEnumerable<ModelChoice> options = engine.Models.Select(id => new ModelChoice(engine, id, id));
+            if (engine.Router) options = routerCatalog.Concat(options);
             if (engine.Gemini)
                 options = options.Concat(modelCatalog.Select(entry =>
                     new ModelChoice(engine, entry.Value, $"{entry.Key.Item1} · {entry.Key.Item2}")));
@@ -62,6 +67,11 @@ sealed partial class WorkspaceWindow
         bool easy = PrefersEconomy(prompt, profile.SelectedIndex == 1);
         var candidates = AvailableModels().Where(option => option.Id.Length > 0 &&
             (easy ? Economy(option) : !Economy(option))).ToArray();
+        if (easy)
+        {
+            var priced = candidates.Where(option => option.Price is not null).MinBy(option => option.Price);
+            if (priced is not null) return priced;
+        }
         return candidates.FirstOrDefault(option => option.Provider == Engine) ?? candidates.FirstOrDefault();
     }
 
@@ -80,10 +90,19 @@ sealed partial class WorkspaceWindow
         var search = new TextBox { PlaceholderText = T("Название модели или провайдера", "Model or provider name") };
         var list = new ListBox { ItemsSource = choices, MinHeight = 250, MaxHeight = 420, SelectedIndex = 0 };
         var dialog = Dialog(T("Выбрать модель", "Choose model"), 510);
-        search.TextChanged += (_, _) =>
+        void Filter()
         {
             list.ItemsSource = choices.Where(option => option.ToString().Contains(search.Text ?? "", StringComparison.OrdinalIgnoreCase)).ToArray();
             list.SelectedIndex = 0;
+        }
+        search.TextChanged += (_, _) => Filter();
+        dialog.Opened += async (_, _) =>
+        {
+            if (routerCatalog.Length == 0 && Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
+            {
+                await RefreshOpenRouter();
+                if (dialog.IsVisible) { choices = AvailableModels(); Filter(); }
+            }
         };
         void Choose()
         {
@@ -99,6 +118,38 @@ sealed partial class WorkspaceWindow
             Children = { search, list, Action(T("Выбрать", "Choose"), Choose) }
         };
         await dialog.ShowDialog(this);
+    }
+
+    private async Task RefreshOpenRouter()
+    {
+        var router = Engine.All.First(engine => engine.Router);
+        try
+        {
+            await using var response = await publicCatalogClient.GetStreamAsync("https://openrouter.ai/api/v1/models");
+            using var json = await JsonDocument.ParseAsync(response);
+            var results = new List<ModelChoice>();
+            foreach (var item in json.RootElement.GetProperty("data").EnumerateArray())
+            {
+                var id = item.GetProperty("id").GetString();
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                double? price = null;
+                if (item.TryGetProperty("pricing", out var pricing) &&
+                    Price(pricing, "prompt", out var input) && Price(pricing, "completion", out var output))
+                    price = input * 1000 + output * 300;
+                results.Add(new ModelChoice(router, id, id, price));
+            }
+            routerCatalog = results.ToArray();
+        }
+        catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException or
+            InvalidOperationException or KeyNotFoundException or IOException) { }
+
+        static bool Price(JsonElement pricing, string field, out double amount)
+        {
+            amount = 0;
+            return pricing.ValueKind == JsonValueKind.Object && pricing.TryGetProperty(field, out var value) &&
+                double.TryParse(value.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out amount) &&
+                amount >= 0 && double.IsFinite(amount);
+        }
     }
 
     private async Task ConfigureRouting()
