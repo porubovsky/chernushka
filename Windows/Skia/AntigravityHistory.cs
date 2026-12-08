@@ -35,7 +35,7 @@ static class AntigravityHistory
             SELECT substr(user_body,1,2000), substr(agent_body,1,5000)
             FROM conversations_fts WHERE conversation_id = '{parsed:D}'
             ORDER BY CAST(chunk_index AS INTEGER) DESC LIMIT 5
-            """, 2).Reverse()
+            """, 2).AsEnumerable().Reverse()
             .Select(row => new LocalTurn(folder, Engine.All.First(item => item.Gemini).Name, "", id, row[0], row[1], "")).ToArray();
     }
 
