@@ -157,6 +157,15 @@ struct SavedSession: Codable, Equatable {
     }
 }
 
+struct FileChange: Identifiable {
+    enum State { case proposed, applied, rejected }
+    let id: String
+    let path: String
+    let changedLines: Int?
+    var state: State = .proposed
+    var reason: String?
+}
+
 @MainActor
 final class Runner: ObservableObject {
     @Published var working = false
@@ -187,6 +196,7 @@ final class Runner: ObservableObject {
         activity.append(ActivityEntry(elapsed: max(0, Int(Date().timeIntervalSince(start))), message: message))
     }
     @Published var response = ""
+    @Published private(set) var fileChanges: [FileChange] = []
     @Published private(set) var thinking = ""
     @Published var diagnostics = ""
     @Published var usage: Usage?
@@ -203,6 +213,7 @@ final class Runner: ObservableObject {
     private var stopMessage: String?
 
     func clearResult(preserveModels: Bool = false) {
+        fileChanges = []
         pricingJob?.cancel()
         status = tr("Готово к запуску", "Ready")
         response = ""
@@ -353,6 +364,7 @@ final class Runner: ObservableObject {
 
     private func run(_ task: Process, engine: Engine, key: String, prompt: String?, timeout: Int?,
                      model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil) {
+        if prompt != nil { fileChanges = [] }
         let installing = installerCompletion != nil
         let output = Pipe()
         let input = Pipe()
@@ -427,6 +439,37 @@ final class Runner: ObservableObject {
             var codexCompleted = false
             var codexError: String?
             var sawTool = false
+            var edits: [FileChange] = []
+
+            func publishEdits() {
+                let snapshot = edits
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.process === task else { return }
+                    self.fileChanges = snapshot
+                }
+            }
+
+            func trackEdit(id: String, tool: String, input: [String: Any]) {
+                guard ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(tool),
+                      let path = input["file_path"] as? String ?? input["notebook_path"] as? String,
+                      !path.isEmpty, edits.count < 100, !edits.contains(where: { $0.id == id }) else { return }
+                let resolved = URL(fileURLWithPath: path, relativeTo: task.currentDirectoryURL)
+                    .standardizedFileURL.path
+                let lines = (input["old_string"] as? String).flatMap { old in
+                    (input["new_string"] as? String).map { new in
+                        max(old.split(separator: "\n").count, new.split(separator: "\n").count)
+                    }
+                }
+                edits.append(FileChange(id: id, path: redact(resolved), changedLines: lines))
+                publishEdits()
+            }
+
+            func finishEdit(id: String, rejected: Bool, reason: String?) {
+                guard let offset = edits.firstIndex(where: { $0.id == id }) else { return }
+                edits[offset].state = rejected ? .rejected : .applied
+                edits[offset].reason = reason.map { String(redact($0).prefix(500)) }
+                publishEdits()
+            }
             var reportedModel: String?
             var sessionID = resumedSessionID
             var phase: String?
@@ -527,6 +570,11 @@ final class Runner: ObservableObject {
                     if type == "result" {
                         if let denials = object["permission_denials"] as? [[String: Any]], !denials.isEmpty {
                             sawTool = true
+                            for denial in denials {
+                                guard let id = denial["tool_use_id"] as? String else { continue }
+                                trackEdit(id: id, tool: denial["tool_name"] as? String ?? "", input: denial["tool_input"] as? [String: Any] ?? [:])
+                                finishEdit(id: id, rejected: true, reason: tr("Инструменту отказано в записи.", "The tool was denied write access."))
+                            }
                             let tools = Set(denials.compactMap { $0["tool_name"] as? String }).sorted().joined(separator: ", ")
                             note(tr("Claude Code отклонил инструменты: ", "Claude Code denied tools: ") + tools
                                 + tr(". Проверь режим «Правки файлов», выбранную папку и правила Claude Code.",
@@ -539,8 +587,22 @@ final class Runner: ObservableObject {
                         }
                     }
                     if type == "system", object["subtype"] as? String == "init" { report(tr("Сессия запущена…", "Session started…")) }
+                    if type == "user", let message = object["message"] as? [String: Any],
+                       let blocks = message["content"] as? [[String: Any]] {
+                        for block in blocks where block["type"] as? String == "tool_result" {
+                            guard let id = block["tool_use_id"] as? String else { continue }
+                            let rejected = block["is_error"] as? Bool == true
+                            let reason = block["content"] as? String
+                                ?? (block["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: " ")
+                            finishEdit(id: id, rejected: rejected, reason: rejected ? reason : nil)
+                        }
+                    }
                     if type == "assistant", let message = object["message"] as? [String: Any],
                        let blocks = message["content"] as? [[String: Any]] {
+                        for block in blocks where block["type"] as? String == "tool_use" {
+                            guard let id = block["id"] as? String, let name = block["name"] as? String else { continue }
+                            trackEdit(id: id, tool: name, input: block["input"] as? [String: Any] ?? [:])
+                        }
                         let tool = blocks.first { $0["type"] as? String == "tool_use" }
                         if tool != nil { sawTool = true }
                         let activity = tool?["name"] as? String ?? blocks.first?["type"] as? String ?? ""
@@ -575,6 +637,7 @@ final class Runner: ObservableObject {
                 .compactMap { $0 }.filter { !$0.isEmpty }.map(redact) + notes
             let collected = catalog
             let hadToolActivity = sawTool
+            let confirmedEdits = edits
             let completedID = sessionID
             let completedModel = model.isEmpty ? (reportedModel ?? "") : model
             let finalThinking = reasoning
@@ -606,6 +669,7 @@ final class Runner: ObservableObject {
                             : tr("Каталог не получен. Можно ввести модель вручную.", "Could not load the catalog. Enter the model manually.")
                     }
                 } else {
+                    self.fileChanges = confirmedEdits
                     self.response = answer
                     self.thinking = finalThinking
                     self.lastDuration = max(0, Int(Date().timeIntervalSince(start)))
@@ -642,6 +706,9 @@ final class Runner: ObservableObject {
                             }
                             self.status = code == 0 && valid ? tr("Завершено", "Done") : tr("CLI завершился без успешного результата (код \(code)).", "CLI exited without a successful result (code \(code)).")
                         }
+                    }
+                    if self.stopMessage == nil, confirmedEdits.contains(where: { $0.state == .rejected }) {
+                        self.status = tr("Изменение не применено", "Change not applied")
                     }
                     self.recordActivity(self.status, since: start)
                     if let prompt, let directory = task.currentDirectoryURL {

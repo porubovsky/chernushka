@@ -556,7 +556,7 @@ struct Panel: View {
         editedPrompt = nil
     }
 
-    private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil) {
+    private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil, scopedRetry: Bool = false) {
         if routed == nil && prompt != nil { usedFallback = false; fallbackNotice = nil }
         if ideMode, !imageMode, automaticModel, routed == nil, let prompt,
            selectedSessionID.isEmpty, let candidate = localModel(for: editedPrompt ?? request) {
@@ -605,8 +605,8 @@ struct Panel: View {
             return
         }
         let commands = allowAll ? ["*"] : (useCommands ? (activeCommands ?? []) : [])
-        let allFolders = !usedFallback && prompt != nil && selectedMode != "plan" && allFoldersEnabled
-        let outsideSandbox = !usedFallback && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
+        let allFolders = !scopedRetry && !usedFallback && prompt != nil && selectedMode != "plan" && allFoldersEnabled
+        let outsideSandbox = !scopedRetry && !usedFallback && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
         let preferred = (path.wrappedValue as NSString).expandingTildeInPath
         let workingFolder = folder
         let account = accountMode
@@ -1135,10 +1135,70 @@ struct Panel: View {
         return source + " " + cost.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
     }
 
+    @State private var retryableEdit: HistoryEntry?
+
+    private var projectAccessSummary: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Label(folder.isEmpty ? tr("Папка не выбрана", "No project folder") : folder, systemImage: "folder")
+                    .lineLimit(1).truncationMode(.middle).help(folder)
+                Spacer(minLength: 0)
+                Menu {
+                    Button(tr("Открыть в Finder", "Open in Finder")) { NSWorkspace.shared.open(URL(fileURLWithPath: folder)) }
+                    Button(tr("Скопировать путь", "Copy path")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(folder, forType: .string)
+                    }
+                } label: { Image(systemName: "ellipsis") }
+                    .accessibilityLabel(tr("Действия с папкой", "Project folder actions"))
+                    .disabled(folder.isEmpty)
+            }
+            Text(mode == "plan" ? tr("Чтение · режим «План» без записи", "Read · Plan mode cannot write")
+                 : allFoldersEnabled ? tr("Чтение и запросы записи · дополнительные папки переданы CLI, доступ определяет движок",
+                                          "Read and write requests · extra folders passed to CLI; engine rules apply")
+                 : tr("Чтение и запросы записи в проекте · доступ определяет движок",
+                      "Read and write requests in project · engine rules apply"))
+                .foregroundStyle(.secondary)
+        }.font(.caption)
+    }
+
+    private var fileChangesView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(runner.fileChanges) { change in
+                VStack(alignment: .leading, spacing: 4) {
+                    let status = change.state == .applied ? tr("Применено", "Applied")
+                        : change.state == .rejected ? tr("Не применено", "Not applied") : tr("Предложено", "Proposed")
+                    Text(status + (change.changedLines.map { " · " + tr("\($0) строк", "\($0) lines") } ?? ""))
+                        .fontWeight(.semibold)
+                    Text(change.path).font(.caption.monospaced()).textSelection(.enabled)
+                    if let reason = change.reason { Text(reason).foregroundStyle(.secondary) }
+                    if change.state == .rejected, change.path.hasPrefix("/"),
+                       !change.path.contains("[ключ скрыт]"), !change.path.contains("[key redacted]"),
+                       !SavedSession.workspace(change.path).hasPrefix(SavedSession.workspace(folder) + "/") {
+                        Button(tr("Открыть папку как проект", "Open folder as project")) {
+                            retryableEdit = runner.completedEntry
+                            folder = URL(fileURLWithPath: change.path).deletingLastPathComponent().path
+                            selectSession(nil)
+                        }.disabled(editorDirty || runner.working)
+                    }
+                }.font(.caption)
+            }
+        }
+    }
+
+    private func retryScopedEdit(_ entry: HistoryEntry) {
+        guard !runner.working, canUseConnection, entry.engine == engine.rawValue else { return }
+        retryableEdit = nil
+        let choice = UnifiedModel(provider: engine, name: entry.model, id: entry.model)
+        launch(entry.prompt, routed: choice, preservedMode: "accept-edits", scopedRetry: true)
+        if isChatLayout && runner.working { currentPrompt = entry.prompt }
+    }
+
     private var chatCanvas: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    fileChangesView
                     if let fallbackNotice { Text(fallbackNotice).font(.caption).foregroundStyle(.secondary) }
                     ForEach(chatTurns) { entry in
                         chatTurn(prompt: entry.prompt, thinking: entry.thinking, response: entry.response)
@@ -1195,6 +1255,7 @@ struct Panel: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Chernushka").font(.custom("AvenirNext-DemiBold", size: 26, relativeTo: .title))
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     Label(imageMode ? (codexAccountMode ? "ChatGPT" : imageProvider?.name ?? tr("Картинка", "Image")) : engine.rawValue, systemImage: engine.symbol)
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -1218,19 +1279,13 @@ struct Panel: View {
                     .foregroundStyle(.secondary).lineLimit(2)
                     .padding(.horizontal, 12).padding(.vertical, 7)
                     .background(.thinMaterial, in: Capsule())
-                Button { openWindow(id: "agent") } label: {
-                    Label(tr("Новое окно", "New window"), systemImage: "macwindow.badge.plus")
-                }
-                .help(tr("Открыть отдельное окно для другой задачи", "Open a separate window for another task"))
-                Button { showRunHistory = true } label: {
-                    Label(tr("История", "History"), systemImage: "clock.arrow.circlepath")
-                }.disabled(runner.working)
-                Button { showUpdates = true } label: {
-                    Image(systemName: "arrow.down.circle")
-                }
-                .help(tr("Проверить обновления…", "Check for updates…"))
-                .accessibilityLabel(tr("Проверить обновления", "Check for updates"))
-                .disabled(runner.working)
+                Menu {
+                    Button(tr("Новое окно", "New window")) { openWindow(id: "agent") }
+                    Button(tr("История", "History")) { showRunHistory = true }.disabled(runner.working)
+                    Button(tr("Проверить обновления…", "Check for updates…")) { showUpdates = true }.disabled(runner.working)
+                } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel(tr("Команды окна", "Window commands"))
+                    .fixedSize()
                 Picker(tr("Вид", "View"), selection: $ideMode) {
                     Text(tr("Обычный", "Classic")).tag(false)
                     Text("IDE").tag(true)
@@ -1243,7 +1298,10 @@ struct Panel: View {
                 .labelsHidden()
                 .fixedSize()
                 .accessibilityLabel(tr("Язык", "Language"))
-                .onChange(of: interfaceLanguage) { languageChanged = $0 != AppLanguage.current }
+                .onChange(of: interfaceLanguage) {
+                    UserDefaults.standard.set([$0], forKey: "AppleLanguages")
+                    languageChanged = $0 != AppLanguage.current
+                }
                 .alert(tr("Язык интерфейса", "Interface language"), isPresented: $languageChanged) {
                     Button("OK", role: .cancel) {}
                 } message: {
@@ -1407,7 +1465,11 @@ struct Panel: View {
                                 .accessibilityLabel(tr("Модель и настройки", "Model and settings"))
                             Button { showProjectEditor.toggle() } label: { Image(systemName: "folder") }
                                 .accessibilityLabel(tr("Файлы", "Files")).disabled(editorDirty)
-                            Button(automaticModel ? tr("Модель: Авто", "Model: Auto") : tr("Модели…", "Models…")) {
+                        }
+                    }
+                    if isChatLayout {
+                        HStack {
+                            Button(automaticModel ? tr("Модель: Авто", "Model: Auto") : (model.isEmpty ? tr("Модель: по умолчанию", "Model: default") : model)) {
                                 showUnifiedModels = true
                             }.disabled(runner.working)
                             Button { showFallbackSettings = true } label: { Image(systemName: "arrow.triangle.branch") }
@@ -1417,6 +1479,8 @@ struct Panel: View {
                                 .help(tr("Выбирает модель локально для новых разговоров. Активную сессию не переносит между провайдерами.", "Selects a model locally for new conversations. Active sessions stay with their provider."))
                                 .disabled(runner.working)
                         }
+                    }
+                    HStack {
                         if !imageMode {
                             Picker(tr("Режим работы", "Task mode"), selection: $profile) {
                                 ForEach(Profile.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -1433,6 +1497,11 @@ struct Panel: View {
                     }
                     if !imageMode && engine.supportsSessions && !isChatLayout { sessionMenu }
                     if isChatLayout { chatCanvas }
+                    if !imageMode { projectAccessSummary }
+                    if let entry = retryableEdit {
+                        Button(tr("Повторить правку в этой папке", "Retry edit in this folder")) { retryScopedEdit(entry) }
+                            .disabled(runner.working || !canUseConnection || entry.engine != engine.rawValue)
+                    }
                     section(imageMode ? tr("Описание картинки", "Image prompt") : tr("Задача", "Task"), icon: imageMode ? "photo" : "square.and.pencil")
                     TextEditor(text: $request)
                         .font(.system(size: 14)).lineSpacing(4)
@@ -1447,7 +1516,14 @@ struct Panel: View {
                         }
                         .background(surface, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.20)))
-                        .accessibilityLabel(tr("Задача", "Task"))
+                        .overlay(alignment: .topLeading) {
+                            if request.isEmpty {
+                                Text(tr("Опишите, что нужно сделать", "Describe what you need done"))
+                                    .font(.system(size: 14)).foregroundStyle(.secondary)
+                                    .padding(.top, 9).padding(.leading, 13).allowsHitTesting(false)
+                            }
+                        }
+                        .accessibilityLabel(tr("Опишите, что нужно сделать", "Describe what you need done"))
                     if !imageMode && profile != .free {
                         TextField(tr("Файлы, границы и критерий готовности", "Files, scope, and completion criteria"), text: $scope)
                     } else if imageMode && imageProvider != nil {
@@ -1468,7 +1544,7 @@ struct Panel: View {
                     }
                     HStack {
                         Button { editingTemplate = false; promptDraft = text; preview = true } label: {
-                            Label(tr("Промпт", "Prompt"), systemImage: "pencil")
+                            Label(tr("Текст для отправки", "Text to send"), systemImage: "pencil")
                         }.disabled(runner.working)
                         Text(editedPrompt == nil
                              ? tr("\(text.utf8.count) байт промпта", "\(text.utf8.count) prompt bytes")
@@ -1490,7 +1566,7 @@ struct Panel: View {
                                     request = ""
                                     editedPrompt = nil
                                 }
-                            } label: { Label(tr("Запустить", "Run"), systemImage: "play.fill") }
+                            } label: { Label(tr("Запустить ⌘↵", "Run ⌘↵"), systemImage: "play.fill") }
                                 .keyboardShortcut(.return, modifiers: .command)
                                 .buttonStyle(.borderedProminent)
                                 .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(isChatLayout && automaticModel && selectedSessionID.isEmpty && localModel(for: request) != nil)) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1571,6 +1647,7 @@ struct Panel: View {
                             } else {
                                 AgentResponseView(response: runner.response)
                             }
+                            fileChangesView
                             if !runner.diagnostics.isEmpty {
                                 DisclosureGroup(tr("Диагностика CLI", "CLI diagnostics"), isExpanded: $showDiagnostics) {
                                     Text(runner.diagnostics).font(.system(.caption, design: .monospaced)).textSelection(.enabled)

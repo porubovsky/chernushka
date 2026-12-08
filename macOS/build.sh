@@ -19,6 +19,6 @@ swiftc -swift-version 5 -enable-bare-slash-regex -target "$target" -parse-as-lib
   "$here/Providers.swift" "$here/CodexConnection.swift" "$here/CodexHistoryView.swift" \
   "$here/HistoryStore.swift" "$here/RunHistoryView.swift" \
   "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \
-  -o "$app/Contents/MacOS/PoruBot"
+  -o "$app/Contents/MacOS/Chernushka"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

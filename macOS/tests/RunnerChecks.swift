@@ -90,6 +90,37 @@ struct RunnerChecks {
         precondition(!runner.canRetryWithAnotherProvider)
         print("PASS quota allows fallback only before tool activity")
 
+        let editFile = folder.appendingPathComponent("total.py")
+        try Data("def total(a, b): return a - b\n".utf8).write(to: editFile)
+        let editEvent = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"edit-1","name":"Edit","input":{"file_path":"total.py","old_string":"a - b","new_string":"a + b"}}]}}"#
+        let deniedEdit = try fixture("denied-edit", """
+            printf '%s\n' '\(editEvent)'
+            printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit-1","is_error":true,"content":"permission not granted"}]}}'
+            printf '%s\n' '{"type":"result","is_error":false,"result":"Proposed diff"}'
+            """)
+        start(runner, at: deniedEdit, engine: .deepseek, key: "fixture")
+        try await wait("rejected edit completion") { !runner.working }
+        precondition(runner.fileChanges.first?.state == .rejected)
+        precondition(runner.fileChanges.first?.reason == "permission not granted")
+        precondition(runner.status == tr("Изменение не применено", "Change not applied"))
+        let rejectedSource = try String(contentsOf: editFile, encoding: .utf8)
+        precondition(rejectedSource.contains("a - b"))
+
+        let acceptedEdit = try fixture("accepted-edit", """
+            printf '%s\n' '\(editEvent)'
+            printf '%s\n' 'def total(a, b): return a + b' > total.py
+            /usr/bin/python3 -c 'from total import total; assert total(5, 2) == 7' || exit 1
+            printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit-1","content":"updated"}]}}'
+            printf '%s\n' '{"type":"result","is_error":false,"result":"Applied"}'
+            """)
+        start(runner, at: acceptedEdit, engine: .deepseek, key: "fixture")
+        try await wait("accepted edit completion") { !runner.working }
+        precondition(runner.fileChanges.count == 1 && runner.fileChanges.first?.state == .applied)
+        precondition(runner.fileChanges.first?.changedLines == 1)
+        let appliedSource = try String(contentsOf: editFile, encoding: .utf8)
+        precondition(appliedSource.contains("a + b"))
+        print("PASS edit rejection, one confirmed changed line, and total(5, 2) == 7")
+
         let stuck = try fixture("stuck", """
             trap '' TERM
             printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Before timeout"}}'
