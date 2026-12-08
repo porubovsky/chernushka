@@ -180,12 +180,14 @@ sealed partial class WorkspaceWindow : Window
             ]);
             if (!image)
                 toolbar.Children.AddRange([Action(T("Модели…", "Models…"), PickModel),
-                    Action(T("Резерв…", "Fallback…"), ConfigureRouting), automatic]);
+                    Action(T("Резерв…", "Fallback…"), ConfigureRouting), automatic,
+                    Action(T("Файлы…", "Files…"), EditProjectFile)]);
             foreach (var control in toolbar.Children) control.Margin = new Thickness(0, 0, 6, 6);
             profile.IsVisible = !image;
             toolbar.Children[5].IsVisible = !image && ProfileKey.Length > 0;
             scope.IsVisible = !image && profile.SelectedIndex > 0;
             referenceRow.IsVisible = image;
+            transcript.MaxWidth = ide && !image ? 940 : double.PositiveInfinity;
             Grid.SetRow(composition, ide && !image ? 2 : 1);
             Grid.SetRow(scroll, ide && !image ? 1 : 2);
             canvas.RowDefinitions[1].Height = ide && !image ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
@@ -232,9 +234,15 @@ sealed partial class WorkspaceWindow : Window
         }
         var appearanceButton = Action("◐", ShowAppearance);
         ToolTip.SetTip(appearanceButton, T("Оформление", "Appearance"));
+        var appTitle = Row(new Image { Width = 32, Height = 32 }, new TextBlock
+        {
+            Text = "Chernushka", FontSize = 25, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center
+        });
+        using (var iconStream = typeof(WorkspaceWindow).Assembly.GetManifestResourceStream("WorkspaceIcon.png"))
+            if (iconStream is not null && appTitle.Children[0] is Image mark)
+                mark.Source = Avalonia.Media.Imaging.Bitmap.DecodeToWidth(iconStream, 64);
         var header = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 14 };
-        header.Children.AddRange([new TextBlock { Text = "Chernushka", FontSize = 26, FontWeight = FontWeight.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center }, status, Row(classic, chat, appearanceButton, language)]);
+        header.Children.AddRange([appTitle, status, Row(classic, chat, appearanceButton, language)]);
         Grid.SetColumn(header.Children[1], 1);
         Grid.SetColumn(header.Children[2], 2);
         var scroller = new ScrollViewer { Content = sidebar, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -266,7 +274,17 @@ sealed partial class WorkspaceWindow : Window
             session = (history.SelectedItem as SavedSession)?.Id;
             chatId = session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid();
             if (session is not null && !routes.ContainsKey(chatId))
-                routes[chatId] = (Engine.Name, "", session);
+            {
+                var savedTurns = (settings.Transcript ?? []).Where(turn => turn.Provider == Engine.Name &&
+                    turn.Session == session && turn.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase)).ToArray();
+                routes[chatId] = (Engine.Name, savedTurns.LastOrDefault()?.Model ?? "", session);
+                if (savedTurns.Length > 0)
+                {
+                    chats[SessionKey] = chatId;
+                    context[chatId] = savedTurns.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
+                    turns[chatId] = savedTurns.Select(turn => (Control)StoredTurn(turn)).ToList();
+                }
+            }
             lastPrompt = null;
             repeat.IsEnabled = false;
             ShowConversation();
@@ -452,7 +470,7 @@ sealed partial class WorkspaceWindow : Window
         updatingHistory = true;
         try
         {
-            history.IsVisible = !image && (selected.Codex || selected.Gemini);
+            history.IsVisible = !image;
             var available = (settings.Sessions ?? []).Where(item => item.Engine == selected.Name &&
                 string.Equals(item.Folder, settings.Folder, StringComparison.OrdinalIgnoreCase)).ToArray();
             history.ItemsSource = new object[] { T("Новый разговор", "New conversation") }.Concat(available);
@@ -582,12 +600,16 @@ sealed partial class WorkspaceWindow : Window
         repeat.IsEnabled = sidebar.IsEnabled = automatic.IsEnabled = false;
         var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
+        var thinking = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .8 };
+        var thoughts = new Expander { Header = T("Размышления агента", "Agent reasoning"), Content = thinking, IsVisible = false };
+        var details = new Expander { Header = T("Диагностика", "Diagnostics"), IsVisible = false };
+        var usage = new TextBlock { Opacity = .75, FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var agentHeading = Heading(selected.Name + (modelName.Length > 0 ? " · " + modelName : ""));
         var card = Card(new StackPanel
         {
             Spacing = 8,
             Children = { Heading(T("Вы", "You")), new SelectableTextBlock { Text = Redact(text), TextWrapping = TextWrapping.Wrap },
-                progress, agentHeading, message }
+                progress, agentHeading, thoughts, message, usage, details }
         });
         if (!turns.TryGetValue(source, out var messages)) turns[source] = messages = [];
         messages.Add(card);
@@ -597,6 +619,14 @@ sealed partial class WorkspaceWindow : Window
             if (running != cancellation || cancellation.IsCancellationRequested) return;
             status.Text = progress.Text = Redact(line);
         });
+        var thoughtReports = new Progress<string>(line =>
+        {
+            if (running != cancellation || cancellation.IsCancellationRequested || string.IsNullOrWhiteSpace(line)) return;
+            var prior = thinking.Text ?? "";
+            if (prior.Length >= 20_000 || prior.EndsWith(line, StringComparison.Ordinal)) return;
+            thinking.Text = (prior.Length == 0 ? line : prior + "\n\n" + line)[..Math.Min(20_000, prior.Length == 0 ? line.Length : prior.Length + 2 + line.Length)];
+            thoughts.IsVisible = true;
+        });
         status.Text = T("Выполняю запрос…", "Working on the request…");
         try
         {
@@ -604,10 +634,18 @@ sealed partial class WorkspaceWindow : Window
             {
                 var path = await ImageGeneration.Generate(selected, text, secret, settings.Folder, cancellation.Token, reference);
                 message.Text = path;
+                try
+                {
+                    using var stream = File.OpenRead(path);
+                    if (card.Child is StackPanel panel)
+                        panel.Children.Add(new Image { MaxHeight = 440, Stretch = Stretch.Uniform,
+                            Source = Avalonia.Media.Imaging.Bitmap.DecodeToWidth(stream, 900) });
+                }
+                catch (Exception error) when (error is IOException or ArgumentException or InvalidOperationException) { }
             }
             else
             {
-                var output = await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token);
+                var output = await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
                 cancellation.Token.ThrowIfCancellationRequested();
                 var reply = Agent.Parse(selected, output, secret);
                 if (settings.AutomaticModel && FailedToConnect(reply) &&
@@ -637,8 +675,17 @@ sealed partial class WorkspaceWindow : Window
                         }
                     }
                 }
-                message.Text = string.Join("\n\n", new[] { reply.Answer, reply.Diagnostics, reply.Usage,
-                    reply.Cost is { } cost ? $"≈ ${cost:0.00####}" : "" }.Where(item => !string.IsNullOrWhiteSpace(item)));
+                message.Text = ReadableResponse(reply.Answer);
+                usage.Text = reply.Usage;
+                var cost = reply.Cost;
+                if (selected.Router && cost is null && reply.ModelUsage.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    cost = await Agent.EstimateRouter(reply.ModelUsage, cancellation.Token);
+                if (cost is { } amount) usage.Text += $"    ≈ ${amount:0.00####}";
+                if (!string.IsNullOrWhiteSpace(reply.Diagnostics))
+                {
+                    details.Content = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, Text = reply.Diagnostics };
+                    details.IsVisible = true;
+                }
                 if (reply.Success)
                 {
                     if (!context.TryGetValue(source, out var priorTurns)) context[source] = priorTurns = [];
@@ -646,7 +693,7 @@ sealed partial class WorkspaceWindow : Window
                     if (priorTurns.Count > 5) priorTurns.RemoveAt(0);
                     routes[source] = (selected.Name, modelName, reply.SessionId ?? resume);
                 }
-                if (reply.Success && reply.SessionId is { } id)
+                if (reply.Success && (reply.SessionId ?? resume) is { } id)
                 {
                     session = id;
                     chats[SessionKey] = source;
@@ -654,6 +701,9 @@ sealed partial class WorkspaceWindow : Window
                     settings = settings with { Sessions = (settings.Sessions ?? []).Append(
                         new SavedSession(id, selected.Name, settings.Folder, title[..Math.Min(title.Length, 84)]))
                         .DistinctBy(item => (item.Engine, item.Id)).ToArray() };
+                    settings = settings with { Transcript = (settings.Transcript ?? []).Append(new LocalTurn(
+                        settings.Folder, selected.Name, modelName, id, Redact(text), Redact(reply.Answer), thinking.Text ?? ""))
+                        .TakeLast(120).ToArray() };
                     Save();
                     RefreshHistory();
                 }

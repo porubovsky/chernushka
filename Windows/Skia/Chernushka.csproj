@@ -15,6 +15,7 @@
     <Compile Include="../Desktop/Agent.cs" Link="Agent.cs" />
     <Compile Include="../Desktop/CodexSessions.cs" Link="CodexSessions.cs" />
     <Compile Include="../Desktop/ImageGeneration.cs" Link="ImageGeneration.cs" />
+    <EmbeddedResource Include="../../Artwork/PoruBot-Icon.png" LogicalName="WorkspaceIcon.png" />
     <AvaloniaResource Include="../PoruBot.ico" Link="PoruBot.ico" />
   </ItemGroup>
 </Project>

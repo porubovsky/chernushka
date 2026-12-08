@@ -44,8 +44,10 @@ record SavedSession(string Id, string Engine, string Folder, string Title)
 {
     public override string ToString() => Title;
 }
+record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking);
+
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
-    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false)
+    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null)
 {
     private static readonly string DirectoryPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PoruBot Agent");
@@ -97,7 +99,7 @@ static class Agent
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"
     ];
 
-    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token)
+    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null)
     {
         string executable = r.Engine.Find() ?? await Install(r.Engine, status, token);
         var environment = new Dictionary<string, string>();
@@ -169,9 +171,10 @@ static class Agent
         }
         else
         {
-            args.AddRange(["-p", "--verbose", "--output-format", "stream-json", "--no-session-persistence",
+            args.AddRange(["-p", "--verbose", "--output-format", "stream-json",
                 "--permission-mode", r.Plan ? "plan" : "acceptEdits", "--disallowedTools", "Bash,PowerShell,Monitor"]);
             if (r.Access.AllowWeb) args.AddRange(["--allowedTools", "WebFetch,WebSearch"]);
+            if (r.SessionId is { } claudeSession) args.AddRange(["--resume", claudeSession]);
         }
 
         args.AddRange(folders);
@@ -187,10 +190,37 @@ static class Agent
         string? previous = null;
         return await Child(executable, args, r.Folder, payload, environment, token, line =>
         {
+            if (thought is not null)
+                foreach (string value in ReportedThinking(line))
+                    thought(r.Key.Length == 0 ? value : value.Replace(r.Key, "[•••]"));
             if (DescribeProgress(r.Engine, line) is not { } phase || phase == previous) return;
             previous = phase;
             status(phase);
         });
+    }
+
+    private static IReadOnlyList<string> ReportedThinking(string line)
+    {
+        if (!line.TrimStart().StartsWith('{')) return [];
+        try
+        {
+            using var json = JsonDocument.Parse(line);
+            var row = json.RootElement;
+            if (row.ValueKind != JsonValueKind.Object) return [];
+            if (Text(row, "type") == "item.completed" && row.TryGetProperty("item", out var item) &&
+                item.ValueKind == JsonValueKind.Object && Text(item, "type") == "reasoning")
+                return [Text(item, "text")];
+            if (row.TryGetProperty("step", out var step) && step.ValueKind == JsonValueKind.Object &&
+                Text(step, "step_type") is "thinking" or "reasoning" or "planner_response")
+                return [Text(step, "thought"), Text(step, "thinking"), Text(step, "text")];
+            if (Text(row, "type") == "assistant" && row.TryGetProperty("message", out var message) &&
+                message.ValueKind == JsonValueKind.Object && message.TryGetProperty("content", out var content) &&
+                content.ValueKind == JsonValueKind.Array)
+                return content.EnumerateArray().Where(block => block.ValueKind == JsonValueKind.Object &&
+                    Text(block, "type") == "thinking").Select(block => Text(block, "thinking")).ToArray();
+        }
+        catch (JsonException) { }
+        return [];
     }
 
     internal static IEnumerable<(string Id, string Name, string Effort)> ParseGeminiCatalog(string output)
@@ -424,6 +454,7 @@ static class Agent
                 }
                 else
                 {
+                    if (Text(row, "session_id") is { Length: > 0 } claudeSession) session = claudeSession;
                     if (type == "assistant" && row.TryGetProperty("message", out var chat) &&
                         chat.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
                     {
