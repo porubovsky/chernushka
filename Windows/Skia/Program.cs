@@ -1,0 +1,562 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Primitives;
+using Avalonia.Fonts.Inter;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Avalonia.Styling;
+using Avalonia.Themes.Fluent;
+using static L10n;
+
+static class L10n
+{
+    public static bool IsEnglish { get; set; }
+    public static string T(string ru, string en) => IsEnglish ? en : ru;
+}
+
+sealed class DesktopApp : Application
+{
+    [STAThread]
+    public static void Main(string[] args) => AppBuilder.Configure<DesktopApp>()
+        .UsePlatformDetect().WithInterFont().StartWithClassicDesktopLifetime(args);
+
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new Style(selector => selector.OfType<Button>())
+        {
+            Setters = { new Setter(Button.CornerRadiusProperty, new CornerRadius(8)),
+                new Setter(Button.PaddingProperty, new Thickness(12, 7)) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<ComboBox>())
+        {
+            Setters = { new Setter(ComboBox.CornerRadiusProperty, new CornerRadius(8)),
+                new Setter(ComboBox.MinHeightProperty, 34d) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<TextBox>())
+        {
+            Setters = { new Setter(TextBox.CornerRadiusProperty, new CornerRadius(9)),
+                new Setter(TextBox.PaddingProperty, new Thickness(11, 8)) }
+        });
+    }
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            var settings = Settings.Read();
+            IsEnglish = settings.Language == "en";
+            desktop.MainWindow = new WorkspaceWindow(settings);
+        }
+        base.OnFrameworkInitializationCompleted();
+    }
+}
+
+sealed class WorkspaceWindow : Window
+{
+    private Settings settings;
+    private readonly Grid shell = new() { RowDefinitions = new("Auto,*"), RowSpacing = 14, Margin = new(16) };
+    private readonly Grid body = new() { ColumnDefinitions = new("Auto,*"), ColumnSpacing = 15 };
+    private readonly Grid canvas = new() { RowDefinitions = new("Auto,*,Auto"), RowSpacing = 12 };
+    private readonly StackPanel sidebar = new() { Width = 276, Spacing = 10 };
+    private readonly WrapPanel toolbar = new();
+    private readonly StackPanel transcript = new() { Spacing = 12 };
+    private readonly ScrollViewer scroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+    private readonly TextBlock status = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock project = new() { TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock referenceLabel = new() { TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBox key = new() { PasswordChar = '●' };
+    private readonly TextBox request = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 58, MaxHeight = 184 };
+    private readonly TextBox scope = new();
+    private readonly ComboBox provider = new() { ItemsSource = Engine.All, SelectedIndex = 0 };
+    private readonly ComboBox model = new() { IsEditable = true };
+    private readonly ComboBox effort = new() { ItemsSource = new[] { "", "minimal", "low", "medium", "high", "xhigh", "max" }, SelectedIndex = 0 };
+    private readonly ComboBox profile = new() { SelectedIndex = 0 };
+    private readonly ComboBox history = new();
+    private readonly ToggleSwitch allCommands = new();
+    private readonly ToggleSwitch allFolders = new();
+    private readonly ToggleSwitch outsideSandbox = new();
+    private readonly ToggleSwitch account = new();
+    private readonly ToggleSwitch plan = new();
+    private readonly Button send = new();
+    private readonly Button stop = new() { IsVisible = false };
+    private readonly Button repeat = new() { IsEnabled = false };
+    private readonly Dictionary<(string Provider, string Folder, string Session), List<Control>> turns = new();
+    private readonly Dictionary<Engine, string> keys = new();
+    private Engine? lastEngine;
+    private string? session;
+    private string? reference;
+    private string? promptOverride;
+    private string? lastPrompt;
+    private CancellationTokenSource? running;
+    private bool ide;
+    private bool image;
+    private bool updatingHistory;
+    private StackPanel? sidebarItems;
+    private string sidebarPage = "projects";
+    private Engine Engine => (Engine)provider.SelectedItem!;
+    private bool UsesAccount => !image && Engine.SupportsAccount && account.IsChecked == true;
+    private (string, string, string) Conversation => (Engine.Name, settings.Folder.ToUpperInvariant(), session ?? "");
+
+    public WorkspaceWindow(Settings settings)
+    {
+        this.settings = settings;
+        ide = settings.IdeLayout;
+        Title = "Chernushka";
+        Width = 1160;
+        Height = 800;
+        MinWidth = 800;
+        MinHeight = 620;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        FontFamily = new FontFamily("avares://Avalonia.Fonts.Inter/Assets#Inter");
+        FontSize = 14;
+        try { Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://Chernushka/PoruBot.ico"))); }
+        catch (IOException) { }
+
+        profile.ItemsSource = new[] { T("Свободный", "Freeform"), T("Код", "Code"), T("Данные", "Data"), T("Вопрос", "Question") };
+        profile.SelectedIndex = 0;
+        request.PlaceholderText = T("Опишите, что нужно сделать", "Describe what you need done");
+        scope.PlaceholderText = T("Файлы, границы и критерий готовности", "Files, scope, and completion criteria");
+        send.Content = T("▶  Запустить", "▶  Run");
+        send.Classes.Add("accent");
+        stop.Content = T("■  Остановить", "■  Stop");
+        repeat.Content = T("↻  Повторить", "↻  Repeat");
+        status.Text = T("Готов к запуску", "Ready");
+
+        allCommands.Content = T("Все команды", "All commands");
+        allFolders.Content = T("Все доступные папки", "All accessible folders");
+        outsideSandbox.Content = T("Команды без песочницы", "Commands outside sandbox");
+        plan.Content = T("Только план", "Plan only");
+        account.Content = T("Аккаунт CLI", "CLI account");
+        allCommands.IsChecked = settings.AllCommands;
+        allFolders.IsChecked = settings.AllFolders;
+        outsideSandbox.IsChecked = settings.OutsideSandbox;
+        account.IsChecked = settings.UseCliAccount;
+
+        var composition = new StackPanel { Spacing = 8 };
+        var referenceRow = Row(Action(T("Добавить образец…", "Add reference…"), async () =>
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                FileTypeFilter = [new FilePickerFileType("PNG, JPEG, WebP") { Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp"] }]
+            });
+            if (files.FirstOrDefault()?.TryGetLocalPath() is { } path)
+            {
+                reference = path;
+                referenceLabel.Text = Path.GetFileName(path);
+            }
+        }), Action(T("Убрать", "Remove"), () =>
+        {
+            reference = null;
+            referenceLabel.Text = "";
+        }), referenceLabel);
+        composition.Children.AddRange([Heading(T("Задача", "Task")), request, scope, referenceRow,
+            Row(Action(T("Текст для отправки", "Text to send"), EditPrompt), repeat, stop, send)]);
+        composition.Children[^1].HorizontalAlignment = HorizontalAlignment.Right;
+        scroll.Content = transcript;
+        canvas.Children.AddRange([toolbar, scroll, composition]);
+        Grid.SetRow(scroll, 1);
+        Grid.SetRow(composition, 2);
+
+        void RefreshLayout()
+        {
+            toolbar.Children.Clear();
+            toolbar.Children.AddRange([
+                Action(T("Агент", "Agent"), () => ChangeMode(false), !image),
+                Action(T("Картинка", "Image"), () => ChangeMode(true), image),
+                Action(T("Проекты", "Projects"), () => ToggleSidebar("projects")),
+                Action(T("Настройки", "Settings"), () => ToggleSidebar("settings")),
+                profile
+            ]);
+            foreach (var control in toolbar.Children) control.Margin = new Thickness(0, 0, 6, 6);
+            profile.IsVisible = !image;
+            scope.IsVisible = !image && profile.SelectedIndex > 0;
+            referenceRow.IsVisible = image;
+            Grid.SetRow(composition, ide && !image ? 2 : 1);
+            Grid.SetRow(scroll, ide && !image ? 1 : 2);
+            canvas.RowDefinitions[1].Height = ide && !image ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+            canvas.RowDefinitions[2].Height = ide && !image ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+            RefreshSidebar();
+        }
+        void ToggleSidebar(string page)
+        {
+            sidebarPage = sidebarPage == page ? "" : page;
+            RefreshSidebar();
+        }
+        void ChangeMode(bool value)
+        {
+            if (running is not null || image == value) return;
+            image = value;
+            provider.ItemsSource = value ? Engine.All.Where(item => item.Gemini || item.Codex).ToArray() : Engine.All;
+            provider.SelectedIndex = 0;
+            promptOverride = null;
+            RefreshLayout();
+            ShowConversation();
+        }
+        var appearance = new ComboBox
+        {
+            ItemsSource = new[] { T("Системная", "System"), T("Светлая", "Light"), T("Тёмная", "Dark") },
+            SelectedIndex = settings.Theme switch { "light" => 1, "dark" => 2, _ => 0 }
+        };
+        appearance.SelectionChanged += (_, _) =>
+        {
+            settings = settings with { Theme = appearance.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" } };
+            ApplyTheme();
+            Save();
+        };
+        var language = new ComboBox { ItemsSource = new[] { "Русский", "English" }, SelectedIndex = IsEnglish ? 1 : 0 };
+        language.SelectionChanged += (_, _) =>
+        {
+            settings = settings with { Language = language.SelectedIndex == 1 ? "en" : "ru" };
+            Save();
+            status.Text = T("Язык изменится после перезапуска", "Language changes after restarting");
+        };
+        var classic = new Button { Content = T("Обычный", "Classic") };
+        var chat = new Button { Content = "IDE" };
+        classic.Classes.Set("accent", !ide);
+        chat.Classes.Set("accent", ide);
+        classic.Click += (_, _) => SetView(false);
+        chat.Click += (_, _) => SetView(true);
+        void SetView(bool value)
+        {
+            ide = value;
+            classic.Classes.Set("accent", !ide);
+            chat.Classes.Set("accent", ide);
+            settings = settings with { IdeLayout = ide };
+            Save();
+            RefreshLayout();
+        }
+        var header = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 14 };
+        header.Children.AddRange([new TextBlock { Text = "Chernushka", FontSize = 26, FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center }, status, Row(classic, chat, appearance, language)]);
+        Grid.SetColumn(header.Children[1], 1);
+        Grid.SetColumn(header.Children[2], 2);
+        var scroller = new ScrollViewer { Content = sidebar, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        body.Children.AddRange([scroller, canvas]);
+        Grid.SetColumn(canvas, 1);
+        Grid.SetRow(body, 1);
+        shell.Children.AddRange([Card(header), body]);
+        Content = shell;
+
+        provider.SelectionChanged += (_, _) => ChangeProvider();
+        profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; promptOverride = null; };
+        request.TextChanged += (_, _) => promptOverride = null;
+        scope.TextChanged += (_, _) => promptOverride = null;
+        history.SelectionChanged += (_, _) =>
+        {
+            if (updatingHistory || running is not null) return;
+            session = (history.SelectedItem as SavedSession)?.Id;
+            lastPrompt = null;
+            repeat.IsEnabled = false;
+            ShowConversation();
+        };
+        foreach (var item in new[] { allCommands, allFolders, outsideSandbox, account })
+            item.IsCheckedChanged += (_, _) => SaveAccess();
+        send.Click += async (_, _) => await Run();
+        stop.Click += (_, _) => running?.Cancel();
+        repeat.Click += async (_, _) => await Run(lastPrompt);
+        Closing += (_, _) => running?.Cancel();
+        ApplyTheme();
+        ChangeProvider();
+        RefreshLayout();
+    }
+
+    private static TextBlock Heading(string value) => new() { Text = value, FontSize = 15, FontWeight = FontWeight.SemiBold };
+
+    private static StackPanel Row(params Control[] controls)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        row.Children.AddRange(controls);
+        return row;
+    }
+
+    private static Border Card(Control child) => new()
+    {
+        Child = child, Padding = new Thickness(12), CornerRadius = new CornerRadius(12),
+        Background = new SolidColorBrush(Color.Parse("#187187A6")), BorderBrush = new SolidColorBrush(Color.Parse("#406A7F9B")),
+        BorderThickness = new Thickness(1)
+    };
+
+    private static Button Action(string label, Action handler, bool active = false)
+    {
+        var button = new Button { Content = label };
+        button.Classes.Set("accent", active);
+        button.Click += (_, _) => handler();
+        return button;
+    }
+
+    private static Button Action(string label, Func<Task> handler)
+    {
+        var button = new Button { Content = label };
+        button.Click += async (_, _) => await handler();
+        return button;
+    }
+
+    private void ApplyTheme() => RequestedThemeVariant = settings.Theme switch
+    {
+        "dark" => ThemeVariant.Dark, "light" => ThemeVariant.Light, _ => ThemeVariant.Default
+    };
+
+    private void Save()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try { settings.Save(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { status.Text = T("Настройки не сохранены", "Settings could not be saved"); }
+    }
+
+    private void SaveAccess()
+    {
+        settings = settings with { AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
+            OutsideSandbox = outsideSandbox.IsChecked == true, UseCliAccount = account.IsChecked == true };
+        key.IsVisible = !UsesAccount;
+        Save();
+    }
+
+    private void RefreshSidebar()
+    {
+        sidebarItems?.Children.Clear();
+        sidebar.Children.Clear();
+        sidebar.IsVisible = sidebarPage.Length > 0;
+        if (!sidebar.IsVisible) return;
+        var items = sidebarItems = new StackPanel { Spacing = 8 };
+        if (sidebarPage == "projects")
+        {
+            var folders = (settings.Sessions ?? []).Select(item => item.Folder).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var recent = new ComboBox { ItemsSource = folders, PlaceholderText = T("Недавние проекты", "Recent projects") };
+            recent.SelectionChanged += (_, _) => { if (recent.SelectedItem is string path) SetFolder(path); };
+            items.Children.AddRange([Heading(T("Проекты и переписки", "Projects and conversations")), project,
+                Action(T("Открыть папку…", "Open folder…"), ChooseFolder), recent, history]);
+            if (Engine.Codex && !image)
+                items.Children.Add(Action(T("Импортировать из Codex", "Import from Codex"), ImportCodex));
+        }
+        else
+        {
+            items.Children.AddRange([Heading(T("Модель и подключение", "Model and connection")), provider, model, effort, key,
+                account, Action(T("Сохранить ключ", "Save key"), SaveKey), plan,
+                Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox]);
+        }
+        // Controls move between cards when the sidebar changes.
+        foreach (var control in items.Children) control.HorizontalAlignment = HorizontalAlignment.Stretch;
+        sidebar.Children.Add(Card(items));
+        sidebar.IsEnabled = running is null;
+    }
+
+    private void ChangeProvider()
+    {
+        if (provider.SelectedItem is not Engine selected) return;
+        if (lastEngine is { } previous) keys[previous] = key.Text ?? "";
+        lastEngine = selected;
+        model.ItemsSource = selected.Models;
+        model.SelectedIndex = 0;
+        model.IsEnabled = !image;
+        effort.IsEnabled = !image;
+        key.PlaceholderText = selected.Key;
+        try { key.Text = keys.GetValueOrDefault(selected) ??
+            (OperatingSystem.IsWindows() ? Settings.ReadKey(selected) : null) ?? Environment.GetEnvironmentVariable(selected.Key); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        { key.Text = ""; }
+        account.IsVisible = !image && selected.SupportsAccount;
+        key.IsVisible = !UsesAccount;
+        session = null;
+        lastPrompt = null;
+        repeat.IsEnabled = false;
+        RefreshHistory();
+        ShowConversation();
+    }
+
+    private void SaveKey()
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(key.Text)) return;
+        try
+        {
+            Settings.SaveKey(Engine, key.Text.Trim());
+            status.Text = T("Ключ сохранён", "Key saved");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        { status.Text = T("Ключ не сохранён", "Key could not be saved"); }
+    }
+
+    private async Task ChooseFolder()
+    {
+        var selected = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions());
+        if (selected.FirstOrDefault()?.TryGetLocalPath() is { } path) SetFolder(path);
+    }
+
+    private void SetFolder(string path)
+    {
+        settings = settings with { Folder = path };
+        session = null;
+        lastPrompt = null;
+        repeat.IsEnabled = false;
+        RefreshHistory();
+        ShowConversation();
+        Save();
+    }
+
+    private void RefreshHistory()
+    {
+        project.Text = settings.Folder.Length == 0 ? T("Папка не выбрана", "No folder selected") : settings.Folder;
+        ToolTip.SetTip(project, settings.Folder);
+        if (provider.SelectedItem is not Engine selected) return;
+        updatingHistory = true;
+        try
+        {
+            history.IsVisible = !image && (selected.Codex || selected.Gemini);
+            var available = (settings.Sessions ?? []).Where(item => item.Engine == selected.Name &&
+                string.Equals(item.Folder, settings.Folder, StringComparison.OrdinalIgnoreCase)).ToArray();
+            history.ItemsSource = new object[] { T("Новый разговор", "New conversation") }.Concat(available);
+            history.SelectedIndex = session is null ? 0 : Math.Max(0, 1 + Array.FindIndex(available, item => item.Id == session));
+        }
+        finally { updatingHistory = false; }
+    }
+
+    private async Task ImportCodex()
+    {
+        if (Engine.Find() is not { } executable)
+        {
+            status.Text = T("Установите Codex CLI", "Install Codex CLI");
+            return;
+        }
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var available = await CodexSessions.List(executable, Engine.Name, deadline.Token);
+            settings = settings with { Sessions = (settings.Sessions ?? []).Concat(available)
+                .DistinctBy(item => (item.Engine, item.Id)).ToArray() };
+            Save();
+            RefreshHistory();
+            RefreshSidebar();
+            status.Text = T("История Codex обновлена", "Codex history refreshed");
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
+        { status.Text = T("Не удалось загрузить историю", "Could not load history"); }
+    }
+
+    private void ShowConversation()
+    {
+        transcript.Children.Clear();
+        if (provider.SelectedItem is not Engine _) return;
+        if (turns.TryGetValue(Conversation, out var messages)) transcript.Children.AddRange(messages);
+        if (transcript.Children.Count == 0)
+            transcript.Children.Add(Card(new TextBlock { Text = T("Здесь появится ответ агента.", "The agent’s response will appear here.") }));
+        scroll.ScrollToEnd();
+    }
+
+    private string Outgoing()
+    {
+        var text = request.Text?.Trim() ?? "";
+        string mode = profile.SelectedIndex switch
+        {
+            1 => "code", 2 => "data", 3 => "question", _ => ""
+        };
+        if (image || mode.Length == 0) return text;
+        var fallback = mode switch
+        {
+            "code" => T("Выполни задачу с минимальными правками. Проверь результат.", "Make the smallest relevant changes. Verify the result."),
+            "data" => T("Проанализируй данные и кратко объясни выводы.", "Analyze the data and briefly explain the findings."),
+            _ => T("Ответь прямо и кратко.", "Answer directly and concisely.")
+        };
+        return string.Join("\n\n", new[] { settings.PromptTemplates?.GetValueOrDefault(mode) ?? fallback,
+            text, scope.Text?.Trim() ?? "" }.Where(item => item.Length > 0));
+    }
+
+    private async Task EditPrompt()
+    {
+        var editor = new TextBox { Text = promptOverride ?? Outgoing(), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
+        var dialog = new Window { Title = T("Текст для отправки", "Text to send"), Width = 650, Height = 460,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, RequestedThemeVariant = RequestedThemeVariant };
+        var layout = new Grid { RowDefinitions = new("*,Auto"), Margin = new Thickness(14), RowSpacing = 10 };
+        var save = Action(T("Применить", "Apply"), () => { promptOverride = editor.Text; dialog.Close(); });
+        Grid.SetRow(save, 1);
+        layout.Children.AddRange([editor, save]);
+        dialog.Content = layout;
+        await dialog.ShowDialog(this);
+    }
+
+    private async Task Run(string? previous = null)
+    {
+        if (running is not null) return;
+        var text = previous ?? promptOverride ?? Outgoing();
+        var secret = UsesAccount ? "" : key.Text?.Trim() ?? "";
+        if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
+        { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
+        if (!UsesAccount && secret.Length == 0)
+        { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
+
+        var selected = Engine;
+        var source = Conversation;
+        var modelName = (model.Text ?? model.SelectedItem as string ?? "").Trim();
+        var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""), plan.IsChecked == true,
+            settings, text, false, new Dictionary<(string, string), string>(), session, UsesAccount);
+        using var cancellation = new CancellationTokenSource();
+        running = cancellation;
+        lastPrompt = text;
+        send.IsVisible = false;
+        stop.IsVisible = true;
+        repeat.IsEnabled = sidebar.IsEnabled = false;
+        var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
+        var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
+        var card = Card(new StackPanel
+        {
+            Spacing = 8,
+            Children = { Heading(T("Вы", "You")), new SelectableTextBlock { Text = Redact(text), TextWrapping = TextWrapping.Wrap },
+                progress, Heading(T("Агент", "Agent")), message }
+        });
+        if (!turns.TryGetValue(source, out var messages)) turns[source] = messages = [];
+        messages.Add(card);
+        ShowConversation();
+        var reports = new Progress<string>(line =>
+        {
+            if (running != cancellation || cancellation.IsCancellationRequested) return;
+            status.Text = progress.Text = Redact(line);
+        });
+        status.Text = T("Выполняю запрос…", "Working on the request…");
+        try
+        {
+            if (image)
+            {
+                var path = await ImageGeneration.Generate(selected, text, secret, settings.Folder, cancellation.Token, reference);
+                message.Text = path;
+            }
+            else
+            {
+                var output = await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                var reply = Agent.Parse(selected, output, secret);
+                message.Text = string.Join("\n\n", new[] { reply.Answer, reply.Diagnostics, reply.Usage,
+                    reply.Cost is { } cost ? $"≈ ${cost:0.00####}" : "" }.Where(item => !string.IsNullOrWhiteSpace(item)));
+                if (reply.Success && reply.SessionId is { } id)
+                {
+                    session = id;
+                    var destination = Conversation;
+                    if (source != destination)
+                    {
+                        turns.Remove(source);
+                        if (turns.TryGetValue(destination, out var existing)) existing.AddRange(messages);
+                        else turns[destination] = messages;
+                    }
+                    var title = Redact(text).Split('\n')[0].Trim();
+                    settings = settings with { Sessions = (settings.Sessions ?? []).Append(
+                        new SavedSession(id, selected.Name, settings.Folder, title[..Math.Min(title.Length, 84)]))
+                        .DistinctBy(item => (item.Engine, item.Id)).ToArray() };
+                    Save();
+                    RefreshHistory();
+                }
+            }
+            if (!cancellation.IsCancellationRequested) status.Text = T("Готово", "Done");
+        }
+        catch (OperationCanceledException) { status.Text = T("Остановлено", "Stopped"); }
+        catch (Exception error) { status.Text = T("Ошибка", "Error"); message.Text = Redact(error.Message); }
+        finally
+        {
+            running = null;
+            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = true;
+            stop.IsVisible = false;
+            scroll.ScrollToEnd();
+        }
+        string Redact(string value) => secret.Length == 0 ? value : value.Replace(secret, "[•••]");
+    }
+}

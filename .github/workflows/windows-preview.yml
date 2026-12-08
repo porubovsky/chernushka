@@ -1,0 +1,44 @@
+name: Windows preview
+on:
+  push:
+    branches: [preview/windows-avalonia]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build Windows x64
+        shell: pwsh
+        run: |
+          dotnet publish Windows/Skia/Chernushka.csproj -c Release -r win-x64 --self-contained -o publish
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the window opens
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'publish/Chernushka.exe'
+          $app = Start-Process $exe -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(25)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Chernushka exited with code $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) { break }
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Chernushka did not open a window' }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
+          Compress-Archive -Path publish/* -DestinationPath Chernushka-3.4.0-preview.1-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chernushka-Windows-x64
+          path: Chernushka-3.4.0-preview.1-Windows-x64.zip
