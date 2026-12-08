@@ -42,3 +42,36 @@ jobs:
         with:
           name: Chernushka-Windows-x64
           path: Chernushka-3.4.0-preview.1-Windows-x64.zip
+
+  release:
+    if: github.ref == 'refs/heads/preview/windows-avalonia'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Chernushka-Windows-x64
+      - name: Publish the verified preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v3.4.0-windows-preview.1
+          asset=Chernushka-3.4.0-preview.1-Windows-x64.zip
+          unzip -tq "$asset"
+          if gh release view "$tag" --json assets >/dev/null 2>&1; then
+            gh release view "$tag" --json assets --jq ".assets[].name" | grep -Fx "$asset" || gh release upload "$tag" "$asset"
+            exit
+          fi
+          gh release create "$tag" "$asset" --target "$GITHUB_SHA" --prerelease \
+            --title 'Chernushka 3.4.0 · Windows preview 1' --notes-file - <<'NOTES'
+          ### Windows x64
+
+          Распакуйте ZIP целиком и запустите `Chernushka.exe`. .NET входит в сборку. Интерфейс использует Avalonia, Skia и Inter. Есть обычный вид, IDE, скрываемые панели, системная, светлая и тёмная темы.
+
+          Extract the entire ZIP and open `Chernushka.exe`. The build includes .NET. This preview uses Avalonia, Skia and Inter, with Classic and IDE layouts, collapsible panels, and system, light and dark appearance.
+
+          История на экране пополняется в текущем окне. Сохранённые сессии продолжаются через CLI. The visible transcript contains turns from the current window. Saved sessions resume through the CLI.
+          NOTES
