@@ -72,6 +72,24 @@ struct RunnerChecks {
         precondition(runner.finishedSession == nil)
         print("PASS failed runs keep the partial answer and redact decoded secrets")
 
+        let quota = try fixture("quota", #"""
+            printf '%s\n' '{"type":"result","is_error":true,"result":"API Error: 429"}'
+            exit 1
+            """#)
+        start(runner, at: quota, engine: .deepseek, key: "fixture")
+        try await wait("quota failure") { !runner.working }
+        precondition(runner.canRetryWithAnotherProvider)
+
+        let quotaAfterTool = try fixture("quota-after-tool", #"""
+            printf '%s\n' '{"type":"item.started","item":{"type":"command_execution"}}'
+            printf '%s\n' '{"type":"turn.failed","error":{"message":"insufficient_quota"}}'
+            exit 1
+            """#)
+        start(runner, at: quotaAfterTool)
+        try await wait("quota failure after tool") { !runner.working }
+        precondition(!runner.canRetryWithAnotherProvider)
+        print("PASS quota allows fallback only before tool activity")
+
         let stuck = try fixture("stuck", """
             trap '' TERM
             printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Before timeout"}}'

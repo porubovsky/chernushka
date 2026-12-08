@@ -163,6 +163,16 @@ final class Runner: ObservableObject {
     @Published private(set) var startedAt: Date?
     @Published private(set) var lastDuration: Int?
     @Published private(set) var completedEntry: HistoryEntry?
+    private(set) var canRetryWithAnotherProvider = false
+
+    static func isProviderUnavailable(_ detail: String) -> Bool {
+        let text = detail.lowercased()
+        return ["insufficient_quota", "insufficient balance", "insufficient credits", "credit balance is too low",
+                "quota exceeded", "rate limit exceeded", "resource_exhausted", "service unavailable",
+                "connection refused", "connection timed out", "could not resolve host", "network is unreachable",
+                "api error: 429", "api error: 503", "api error: 402", "econnrefused", "enotfound",
+                "certificate verify failed", "request failed with status 503"].contains { text.contains($0) }
+    }
     @Published var status = tr("Готово к запуску", "Ready")
     struct ActivityEntry: Identifiable {
         let id = UUID()
@@ -319,6 +329,7 @@ final class Runner: ObservableObject {
     func start(engine: Engine, path: String, folder: String, key: String, model: String,
                effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false) {
         guard !working else { return }
+        canRetryWithAnotherProvider = false
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard account || !key.isEmpty else { status = tr("Вставь ключ ", "Enter the key for ") + engine.keyName + "."; return }
         let task = Process()
@@ -415,6 +426,7 @@ final class Runner: ObservableObject {
             var codexUsage: Usage?
             var codexCompleted = false
             var codexError: String?
+            var sawTool = false
             var reportedModel: String?
             var sessionID = resumedSessionID
             var phase: String?
@@ -475,6 +487,9 @@ final class Runner: ObservableObject {
                     if let id = event.result?.conversation_id ?? event.conversation_id, !id.isEmpty { sessionID = id }
                     if event.event == "init" { report(tr("Сессия запущена…", "Session started…")) }
                     if let step = event.step_update {
+                        if step.tool_name != nil || !["thinking", "reasoning", "planner_response", "agent_response", "text"].contains(step.step_type?.lowercased() ?? "") {
+                            sawTool = true
+                        }
                         report(AgentActivity.describe(step.tool_name ?? step.step_type ?? ""))
                         let thoughtStep = ["thinking", "reasoning", "planner_response"].contains(step.step_type?.lowercased() ?? "")
                         appendThinking(step.thought ?? step.thinking ?? (thoughtStep ? step.text : nil))
@@ -482,7 +497,10 @@ final class Runner: ObservableObject {
                 } else if engine == .codex, let event = try? decoder.decode(CodexEvent.self, from: bytes) {
                     if event.type == "thread.started", let id = event.thread_id { sessionID = id }
                     if event.type == "turn.started" { report(tr("Анализирую задачу…", "Analyzing the task…")) }
-                    if event.type == "item.started", let item = event.item { report(AgentActivity.describe(item.type)) }
+                    if let item = event.item, event.type.hasPrefix("item.") {
+                        if !["reasoning", "agent_message", "plan"].contains(item.type) { sawTool = true }
+                        if event.type == "item.started" { report(AgentActivity.describe(item.type)) }
+                    }
                     if event.type == "item.completed", event.item?.type == "reasoning" {
                         appendThinking(event.item?.text)
                     }
@@ -508,6 +526,7 @@ final class Runner: ObservableObject {
                     }
                     if type == "result" {
                         if let denials = object["permission_denials"] as? [[String: Any]], !denials.isEmpty {
+                            sawTool = true
                             let tools = Set(denials.compactMap { $0["tool_name"] as? String }).sorted().joined(separator: ", ")
                             note(tr("Claude Code отклонил инструменты: ", "Claude Code denied tools: ") + tools
                                 + tr(". Проверь режим «Правки файлов», выбранную папку и правила Claude Code.",
@@ -523,6 +542,7 @@ final class Runner: ObservableObject {
                     if type == "assistant", let message = object["message"] as? [String: Any],
                        let blocks = message["content"] as? [[String: Any]] {
                         let tool = blocks.first { $0["type"] as? String == "tool_use" }
+                        if tool != nil { sawTool = true }
                         let activity = tool?["name"] as? String ?? blocks.first?["type"] as? String ?? ""
                         report(AgentActivity.describe(activity))
                         for block in blocks where block["type"] as? String == "thinking" {
@@ -554,6 +574,7 @@ final class Runner: ObservableObject {
             let log = [codexError, final?.error, final?.errors?.joined(separator: "\n")]
                 .compactMap { $0 }.filter { !$0.isEmpty }.map(redact) + notes
             let collected = catalog
+            let hadToolActivity = sawTool
             let completedID = sessionID
             let completedModel = model.isEmpty ? (reportedModel ?? "") : model
             let finalThinking = reasoning
@@ -624,6 +645,10 @@ final class Runner: ObservableObject {
                     }
                     self.recordActivity(self.status, since: start)
                     if let prompt, let directory = task.currentDirectoryURL {
+                        let failure = (log + [final?.is_error == true ? (final?.result ?? "") : ""]).joined(separator: "\n")
+                        self.canRetryWithAnotherProvider = (code != 0 || !valid)
+                            && self.stopMessage == nil && !hadToolActivity
+                            && Self.isProviderUnavailable(failure)
                         self.completedEntry = HistoryEntry(id: UUID(), timestamp: start,
                             engine: engine.rawValue, model: redact(completedModel), folder: directory.path,
                             sessionID: completedID, prompt: String(redact(prompt).prefix(131_072)),

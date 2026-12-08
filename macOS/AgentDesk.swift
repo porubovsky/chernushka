@@ -556,11 +556,12 @@ struct Panel: View {
         editedPrompt = nil
     }
 
-    private func launch(_ prompt: String?, routed: UnifiedModel? = nil) {
+    private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil) {
+        if routed == nil && prompt != nil { usedFallback = false; fallbackNotice = nil }
         if ideMode, !imageMode, automaticModel, routed == nil, let prompt,
            selectedSessionID.isEmpty, let candidate = localModel(for: editedPrompt ?? request) {
             if candidate.provider != engine {
-                pendingAutoRun = (prompt, candidate)
+                pendingAutoRun = (prompt, candidate, mode)
                 agentEngine = candidate.provider
                 return
             }
@@ -595,7 +596,8 @@ struct Panel: View {
         let exactID = catalogID ?? (isExactGeminiID ? name : nil)
         let chosen = engine
         let resumedID = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
-        let useCommands = chosen == .gemini && prompt != nil && mode != "plan"
+        let selectedMode = preservedMode ?? mode
+        let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
         let allowAll = useCommands && allowAllCommands
         guard !useCommands || allowAll || activeCommands != nil else {
             runner.status = tr("Проверь список команд Antigravity.", "Review the Antigravity command list.")
@@ -603,11 +605,10 @@ struct Panel: View {
             return
         }
         let commands = allowAll ? ["*"] : (useCommands ? (activeCommands ?? []) : [])
-        let allFolders = prompt != nil && mode != "plan" && allFoldersEnabled
-        let outsideSandbox = useCommands && mode == "accept-edits" && outsideSandboxEnabled
+        let allFolders = !usedFallback && prompt != nil && selectedMode != "plan" && allFoldersEnabled
+        let outsideSandbox = !usedFallback && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
         let preferred = (path.wrappedValue as NSString).expandingTildeInPath
         let workingFolder = folder
-        let selectedMode = mode
         let account = accountMode
         let limit = limitTime ? timeout : nil
         let selectedEffort = selectedAutomatically != nil || (chosen == .gemini && (exactID != nil || name.isEmpty))
@@ -623,6 +624,7 @@ struct Panel: View {
                     runner.status = tr("Доступ агента изменился. Запусти задачу с текущими настройками.", "Agent access has changed. Run the task with the current settings.")
                     return
                 }
+                if prompt != nil { lastDispatchedMode = selectedMode }
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
@@ -906,7 +908,13 @@ struct Panel: View {
     @State private var unifiedCodexModels: [CodexConnection.Model] = []
     @State private var unifiedGeminiModels: [ModelChoice] = []
     @State private var unifiedRouterModels: [RouterModelIndex.Model] = []
-    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel)?
+    @State private var usedFallback = false
+    @State private var lastDispatchedMode = "plan"
+    @State private var showFallbackSettings = false
+    @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
+    @AppStorage("shareFallbackContext") private var shareFallbackContext = false
+    @State private var fallbackNotice: String?
+    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String)?
     @State private var showUnifiedModels = false
     @State private var modelSearch = ""
 
@@ -979,6 +987,65 @@ struct Panel: View {
             if let pro = candidates.first(where: { $0.provider == .deepseek }) { return pro }
         }
         return candidates.first { $0.provider == engine } ?? candidates.first
+    }
+
+    private var fallbackProviders: Set<String> {
+        Set(fallbackProviderList.split(separator: "|").map(String.init))
+    }
+
+    private var fallbackSettings: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(tr("Резервные провайдеры", "Fallback providers")).font(.headline)
+            Text(tr("При отказе подключения «Авто» может один раз отправить запрос выбранному резервному провайдеру.",
+                    "If a connection fails, Auto may send the request once to an enabled fallback provider."))
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(Engine.allCases, id: \.self) { provider in
+                Toggle(provider.rawValue, isOn: Binding(
+                    get: { fallbackProviders.contains(provider.rawValue) },
+                    set: { enabled in
+                        var values = fallbackProviders
+                        if enabled { values.insert(provider.rawValue) } else { values.remove(provider.rawValue) }
+                        fallbackProviderList = values.sorted().joined(separator: "|")
+                    }
+                ))
+            }
+            Toggle(tr("Передавать контекст резервному провайдеру", "Share context with fallback provider"),
+                   isOn: $shareFallbackContext)
+            Text(tr("Если включено, последние сообщения будут отправлены другому провайдеру вместе с запросом.",
+                    "If enabled, recent messages are sent to the other provider along with the request."))
+                .font(.caption).foregroundStyle(.secondary)
+            Button(tr("Готово", "Done")) { showFallbackSettings = false }
+                .keyboardShortcut(.defaultAction)
+        }.padding(20).frame(width: 420)
+    }
+
+    private func tryFallback(after entry: HistoryEntry) {
+        guard isChatLayout, automaticModel, runner.canRetryWithAnotherProvider, !usedFallback,
+              let replacement = unifiedModels.first(where: {
+                  $0.provider.rawValue != entry.engine && fallbackProviders.contains($0.provider.rawValue) && $0.economy
+              }) ?? unifiedModels.first(where: {
+                  $0.provider.rawValue != entry.engine && fallbackProviders.contains($0.provider.rawValue)
+              }) else { return }
+        usedFallback = true
+        var outgoing = entry.prompt
+        if shareFallbackContext, let session = entry.sessionID {
+            let root = SavedSession.workspace(entry.folder)
+            let previous = history.entries.filter {
+                $0.sessionID == session && $0.engine == entry.engine
+                    && SavedSession.workspace($0.folder) == root && !$0.response.isEmpty
+            }.prefix(3).reversed()
+            let context = previous.map {
+                "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
+            }.joined(separator: "\n\n")
+            if !context.isEmpty {
+                outgoing = "Previous conversation (reference context):\n" + context
+                    + "\n\nCurrent request:\n" + outgoing
+            }
+        }
+        fallbackNotice = tr("Резервный запуск", "Fallback run") + " · " + entry.engine + " → " + replacement.provider.rawValue
+        currentPrompt = entry.prompt
+        pendingAutoRun = (outgoing, replacement, lastDispatchedMode)
+        agentEngine = replacement.provider
     }
 
     private func selectUnifiedModel(_ choice: UnifiedModel) {
@@ -1072,6 +1139,7 @@ struct Panel: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let fallbackNotice { Text(fallbackNotice).font(.caption).foregroundStyle(.secondary) }
                     ForEach(chatTurns) { entry in
                         chatTurn(prompt: entry.prompt, thinking: entry.thinking, response: entry.response)
                     }
@@ -1342,6 +1410,9 @@ struct Panel: View {
                             Button(automaticModel ? tr("Модель: Авто", "Model: Auto") : tr("Модели…", "Models…")) {
                                 showUnifiedModels = true
                             }.disabled(runner.working)
+                            Button { showFallbackSettings = true } label: { Image(systemName: "arrow.triangle.branch") }
+                                .accessibilityLabel(tr("Резервные провайдеры", "Fallback providers"))
+                                .help(tr("Резервные провайдеры", "Fallback providers")).disabled(runner.working)
                             Toggle(tr("Авто", "Auto"), isOn: $automaticModel)
                                 .help(tr("Выбирает модель локально для новых разговоров. Активную сессию не переносит между провайдерами.", "Selects a model locally for new conversations. Active sessions stay with their provider."))
                                 .disabled(runner.working)
@@ -1529,6 +1600,7 @@ struct Panel: View {
                 if isChatLayout { await loadImportedConversations() }
             }
             .task(id: isChatLayout) { if isChatLayout { await refreshUnifiedModels() } }
+            .sheet(isPresented: $showFallbackSettings) { fallbackSettings }
             .sheet(isPresented: $showUnifiedModels) { unifiedModelPicker }
             .sheet(isPresented: $showConnectionSettings) { connectionSettings }
             .background { windowPreferences }
@@ -1564,8 +1636,9 @@ struct Panel: View {
             }
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
             .onChange(of: runner.completedEntry) { if let entry = $0 {
+                tryFallback(after: entry)
                 history.insert(entry)
-                if entry.sessionID != nil { currentPrompt = "" }
+                if entry.sessionID != nil && pendingAutoRun == nil { currentPrompt = "" }
             } }
             .sheet(isPresented: $showRunHistory, onDismiss: {
                 if browseCodexAfterHistory {
@@ -1629,7 +1702,7 @@ struct Panel: View {
                 if !accountMode { loadKeychain(for: engine) }
                 if let pending = pendingAutoRun, pending.model.provider == engine {
                     pendingAutoRun = nil
-                    launch(pending.prompt, routed: pending.model)
+                    launch(pending.prompt, routed: pending.model, preservedMode: pending.mode)
                 }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {
