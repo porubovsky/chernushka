@@ -1283,6 +1283,17 @@ struct Panel: View {
             .monospacedDigit().fixedSize()
     }
 
+    @ViewBuilder
+    private func workspaceContent<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if isChatLayout {
+            content()
+        } else {
+            ScrollView {
+                content().frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+    }
+
     private var workspace: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
@@ -1339,6 +1350,7 @@ struct Panel: View {
                     elapsedLabel(seconds)
                 }
             }.font(.caption).foregroundStyle(.secondary)
+            workspaceContent {
             HStack(alignment: .top, spacing: 16) {
                 if !isChatLayout || showIDEProjects || showIDESettings {
                 ScrollView {
@@ -1663,6 +1675,7 @@ struct Panel: View {
                         }
                     }
                     if let label = agentCostLabel { Text(label).font(.caption) }
+                    fileChangesView
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             if let url = runner.generatedImage {
@@ -1677,7 +1690,6 @@ struct Panel: View {
                             } else {
                                 AgentResponseView(response: runner.response)
                             }
-                            fileChangesView
                             if !runner.diagnostics.isEmpty {
                                 DisclosureGroup(tr("Диагностика CLI", "CLI diagnostics"), isExpanded: $showDiagnostics) {
                                     Text(runner.diagnostics).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
@@ -1695,7 +1707,8 @@ struct Panel: View {
                         .frame(minWidth: 260, idealWidth: 360, maxWidth: 440)
                 }
             }
-        }.padding(18).frame(minWidth: 860, minHeight: 690)
+            }
+        }.padding(18).frame(minWidth: 860, minHeight: 690, alignment: .topLeading)
             .background(WindowCloseObserver { runner.stop() })
             .tint(accent)
     }

@@ -4,6 +4,10 @@ on:
     branches: [preview/windows-avalonia, preview/windows-parity, release/v3.5.0]
   workflow_dispatch:
 
+concurrency:
+  group: chernushka-build-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
