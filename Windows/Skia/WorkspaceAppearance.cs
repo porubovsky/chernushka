@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Styling;
@@ -13,6 +14,7 @@ sealed partial class WorkspaceWindow
     private readonly SolidColorBrush activeBackground = new();
     private readonly SolidColorBrush activeText = new();
     private readonly SolidColorBrush buttonBackground = new();
+    private readonly SolidColorBrush hintText = new();
 
     private void InstallWorkspaceStyles()
     {
@@ -24,6 +26,16 @@ sealed partial class WorkspaceWindow
         {
             Setters = { new Setter(Button.BackgroundProperty, activeBackground),
                 new Setter(Button.ForegroundProperty, activeText) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<Button>().Class("accent")
+            .Template().OfType<ContentPresenter>().Name("PART_ContentPresenter"))
+        {
+            Setters = { new Setter(ContentPresenter.BackgroundProperty, activeBackground),
+                new Setter(ContentPresenter.ForegroundProperty, activeText) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<TextBox>().Template().OfType<TextBlock>().Name("PART_Watermark"))
+        {
+            Setters = { new Setter(TextBlock.ForegroundProperty, hintText), new Setter(TextBlock.OpacityProperty, 1d) }
         });
         Styles.Add(new Style(selector => selector.OfType<ToggleSwitch>())
         {
@@ -67,7 +79,8 @@ sealed partial class WorkspaceWindow
         activeBackground.Color = accent;
         activeText.Color = Color.Parse(dark ? "#141922" : "#FFFFFF");
         buttonBackground.Color = Color.Parse(dark ? "#3A404D" : "#E3E9F1");
-        Resources["TextControlPlaceholderForeground"] = new SolidColorBrush(Color.Parse(dark ? "#A4AEBD" : "#536278"));
+        hintText.Color = Color.Parse(dark ? "#A4AEBD" : "#536278");
+        Resources["TextControlPlaceholderForeground"] = hintText;
         cardBackground.Color = Color.FromArgb(dark ? (byte)31 : (byte)16, accent.R, accent.G, accent.B);
         cardBorder.Color = Color.FromArgb(dark ? (byte)62 : (byte)45, accent.R, accent.G, accent.B);
         Background = shell.Background = new SolidColorBrush(Color.Parse(dark ? "#1D2026" : "#F5F7FA"));

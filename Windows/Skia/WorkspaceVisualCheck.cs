@@ -10,8 +10,8 @@ sealed partial class WorkspaceWindow
             throw new InvalidOperationException("The routing examples selected the wrong complexity level.");
 
         Directory.CreateDirectory(directory);
-        await Capture("classic-light", "light", "blue", false, "settings", 1090);
-        await Capture("ide-dark-blue", "dark", "blue", true, "projects", 1090);
+        await Capture("classic-light", "light", "blue", false, "settings", 980);
+        await Capture("ide-dark-blue", "dark", "blue", true, "projects", 980);
         await Capture("ide-dark-green", "dark", "green", true, "settings", 850);
         await Capture("ide-light-orange", "light", "orange", true, "", 850);
         await Capture("ide-light-gray", "light", "gray", true, "", 850);
@@ -31,7 +31,7 @@ sealed partial class WorkspaceWindow
             {
                 var size = new PixelSize((int)Math.Ceiling(shell.Bounds.Width), (int)Math.Ceiling(shell.Bounds.Height));
                 if (size.Width < 700 || size.Height < 400 || canvas.Bounds.Width <= 0 ||
-                    (panel.Length > 0) != sidebar.IsVisible || request.Bounds.Width <= 0)
+                    (panel.Length > 0) != sidebarScroll.IsVisible || request.Bounds.Width <= 0)
                     throw new InvalidOperationException($"Unexpected layout in {name}.");
                 using var bitmap = new RenderTargetBitmap(size);
                 bitmap.Render(shell);

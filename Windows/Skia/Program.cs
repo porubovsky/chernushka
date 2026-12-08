@@ -73,9 +73,10 @@ sealed class DesktopApp : Application
 sealed partial class WorkspaceWindow : Window
 {
     private Settings settings;
-    private readonly Grid shell = new() { RowDefinitions = new("Auto,*"), RowSpacing = 14, Margin = new(16) };
+    private readonly Grid shell = new() { ClipToBounds = true, RowDefinitions = new("Auto,*"), RowSpacing = 14, Margin = new(16) };
     private readonly Grid body = new() { ColumnDefinitions = new("Auto,*"), ColumnSpacing = 15 };
     private readonly Grid canvas = new() { RowDefinitions = new("Auto,*,Auto"), RowSpacing = 12 };
+    private readonly ScrollViewer sidebarScroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
     private readonly StackPanel sidebar = new() { Width = 276, Spacing = 10 };
     private readonly WrapPanel toolbar = new();
     private readonly StackPanel transcript = new() { Spacing = 12 };
@@ -269,8 +270,13 @@ sealed partial class WorkspaceWindow : Window
         header.Children.AddRange([appTitle, status, Row(classic, chat, appearanceButton, language)]);
         Grid.SetColumn(header.Children[1], 1);
         Grid.SetColumn(header.Children[2], 2);
-        var scroller = new ScrollViewer { Content = sidebar, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-        body.Children.AddRange([scroller, canvas]);
+        sidebarScroll.Content = sidebar;
+        body.Children.AddRange([sidebarScroll, canvas]);
+        shell.SizeChanged += (_, args) =>
+        {
+            header.MaxWidth = args.NewSize.Width;
+            body.MaxWidth = args.NewSize.Width;
+        };
         Grid.SetColumn(canvas, 1);
         Grid.SetRow(body, 1);
         shell.Children.AddRange([Card(header), body]);
@@ -388,7 +394,8 @@ sealed partial class WorkspaceWindow : Window
     {
         sidebarItems?.Children.Clear();
         sidebar.Children.Clear();
-        sidebar.IsVisible = sidebarPage.Length > 0;
+        sidebarScroll.IsVisible = sidebar.IsVisible = sidebarPage.Length > 0;
+        body.ColumnSpacing = sidebar.IsVisible ? 15 : 0;
         if (!sidebar.IsVisible) return;
         var items = sidebarItems = new StackPanel { Spacing = 8 };
         if (sidebarPage == "projects")
