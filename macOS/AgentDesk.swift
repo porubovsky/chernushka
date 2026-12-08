@@ -1201,7 +1201,14 @@ struct Panel: View {
                                         Button(path) { folder = path; selectSession(nil); currentPrompt = ""; request = "" }
                                     }
                                 }.disabled(editorDirty)
-                                if !folder.isEmpty { Text(URL(fileURLWithPath: folder).lastPathComponent).font(.headline) }
+                                if !folder.isEmpty {
+                                    Text(URL(fileURLWithPath: folder).lastPathComponent)
+                                        .font(.headline).lineLimit(1).help(folder)
+                                }
+                                if projectSessionList.isEmpty {
+                                    Text(tr("В этом проекте пока нет переписок в списке.", "No conversations are listed for this project yet."))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                                 Button(tr("Новый разговор", "New conversation")) {
                                     selectSession(nil)
                                     request = ""
@@ -1229,7 +1236,7 @@ struct Panel: View {
                                         .accessibilityLabel(tr("Убрать из списка", "Remove from list"))
                                     }
                                 }
-                            }.padding(5)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(5)
                         } label: { section(tr("Переписки проекта", "Project conversations"), icon: "bubble.left.and.bubble.right") }
                     }
                     if !isChatLayout || showIDESettings {
@@ -1312,6 +1319,7 @@ struct Panel: View {
                     if !imageMode { accessControls }
                     }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.trailing, 8)
                     .padding(.bottom, 8)
                     .disabled(runner.working)
