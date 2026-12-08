@@ -128,6 +128,7 @@ sealed partial class WorkspaceWindow : Window
     public WorkspaceWindow(Settings settings)
     {
         this.settings = settings;
+        InstallWorkspaceStyles();
         ide = settings.IdeLayout;
         Title = "Chernushka";
         Width = 1160;
@@ -291,10 +292,16 @@ sealed partial class WorkspaceWindow : Window
         profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; promptOverride = null; };
         request.TextChanged += (_, _) => promptOverride = null;
         scope.TextChanged += (_, _) => promptOverride = null;
+        history.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<object>((item, _) =>
+            new TextBlock { Text = item is SavedSession saved ? $"{saved.Title} · {saved.Engine}" : item?.ToString(),
+                TextTrimming = TextTrimming.CharacterEllipsis });
         history.SelectionChanged += async (_, _) =>
         {
             if (updatingHistory || running is not null) return;
-            session = (history.SelectedItem as SavedSession)?.Id;
+            var picked = history.SelectedItem as SavedSession;
+            if (picked is not null && Engine.All.FirstOrDefault(item => item.Name == picked.Engine) is { } savedProvider)
+                provider.SelectedItem = savedProvider;
+            session = picked?.Id;
             chatId = session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid();
             if (session is not null && !routes.ContainsKey(chatId))
             {
@@ -308,6 +315,12 @@ sealed partial class WorkspaceWindow : Window
                     turns[chatId] = savedTurns.Select(turn => (Control)StoredTurn(turn)).ToList();
                 }
             }
+            if (routes.TryGetValue(chatId, out var savedRoute) && savedRoute.Model.Length > 0)
+            {
+                model.SelectedIndex = -1;
+                model.Text = savedRoute.Model;
+            }
+            RefreshHistory();
             lastPrompt = null;
             repeat.IsEnabled = false;
             ShowConversation();
@@ -518,11 +531,11 @@ sealed partial class WorkspaceWindow : Window
         try
         {
             history.IsVisible = !image;
-            var available = (settings.Sessions ?? []).Where(item => item.Engine == selected.Name &&
+            var available = (settings.Sessions ?? []).Where(item =>
                 string.Equals(item.Folder, settings.Folder, StringComparison.OrdinalIgnoreCase) &&
                 !(settings.HiddenSessions ?? []).Contains(item.Id)).ToArray();
             history.ItemsSource = new object[] { T("Новый разговор", "New conversation") }.Concat(available);
-            history.SelectedIndex = session is null ? 0 : Math.Max(0, 1 + Array.FindIndex(available, item => item.Id == session));
+            history.SelectedIndex = session is null ? 0 : Math.Max(0, 1 + Array.FindIndex(available, item => item.Id == session && item.Engine == selected.Name));
         }
         finally { updatingHistory = false; }
     }

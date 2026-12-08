@@ -10,6 +10,27 @@ sealed partial class WorkspaceWindow
 {
     private readonly SolidColorBrush cardBackground = new();
     private readonly SolidColorBrush cardBorder = new();
+    private readonly SolidColorBrush activeBackground = new();
+    private readonly SolidColorBrush activeText = new();
+    private readonly SolidColorBrush buttonBackground = new();
+
+    private void InstallWorkspaceStyles()
+    {
+        Styles.Add(new Style(selector => selector.OfType<Button>())
+        {
+            Setters = { new Setter(Button.BackgroundProperty, buttonBackground) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<Button>().Class("accent"))
+        {
+            Setters = { new Setter(Button.BackgroundProperty, activeBackground),
+                new Setter(Button.ForegroundProperty, activeText) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<ToggleSwitch>())
+        {
+            Setters = { new Setter(ToggleSwitch.OnContentProperty, ""),
+                new Setter(ToggleSwitch.OffContentProperty, "") }
+        });
+    }
 
     private Border Card(Control child) => new()
     {
@@ -43,6 +64,10 @@ sealed partial class WorkspaceWindow
         Resources["SystemAccentColorLight1"] = accent;
         Resources["SystemAccentColorDark1"] = accent;
         Resources["SystemControlForegroundAccentBrush"] = new SolidColorBrush(accent);
+        activeBackground.Color = accent;
+        activeText.Color = Color.Parse(dark ? "#141922" : "#FFFFFF");
+        buttonBackground.Color = Color.Parse(dark ? "#3A404D" : "#E3E9F1");
+        Resources["TextControlPlaceholderForeground"] = new SolidColorBrush(Color.Parse(dark ? "#A4AEBD" : "#536278"));
         cardBackground.Color = Color.FromArgb(dark ? (byte)31 : (byte)16, accent.R, accent.G, accent.B);
         cardBorder.Color = Color.FromArgb(dark ? (byte)62 : (byte)45, accent.R, accent.G, accent.B);
         Background = shell.Background = new SolidColorBrush(Color.Parse(dark ? "#1D2026" : "#F5F7FA"));

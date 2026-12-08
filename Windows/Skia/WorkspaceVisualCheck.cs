@@ -26,6 +26,7 @@ sealed partial class WorkspaceWindow
             sidebarPage = panel;
             updateLayout?.Invoke();
             ApplyTheme();
+            await Task.Delay(150);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 var size = new PixelSize((int)Math.Ceiling(shell.Bounds.Width), (int)Math.Ceiling(shell.Bounds.Height));
