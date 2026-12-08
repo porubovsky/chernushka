@@ -962,10 +962,7 @@ struct Panel: View {
     }
 
     private func localModel(for prompt: String) -> UnifiedModel? {
-        let words = prompt.lowercased().split { !$0.isLetter }
-        let simple = ["translate", "summarize", "explain", "переведи", "объясни", "резюмируй"]
-        let easy = prompt.utf8.count <= 1600 && words.count <= 110
-            && words.first.map { simple.contains(String($0)) } == true && profile != .code
+        let easy = LocalRouting.prefersEconomy(prompt + "\n" + scope, codingProfile: profile == .code)
         let candidates = unifiedModels.filter { easy ? $0.economy : $0.advanced }
         if easy {
             let routerPrices = Dictionary(unifiedRouterModels.compactMap { model in

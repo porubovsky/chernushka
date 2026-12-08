@@ -22,6 +22,22 @@ func reasoningEffortLabel(_ value: String) -> String {
     }
 }
 
+enum LocalRouting {
+    static func prefersEconomy(_ prompt: String, codingProfile: Bool) -> Bool {
+        let words = prompt.lowercased().split { !$0.isLetter }
+        guard !codingProfile, prompt.utf8.count <= 1600, words.count <= 110,
+              !prompt.contains("```") else { return false }
+        let demanding = [
+            "рефактор", "отлад", "исправ", "реализ", "архитектур", "миграц", "докаж", "аудит", "проанализ",
+            "refactor", "debug", "fix", "implement", "architect", "migrat", "prove", "audit", "analyz", "analys"
+        ]
+        if words.contains(where: { word in demanding.contains(where: { word.hasPrefix($0) }) }) { return false }
+        if words.count <= 18 { return true }
+        let simple = ["translate", "summarize", "explain", "переведи", "объясни", "резюмируй"]
+        return words.first.map { simple.contains(String($0)) } == true
+    }
+}
+
 enum Engine: String, CaseIterable {
     case gemini = "Antigravity", claude = "Claude Code", codex = "Codex", router = "OpenRouter", deepseek = "DeepSeek"
 
