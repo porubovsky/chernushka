@@ -45,7 +45,7 @@ sealed partial class WorkspaceWindow
         Resources["SystemControlForegroundAccentBrush"] = new SolidColorBrush(accent);
         cardBackground.Color = Color.FromArgb(dark ? (byte)31 : (byte)16, accent.R, accent.G, accent.B);
         cardBorder.Color = Color.FromArgb(dark ? (byte)62 : (byte)45, accent.R, accent.G, accent.B);
-        Background = new SolidColorBrush(Color.Parse(dark ? "#1D2026" : "#F5F7FA"));
+        Background = shell.Background = new SolidColorBrush(Color.Parse(dark ? "#1D2026" : "#F5F7FA"));
 
         if (OperatingSystem.IsWindows() && TryGetPlatformHandle() is { HandleDescriptor: "HWND" } handle)
         {

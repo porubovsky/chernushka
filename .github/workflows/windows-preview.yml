@@ -41,6 +41,26 @@ jobs:
             'Chernushka-Windows-x64-parity-test.zip'
           } else { 'Chernushka-3.4.0-preview.2-Windows-x64.zip' }
           Compress-Archive -Path publish/* -DestinationPath $name
+      - name: Capture layout and theme checks
+        if: github.ref == 'refs/heads/preview/windows-parity'
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'publish/Chernushka.exe'
+          $app = Start-Process $exe -ArgumentList '--capture-visual-check', 'visual-check' -PassThru
+          if (!$app.WaitForExit(60000)) {
+            Stop-Process -Id $app.Id
+            throw 'Visual state check timed out'
+          }
+          if ($app.ExitCode -ne 0) {
+            if (Test-Path visual-check/error.txt) { Get-Content visual-check/error.txt }
+            throw "Visual state check failed with code $($app.ExitCode)"
+          }
+          if (@(Get-ChildItem visual-check/*.png).Count -ne 6) { throw 'Expected six screenshots' }
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/preview/windows-parity'
+        with:
+          name: Windows-visual-check
+          path: visual-check/*.png
       - uses: actions/upload-artifact@v4
         with:
           name: Chernushka-Windows-x64

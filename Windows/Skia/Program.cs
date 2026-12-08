@@ -48,7 +48,23 @@ sealed class DesktopApp : Application
         {
             var settings = Settings.Read();
             IsEnglish = settings.Language == "en";
-            desktop.MainWindow = new WorkspaceWindow(settings);
+            var check = Environment.GetCommandLineArgs();
+            if (check.Length == 3 && check[1] == "--capture-visual-check")
+            {
+                var window = new WorkspaceWindow(new Settings(Language: "ru"));
+                desktop.MainWindow = window;
+                window.Opened += async (_, _) =>
+                {
+                    try { await window.CaptureVisualCheck(check[2]); desktop.Shutdown(); }
+                    catch (Exception error)
+                    {
+                        Directory.CreateDirectory(check[2]);
+                        File.WriteAllText(Path.Combine(check[2], "error.txt"), error.ToString());
+                        desktop.Shutdown(1);
+                    }
+                };
+            }
+            else desktop.MainWindow = new WorkspaceWindow(settings);
         }
         base.OnFrameworkInitializationCompleted();
     }
@@ -101,6 +117,8 @@ sealed partial class WorkspaceWindow : Window
     private bool image;
     private bool updatingHistory;
     private StackPanel? sidebarItems;
+    private Action? updateLayout;
+    private Action<bool>? updateViewControls;
     private string sidebarPage = "projects";
     private Engine Engine => (Engine)provider.SelectedItem!;
     private bool UsesAccount => !image && Engine.SupportsAccount && account.IsChecked == true;
@@ -194,6 +212,7 @@ sealed partial class WorkspaceWindow : Window
             canvas.RowDefinitions[2].Height = ide && !image ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
             RefreshSidebar();
         }
+        updateLayout = RefreshLayout;
         void ToggleSidebar(string page)
         {
             sidebarPage = sidebarPage == page ? "" : page;
@@ -219,15 +238,18 @@ sealed partial class WorkspaceWindow : Window
         };
         var classic = new Button { Content = T("Обычный", "Classic") };
         var chat = new Button { Content = "IDE" };
-        classic.Classes.Set("accent", !ide);
-        chat.Classes.Set("accent", ide);
+        updateViewControls = value =>
+        {
+            classic.Classes.Set("accent", !value);
+            chat.Classes.Set("accent", value);
+        };
+        updateViewControls(ide);
         classic.Click += (_, _) => SetView(false);
         chat.Click += (_, _) => SetView(true);
         void SetView(bool value)
         {
             ide = value;
-            classic.Classes.Set("accent", !ide);
-            chat.Classes.Set("accent", ide);
+            updateViewControls(value);
             settings = settings with { IdeLayout = ide };
             Save();
             RefreshLayout();
