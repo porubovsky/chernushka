@@ -117,6 +117,7 @@ struct RunnerChecks {
         try await wait("accepted edit completion") { !runner.working }
         precondition(runner.fileChanges.count == 1 && runner.fileChanges.first?.state == .applied)
         precondition(runner.fileChanges.first?.changedLines == 1)
+        precondition(runner.fileChanges.first?.diff?.hasPrefix("- ") == true)
         let appliedSource = try String(contentsOf: editFile, encoding: .utf8)
         precondition(appliedSource.contains("a + b"))
         print("PASS edit rejection, one confirmed changed line, and total(5, 2) == 7")

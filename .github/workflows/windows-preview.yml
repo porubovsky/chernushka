@@ -1,7 +1,7 @@
-name: Windows preview
+name: Chernushka builds
 on:
   push:
-    branches: [preview/windows-avalonia, preview/windows-parity]
+    branches: [preview/windows-avalonia, preview/windows-parity, release/v3.5.0]
   workflow_dispatch:
 
 permissions:
@@ -39,10 +39,12 @@ jobs:
           }
           $name = if ($env:GITHUB_REF_NAME -eq 'preview/windows-parity') {
             'Chernushka-Windows-x64-parity-test.zip'
+          } elseif ($env:GITHUB_REF_NAME -eq 'release/v3.5.0') {
+            'Chernushka-3.5.0-Windows-x64.zip'
           } else { 'Chernushka-3.4.0-preview.2-Windows-x64.zip' }
           Compress-Archive -Path publish/* -DestinationPath $name
       - name: Capture layout and theme checks
-        if: github.ref == 'refs/heads/preview/windows-parity'
+        if: github.ref != 'refs/heads/preview/windows-avalonia'
         shell: pwsh
         run: |
           $exe = Join-Path $PWD 'publish/Chernushka.exe'
@@ -57,7 +59,7 @@ jobs:
           }
           if (@(Get-ChildItem visual-check/*.png).Count -ne 6) { throw 'Expected six screenshots' }
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/preview/windows-parity'
+        if: github.ref != 'refs/heads/preview/windows-avalonia'
         with:
           name: Windows-visual-check
           path: visual-check/*.png
@@ -100,3 +102,57 @@ jobs:
 
           История на экране пополняется в текущем окне. Сохранённые сессии продолжаются через CLI. The visible transcript contains turns from the current window. Saved sessions resume through the CLI.
           NOTES
+
+  macos:
+    if: github.ref == 'refs/heads/release/v3.5.0'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test agent runner
+        run: |
+          swiftc -swift-version 5 -enable-bare-slash-regex -parse-as-library \
+            macOS/Providers.swift macOS/AgentRunner.swift macOS/AgentResponseView.swift \
+            macOS/HistoryStore.swift macOS/CodexConnection.swift macOS/ImageGeneration.swift \
+            macOS/tests/RunnerChecks.swift -o runner-checks
+          ./runner-checks
+      - name: Build universal macOS DMG
+        run: |
+          PORUBOT_ARCH=arm64 bash macOS/build.sh output-arm64
+          PORUBOT_ARCH=x86_64 bash macOS/build.sh output-x64
+          mkdir -p package
+          ditto output-arm64/Chernushka.app package/Chernushka.app
+          lipo -create output-arm64/Chernushka.app/Contents/MacOS/Chernushka \
+            output-x64/Chernushka.app/Contents/MacOS/Chernushka -output package/Chernushka.app/Contents/MacOS/Chernushka
+          lipo -verify_arch arm64 x86_64 package/Chernushka.app/Contents/MacOS/Chernushka
+          codesign --force --sign - package/Chernushka.app
+          codesign --verify --strict package/Chernushka.app
+          ln -s /Applications package/Applications
+          hdiutil create -volname Chernushka -srcfolder package -format UDZO Chernushka-3.5.0-macOS-universal.dmg
+          hdiutil verify Chernushka-3.5.0-macOS-universal.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chernushka-macOS-universal
+          path: Chernushka-3.5.0-macOS-universal.dmg
+
+  release-350:
+    if: github.ref == 'refs/heads/release/v3.5.0'
+    needs: [build, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Chernushka-Windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: Chernushka-macOS-universal
+      - name: Publish Chernushka 3.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          unzip -tq Chernushka-3.5.0-Windows-x64.zip
+          sha256sum Chernushka-3.5.0-Windows-x64.zip Chernushka-3.5.0-macOS-universal.dmg > SHA256SUMS.txt
+          gh release create v3.5.0 --target "$GITHUB_SHA" --latest --title 'Chernushka 3.5.0' --notes-file .github/release-3.5.md \
+            Chernushka-3.5.0-Windows-x64.zip Chernushka-3.5.0-macOS-universal.dmg SHA256SUMS.txt

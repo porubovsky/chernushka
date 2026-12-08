@@ -386,7 +386,11 @@ struct Panel: View {
     @State private var request = ""
     @State private var requestWidth: CGFloat = 460
     @State private var scope = ""
-    @State private var preview = false
+    private struct PromptPreview: Identifiable {
+        let id = UUID()
+        let content: String
+    }
+    @State private var preview: PromptPreview?
     @State private var promptDraft = ""
     @State private var editingTemplate = false
     @AppStorage("taskPromptTemplates") private var savedPromptTemplates = Data()
@@ -1194,6 +1198,12 @@ struct Panel: View {
                         .fontWeight(.semibold)
                     Text(change.path).font(.caption.monospaced()).textSelection(.enabled)
                     if let reason = change.reason { Text(reason).foregroundStyle(.secondary) }
+                    if let diff = change.diff {
+                        DisclosureGroup(tr("Показать diff", "Show diff")) {
+                            Text(diff).font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     if change.state == .rejected, change.path.hasPrefix("/"),
                        !change.path.contains("[ключ скрыт]"), !change.path.contains("[key redacted]"),
                        !SavedSession.workspace(change.path).hasPrefix(SavedSession.workspace(folder) + "/") {
@@ -1220,7 +1230,6 @@ struct Panel: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    fileChangesView
                     if let fallbackNotice { Text(fallbackNotice).font(.caption).foregroundStyle(.secondary) }
                     ForEach(chatTurns) { entry in
                         chatTurn(prompt: entry.prompt, thinking: entry.thinking, response: entry.response)
@@ -1269,6 +1278,11 @@ struct Panel: View {
         }
     }
 
+    private func elapsedLabel(_ seconds: Int) -> some View {
+        Label(String(format: "%d:%02d", seconds / 60, seconds % 60), systemImage: "clock")
+            .monospacedDigit().fixedSize()
+    }
+
     private var workspace: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
@@ -1282,25 +1296,6 @@ struct Panel: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Group {
-                    if let start = runner.startedAt {
-                        TimelineView(.periodic(from: start, by: 1)) { context in
-                            let seconds = max(0, Int(context.date.timeIntervalSince(start)))
-                            Label(runner.status + "  ·  " + String(format: "%d:%02d", seconds / 60, seconds % 60),
-                                  systemImage: "hourglass")
-                                .monospacedDigit()
-                        }
-                    } else if let seconds = runner.lastDuration {
-                        Label(runner.status + "  ·  " + String(format: "%d:%02d", seconds / 60, seconds % 60),
-                              systemImage: "clock").monospacedDigit()
-                    } else {
-                        Label(runner.status, systemImage: "terminal")
-                    }
-                }
-                    .font(.system(.caption, design: .rounded).weight(.medium))
-                    .foregroundStyle(.secondary).lineLimit(2)
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(.thinMaterial, in: Capsule())
                 Menu {
                     Button(tr("Новое окно", "New window")) { openWindow(id: "agent") }
                     Button(tr("История", "History")) { showRunHistory = true }.disabled(runner.working)
@@ -1333,6 +1328,17 @@ struct Panel: View {
             .padding(12)
             .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
             .padding(.top, 12)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(runner.status).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let start = runner.startedAt {
+                    TimelineView(.periodic(from: start, by: 1)) { context in
+                        elapsedLabel(max(0, Int(context.date.timeIntervalSince(start))))
+                    }.fixedSize()
+                } else if let seconds = runner.lastDuration {
+                    elapsedLabel(seconds)
+                }
+            }.font(.caption).foregroundStyle(.secondary)
             HStack(alignment: .top, spacing: 16) {
                 if !isChatLayout || showIDEProjects || showIDESettings {
                 ScrollView {
@@ -1513,15 +1519,14 @@ struct Panel: View {
                             if profile != .free {
                                 Button(tr("Шаблон…", "Template…")) {
                                     editingTemplate = true
-                                    promptDraft = activeTemplate
-                                    preview = true
+                                    preview = PromptPreview(content: activeTemplate)
                                 }
                                 .disabled(runner.working)
                             }
                         }
                     }
                     if !imageMode && engine.supportsSessions && !isChatLayout { sessionMenu }
-                    if isChatLayout { chatCanvas }
+                    if isChatLayout { chatCanvas; fileChangesView }
                     if !imageMode { projectAccessSummary }
                     if let entry = retryableEdit {
                         Button(tr("Повторить правку в этой папке", "Retry edit in this folder")) { retryScopedEdit(entry) }
@@ -1568,7 +1573,7 @@ struct Panel: View {
                         .disabled(runner.working)
                     }
                     HStack {
-                        Button { editingTemplate = false; promptDraft = text; preview = true } label: {
+                        Button { editingTemplate = false; preview = PromptPreview(content: text) } label: {
                             Label(tr("Текст для отправки", "Text to send"), systemImage: "pencil")
                         }.disabled(runner.working)
                         Text(editedPrompt == nil
@@ -1880,7 +1885,7 @@ struct Panel: View {
                 editedPrompt = nil
             }
             .onChange(of: imageMode) { _ in editedPrompt = nil }
-            .sheet(isPresented: $preview) {
+            .sheet(item: $preview) { snapshot in
                 VStack(alignment: .leading, spacing: 12) {
                     Text(editingTemplate ? tr("Шаблон режима", "Mode template") : tr("Текст для отправки", "Text to send")).font(.headline)
                     TextEditor(text: $promptDraft)
@@ -1890,14 +1895,15 @@ struct Panel: View {
                     HStack {
                         Button(tr("Восстановить исходный текст", "Restore original text")) { promptDraft = editingTemplate ? defaultTemplate : generatedPrompt }
                         Spacer()
-                        Button(tr("Отмена", "Cancel")) { preview = false }.keyboardShortcut(.cancelAction)
+                        Button(tr("Отмена", "Cancel")) { preview = nil }.keyboardShortcut(.cancelAction)
                         Button(tr("Применить", "Apply")) {
                             if editingTemplate { saveTemplate() }
                             else { editedPrompt = promptDraft == generatedPrompt ? nil : promptDraft }
-                            preview = false
+                            preview = nil
                         }.keyboardShortcut(.defaultAction)
                     }
                 }.padding(20).frame(minWidth: 580, minHeight: 360)
+                    .onAppear { promptDraft = snapshot.content }
             }
     }
 

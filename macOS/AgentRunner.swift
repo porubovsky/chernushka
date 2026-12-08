@@ -162,6 +162,7 @@ struct FileChange: Identifiable {
     let id: String
     let path: String
     let changedLines: Int?
+    var diff: String? = nil
     var state: State = .proposed
     var reason: String?
 }
@@ -460,7 +461,14 @@ final class Runner: ObservableObject {
                         max(old.split(separator: "\n").count, new.split(separator: "\n").count)
                     }
                 }
-                edits.append(FileChange(id: id, path: redact(resolved), changedLines: lines))
+                let diff: String? = (input["old_string"] as? String).flatMap { old in
+                    (input["new_string"] as? String).map { new in
+                        let before = old.split(separator: "\n", omittingEmptySubsequences: false).map { "- " + $0 }
+                        let after = new.split(separator: "\n", omittingEmptySubsequences: false).map { "+ " + $0 }
+                        return String(redact((before + after).joined(separator: "\n")).prefix(16_384))
+                    }
+                }
+                edits.append(FileChange(id: id, path: redact(resolved), changedLines: lines, diff: diff))
                 publishEdits()
             }
 

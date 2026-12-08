@@ -81,7 +81,10 @@ sealed partial class WorkspaceWindow : Window
     private readonly WrapPanel toolbar = new();
     private readonly StackPanel transcript = new() { Spacing = 12 };
     private readonly ScrollViewer scroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-    private readonly TextBlock status = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock status = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock elapsed = new() { FontSize = 12, FontFamily = FontFamily.Parse("Consolas") };
+    private readonly Avalonia.Threading.DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly System.Diagnostics.Stopwatch stopwatch = new();
     private readonly TextBlock project = new() { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock referenceLabel = new() { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBox key = new() { PasswordChar = '●' };
@@ -267,9 +270,12 @@ sealed partial class WorkspaceWindow : Window
             if (iconStream is not null && appTitle.Children[0] is Image mark)
                 mark.Source = Avalonia.Media.Imaging.Bitmap.DecodeToWidth(iconStream, 64);
         var header = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 14 };
-        header.Children.AddRange([appTitle, status, Row(classic, chat, appearanceButton, language)]);
-        Grid.SetColumn(header.Children[1], 1);
-        Grid.SetColumn(header.Children[2], 2);
+        header.Children.AddRange([appTitle, Row(classic, chat, appearanceButton, language)]);
+        Grid.SetColumn(header.Children[1], 2);
+        var statusRow = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 12 };
+        statusRow.Children.AddRange([status, elapsed]);
+        Grid.SetColumn(elapsed, 1);
+        clock.Tick += (_, _) => UpdateElapsed();
         sidebarScroll.Content = sidebar;
         body.Children.AddRange([sidebarScroll, canvas]);
         shell.SizeChanged += (_, args) =>
@@ -279,7 +285,7 @@ sealed partial class WorkspaceWindow : Window
         };
         Grid.SetColumn(canvas, 1);
         Grid.SetRow(body, 1);
-        shell.Children.AddRange([Card(header), body]);
+        shell.Children.AddRange([new StackPanel { Spacing = 7, Children = { Card(header), statusRow } }, body]);
         Content = shell;
 
         automatic.Content = T("Авто", "Auto");
@@ -338,7 +344,7 @@ sealed partial class WorkspaceWindow : Window
         send.Click += async (_, _) => await Run();
         stop.Click += (_, _) => { stopRequested = true; running?.Cancel(); };
         repeat.Click += async (_, _) => await Run(lastPrompt);
-        Closing += (_, _) => running?.Cancel();
+        Closing += (_, _) => { clock.Stop(); running?.Cancel(); };
         ActualThemeVariantChanged += (_, _) => RefreshPalette();
         Opened += (_, _) => RefreshPalette();
         ApplyTheme();
@@ -519,6 +525,7 @@ sealed partial class WorkspaceWindow : Window
 
     private void SetFolder(string path)
     {
+        scopedRetry = false;
         settings = settings with { Folder = path };
         chatId = Guid.NewGuid();
         session = null;
@@ -631,13 +638,15 @@ sealed partial class WorkspaceWindow : Window
         await dialog.ShowDialog(this);
     }
 
+    private void UpdateElapsed() => elapsed.Text = $"{(int)stopwatch.Elapsed.TotalMinutes}:{stopwatch.Elapsed.Seconds:00}";
+
     private async Task Run(string? previous = null)
     {
         if (running is not null) return;
         var text = previous ?? promptOverride ?? Outgoing();
         if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
         { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
-        if (!image && settings.AutomaticModel && !routes.ContainsKey(chatId) &&
+        if (!image && !scopedRetry && settings.AutomaticModel && !routes.ContainsKey(chatId) &&
             AutomaticModel(request.Text ?? text) is { } automaticChoice)
             SelectModel(automaticChoice);
         if (!UsesAccount && string.IsNullOrWhiteSpace(key.Text))
@@ -658,13 +667,17 @@ sealed partial class WorkspaceWindow : Window
                 .Select(turn => $"User: {Clip(turn.Question)}\nAssistant: {Clip(turn.Answer)}"));
             payload = $"Previous conversation for context. Do not repeat completed actions.\n\n{excerpt}\n\nCurrent request:\n{text}";
         }
-        var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""), plan.IsChecked == true,
-            settings, payload, false, new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
+        var requestAccess = scopedRetry ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false } : settings;
+        var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""),
+            !scopedRetry && plan.IsChecked == true, requestAccess, payload, false, new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
         stopRequested = false;
         running = cancellation;
+        stopwatch.Restart();
+        UpdateElapsed();
+        clock.Start();
         lastPrompt = text;
         send.IsVisible = false;
         stop.IsVisible = true;
@@ -673,6 +686,7 @@ sealed partial class WorkspaceWindow : Window
         var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
         var thinking = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .8 };
         var thoughts = new Expander { Header = T("Размышления агента", "Agent reasoning"), Content = thinking, IsVisible = false };
+        var editList = new StackPanel { Spacing = 6 };
         var details = new Expander { Header = T("Диагностика", "Diagnostics"), IsVisible = false };
         var usage = new TextBlock { Opacity = .75, FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var agentHeading = Heading(selected.Name + (modelName.Length > 0 ? " · " + modelName : ""));
@@ -680,7 +694,7 @@ sealed partial class WorkspaceWindow : Window
         {
             Spacing = 8,
             Children = { Heading(T("Вы", "You")), new SelectableTextBlock { Text = Redact(text), TextWrapping = TextWrapping.Wrap },
-                progress, agentHeading, thoughts, message, usage, details }
+                progress, agentHeading, thoughts, message, editList, usage, details }
         });
         if (!turns.TryGetValue(source, out var messages)) turns[source] = messages = [];
         messages.Add(card);
@@ -699,6 +713,8 @@ sealed partial class WorkspaceWindow : Window
             thoughts.IsVisible = true;
         });
         status.Text = T("Выполняю запрос…", "Working on the request…");
+        bool rejectedEdit = false;
+        bool succeeded = true;
         try
         {
             if (image)
@@ -719,7 +735,8 @@ sealed partial class WorkspaceWindow : Window
                 var output = await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
                 cancellation.Token.ThrowIfCancellationRequested();
                 var reply = Agent.Parse(selected, output, secret);
-                if (settings.AutomaticModel && FailedToConnect(reply) &&
+                var editSecret = secret;
+                if (!scopedRetry && settings.AutomaticModel && FailedToConnect(reply) &&
                     !System.Text.RegularExpressions.Regex.IsMatch(output.Stdout,
                         "tool_use|tool_name|command_execution|file_change|function_call", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 {
@@ -736,6 +753,7 @@ sealed partial class WorkspaceWindow : Window
                         output = await Agent.Run(replacement, phase => ((IProgress<string>)reports).Report(fallbackNote + " · " + phase), cancellation.Token);
                         cancellation.Token.ThrowIfCancellationRequested();
                         reply = Agent.Parse(fallback.Provider, output, fallbackKey);
+                        editSecret = fallbackKey;
                         if (reply.Success)
                         {
                             SelectModel(fallback);
@@ -746,6 +764,10 @@ sealed partial class WorkspaceWindow : Window
                         }
                     }
                 }
+                succeeded = reply.Success;
+                var edits = ReadEdits(output.Stdout, requestData.Folder, editSecret);
+                rejectedEdit = edits.Any(edit => edit.State == "rejected");
+                ShowEdits(editList, edits, text, requestData.Folder);
                 message.Text = ReadableResponse(reply.Answer);
                 usage.Text = reply.Usage;
                 var cost = reply.Cost;
@@ -779,13 +801,16 @@ sealed partial class WorkspaceWindow : Window
                     RefreshHistory();
                 }
             }
-            if (!cancellation.IsCancellationRequested) status.Text = T("Готово", "Done");
+            if (!cancellation.IsCancellationRequested) status.Text = rejectedEdit ? T("Изменение не применено", "Change not applied") : succeeded ? T("Готово", "Done") : T("Запуск завершился с ошибкой", "Run failed");
         }
         catch (OperationCanceledException) { status.Text = stopRequested ? T("Остановлено", "Stopped") : T("Время задачи истекло", "Task time limit reached"); }
         catch (Exception error) { status.Text = T("Ошибка", "Error"); message.Text = Redact(error.Message); }
         finally
         {
             running = null;
+            stopwatch.Stop();
+            clock.Stop();
+            UpdateElapsed();
             send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = automatic.IsEnabled = true;
             stop.IsVisible = false;
             scroll.ScrollToEnd();
