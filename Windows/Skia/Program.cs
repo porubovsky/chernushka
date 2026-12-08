@@ -324,8 +324,8 @@ sealed partial class WorkspaceWindow : Window
             lastPrompt = null;
             repeat.IsEnabled = false;
             ShowConversation();
-            if (Engine.Gemini && session is { } id && !turns.ContainsKey(chatId))
-                await LoadImportedGemini(chatId, settings.Folder, id);
+            if (session is { } id && !turns.ContainsKey(chatId))
+                await LoadImportedTranscript(Engine, chatId, settings.Folder, id);
         };
         foreach (var item in new[] { allCommands, allFolders, outsideSandbox, account, web })
             item.IsCheckedChanged += (_, _) => SaveAccess();
@@ -714,7 +714,7 @@ sealed partial class WorkspaceWindow : Window
                 var reply = Agent.Parse(selected, output, secret);
                 if (settings.AutomaticModel && FailedToConnect(reply) &&
                     !System.Text.RegularExpressions.Regex.IsMatch(output.Stdout,
-                        "tool_use|command_execution|file_change|function_call", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                        "tool_use|tool_name|command_execution|file_change|function_call", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 {
                     var fallback = AvailableModels().FirstOrDefault(option => option.Provider != selected && Economy(option) &&
                         (settings.FallbackProviders ?? []).Contains(option.Provider.Name));

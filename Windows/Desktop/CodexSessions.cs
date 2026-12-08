@@ -3,7 +3,8 @@ using System.Text.Json;
 
 static class CodexSessions
 {
-    public static async Task<IReadOnlyList<SavedSession>> List(string executable, string provider, CancellationToken token)
+    private static async Task<TResult> Connect<TResult>(string executable, CancellationToken token,
+        Func<Func<string, object, Task<JsonElement>>, Task<TResult>> operation)
     {
         var start = new ProcessStartInfo(executable)
         {
@@ -47,13 +48,27 @@ static class CodexSessions
         {
             await Call("initialize", new { clientInfo = new { name = "porubot_agent", title = "Chernushka", version = "3.0.1" } });
             await Send(new { method = "initialized" });
+            return await operation(Call);
+        }
+        finally
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            try { await stderr; }
+            catch (Exception error) when (error is IOException or OperationCanceledException) { }
+        }
+    }
+
+    public static Task<IReadOnlyList<SavedSession>> List(string executable, string provider, CancellationToken token) =>
+        Connect<IReadOnlyList<SavedSession>>(executable, token, async call =>
+        {
             var sessions = new List<SavedSession>();
             var ids = new HashSet<Guid>();
             var cursors = new HashSet<string>();
             string? cursor = null;
             do
             {
-                var page = await Call("thread/list", new
+                var page = await call("thread/list", new
                 {
                     cursor, limit = 50, sortKey = "updated_at", modelProviders = Array.Empty<string>(),
                     sourceKinds = new[] { "cli", "vscode", "exec", "appServer", "unknown" }
@@ -74,17 +89,45 @@ static class CodexSessions
                 if (cursor.Length == 0) return sessions;
             } while (cursors.Add(cursor));
             throw new IOException("Codex returned a duplicate history cursor.");
-        }
-        finally
+        });
+
+    internal static Task<(string Id, string Name)[]> Models(string executable, CancellationToken token) =>
+        Connect(executable, token, async call =>
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
-            try { await stderr; }
-            catch (Exception error) when (error is IOException or OperationCanceledException) { }
-        }
-    }
+            var result = await call("model/list", new { includeHidden = false, limit = 100 });
+            return ArrayOf(result, "data").Select(model =>
+            {
+                var id = Text(model, "model");
+                if (id.Length == 0) id = Text(model, "id");
+                var name = Text(model, "displayName");
+                return (Id: id, Name: name.Length == 0 ? id : name);
+            }).Where(model => model.Id.Length > 0).ToArray();
+        });
+
+    internal static Task<LocalTurn[]> Transcript(string executable, string provider, string folder, string id, CancellationToken token) =>
+        Connect<LocalTurn[]>(executable, token, async call =>
+        {
+            var result = await call("thread/read", new { threadId = id, includeTurns = true });
+            if (!result.TryGetProperty("thread", out var thread)) return [];
+            return ArrayOf(thread, "turns").TakeLast(20).Select(turn =>
+            {
+                var items = ArrayOf(turn, "items").ToArray();
+                var question = string.Join("\n", items.Where(item => Text(item, "type") == "userMessage")
+                    .SelectMany(item => ArrayOf(item, "content")).Select(content => Text(content, "text")));
+                var answer = string.Join("\n", items.Where(item => Text(item, "type") == "agentMessage")
+                    .Select(item => Text(item, "text")));
+                var thinking = string.Join("\n", items.Where(item => Text(item, "type") == "reasoning")
+                    .SelectMany(item => ArrayOf(item, "summary")).Where(item => item.ValueKind == JsonValueKind.String)
+                    .Select(item => item.GetString()));
+                return new LocalTurn(folder, provider, "", id, question, answer, thinking);
+            }).Where(turn => turn.Question.Length + turn.Answer.Length > 0).ToArray();
+        });
+
+    private static IEnumerable<JsonElement> ArrayOf(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var array) &&
+        array.ValueKind == JsonValueKind.Array ? array.EnumerateArray() : [];
 
     private static string Text(JsonElement element, string name) =>
-        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString() ?? "" : "";
 }

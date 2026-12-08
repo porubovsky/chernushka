@@ -82,9 +82,19 @@ sealed partial class WorkspaceWindow
         status.Text = T("История Antigravity обновлена", "Antigravity history refreshed");
     }
 
-    private async Task LoadImportedGemini(Guid conversation, string folder, string id)
+    private async Task LoadImportedTranscript(Engine engine, Guid conversation, string folder, string id)
     {
-        var entries = await Task.Run(() => AntigravityHistory.Transcript(folder, id));
+        LocalTurn[] entries;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            if (engine.Gemini) entries = await Task.Run(() => AntigravityHistory.Transcript(folder, id));
+            else if (engine.Codex && engine.Find() is { } executable)
+                entries = await CodexSessions.Transcript(executable, engine.Name, folder, id, timeout.Token);
+            else return;
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or System.Text.Json.JsonException or
+            InvalidOperationException or System.ComponentModel.Win32Exception) { return; }
         if (entries.Length == 0 || conversation != chatId || running is not null) return;
         chats[SessionKey] = conversation;
         turns[conversation] = entries.Select(turn => (Control)StoredTurn(turn)).ToList();

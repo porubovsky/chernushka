@@ -12,6 +12,7 @@ sealed partial class WorkspaceWindow
 {
     private readonly ToggleSwitch automatic = new();
     private ModelChoice[] routerCatalog = [];
+    private ModelChoice[] codexCatalog = [];
     private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
     private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null)
     {
@@ -39,6 +40,7 @@ sealed partial class WorkspaceWindow
         return Engine.All.Where(engine => Credential(engine) is not null).SelectMany(engine =>
         {
             IEnumerable<ModelChoice> options = engine.Models.Select(id => new ModelChoice(engine, id, id));
+            if (engine.Codex) options = codexCatalog.Concat(options);
             if (engine.Router) options = routerCatalog.Concat(options);
             if (engine.Gemini)
                 options = options.Concat(modelCatalog.Select(entry =>
@@ -98,11 +100,14 @@ sealed partial class WorkspaceWindow
         search.TextChanged += (_, _) => Filter();
         dialog.Opened += async (_, _) =>
         {
+            var loads = new List<Task>();
             if (routerCatalog.Length == 0 && Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
-            {
-                await RefreshOpenRouter();
-                if (dialog.IsVisible) { choices = AvailableModels(); Filter(); }
-            }
+                loads.Add(RefreshOpenRouter());
+            if (codexCatalog.Length == 0 && Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
+                Credential(codex) is not null && codex.Find() is { } executable)
+                loads.Add(RefreshCodex(codex, executable));
+            await Task.WhenAll(loads);
+            if (dialog.IsVisible) { choices = AvailableModels(); Filter(); }
         };
         void Choose()
         {
@@ -118,6 +123,18 @@ sealed partial class WorkspaceWindow
             Children = { search, list, Action(T("Выбрать", "Choose"), Choose) }
         };
         await dialog.ShowDialog(this);
+    }
+
+    private async Task RefreshCodex(Engine engine, string executable)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var choices = await CodexSessions.Models(executable, timeout.Token);
+            codexCatalog = choices.Select(model => new ModelChoice(engine, model.Id, model.Name)).ToArray();
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or JsonException or
+            InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 
     private async Task RefreshOpenRouter()
