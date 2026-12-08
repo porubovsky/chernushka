@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <ApplicationIcon>../PoruBot.ico</ApplicationIcon>
-    <Version>3.4.0-preview.1</Version>
+    <Version>3.4.0-preview.2</Version>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />

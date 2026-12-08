@@ -72,18 +72,24 @@ sealed class WorkspaceWindow : Window
     private readonly TextBox scope = new();
     private readonly ComboBox provider = new() { ItemsSource = Engine.All, SelectedIndex = 0 };
     private readonly ComboBox model = new() { IsEditable = true };
+    private readonly Dictionary<(string, string), string> modelCatalog = new();
     private readonly ComboBox effort = new() { ItemsSource = new[] { "", "minimal", "low", "medium", "high", "xhigh", "max" }, SelectedIndex = 0 };
     private readonly ComboBox profile = new() { SelectedIndex = 0 };
     private readonly ComboBox history = new();
     private readonly ToggleSwitch allCommands = new();
     private readonly ToggleSwitch allFolders = new();
     private readonly ToggleSwitch outsideSandbox = new();
+    private readonly ToggleSwitch web = new();
+    private readonly Dictionary<Guid, List<(string Question, string Answer)>> context = new();
+    private readonly Dictionary<(string Provider, string Folder, string Session), Guid> chats = new();
+    private readonly Dictionary<Guid, (string Provider, string Model, string? Session)> routes = new();
+    private Guid chatId = Guid.NewGuid();
     private readonly ToggleSwitch account = new();
     private readonly ToggleSwitch plan = new();
     private readonly Button send = new();
     private readonly Button stop = new() { IsVisible = false };
     private readonly Button repeat = new() { IsEnabled = false };
-    private readonly Dictionary<(string Provider, string Folder, string Session), List<Control>> turns = new();
+    private readonly Dictionary<Guid, List<Control>> turns = new();
     private readonly Dictionary<Engine, string> keys = new();
     private Engine? lastEngine;
     private string? session;
@@ -98,7 +104,7 @@ sealed class WorkspaceWindow : Window
     private string sidebarPage = "projects";
     private Engine Engine => (Engine)provider.SelectedItem!;
     private bool UsesAccount => !image && Engine.SupportsAccount && account.IsChecked == true;
-    private (string, string, string) Conversation => (Engine.Name, settings.Folder.ToUpperInvariant(), session ?? "");
+    private (string, string, string) SessionKey => (Engine.Name, settings.Folder.ToUpperInvariant(), session ?? "");
 
     public WorkspaceWindow(Settings settings)
     {
@@ -129,6 +135,8 @@ sealed class WorkspaceWindow : Window
         allFolders.Content = T("Все доступные папки", "All accessible folders");
         outsideSandbox.Content = T("Команды без песочницы", "Commands outside sandbox");
         plan.Content = T("Только план", "Plan only");
+        web.Content = T("Доступ к веб-инструментам", "Allow web tools");
+        web.IsChecked = settings.AllowWeb;
         account.Content = T("Аккаунт CLI", "CLI account");
         allCommands.IsChecked = settings.AllCommands;
         allFolders.IsChecked = settings.AllFolders;
@@ -189,6 +197,7 @@ sealed class WorkspaceWindow : Window
         {
             if (running is not null || image == value) return;
             image = value;
+            chatId = Guid.NewGuid();
             provider.ItemsSource = value ? Engine.All.Where(item => item.Gemini || item.Codex).ToArray() : Engine.All;
             provider.SelectedIndex = 0;
             promptOverride = null;
@@ -248,11 +257,14 @@ sealed class WorkspaceWindow : Window
         {
             if (updatingHistory || running is not null) return;
             session = (history.SelectedItem as SavedSession)?.Id;
+            chatId = session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid();
+            if (session is not null && !routes.ContainsKey(chatId))
+                routes[chatId] = (Engine.Name, "", session);
             lastPrompt = null;
             repeat.IsEnabled = false;
             ShowConversation();
         };
-        foreach (var item in new[] { allCommands, allFolders, outsideSandbox, account })
+        foreach (var item in new[] { allCommands, allFolders, outsideSandbox, account, web })
             item.IsCheckedChanged += (_, _) => SaveAccess();
         send.Click += async (_, _) => await Run();
         stop.Click += (_, _) => running?.Cancel();
@@ -310,7 +322,7 @@ sealed class WorkspaceWindow : Window
     private void SaveAccess()
     {
         settings = settings with { AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
-            OutsideSandbox = outsideSandbox.IsChecked == true, UseCliAccount = account.IsChecked == true };
+            OutsideSandbox = outsideSandbox.IsChecked == true, UseCliAccount = account.IsChecked == true, AllowWeb = web.IsChecked == true };
         key.IsVisible = !UsesAccount;
         Save();
     }
@@ -335,8 +347,9 @@ sealed class WorkspaceWindow : Window
         else
         {
             items.Children.AddRange([Heading(T("Модель и подключение", "Model and connection")), provider, model, effort, key,
+                Action(T("Загрузить модели Antigravity", "Load Antigravity models"), LoadModels),
                 account, Action(T("Сохранить ключ", "Save key"), SaveKey), plan,
-                Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox]);
+                Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox, web]);
         }
         // Controls move between cards when the sidebar changes.
         foreach (var control in items.Children) control.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -349,7 +362,8 @@ sealed class WorkspaceWindow : Window
         if (provider.SelectedItem is not Engine selected) return;
         if (lastEngine is { } previous) keys[previous] = key.Text ?? "";
         lastEngine = selected;
-        model.ItemsSource = selected.Models;
+        model.ItemsSource = selected.Gemini && modelCatalog.Count > 0
+            ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
         model.SelectedIndex = 0;
         model.IsEnabled = !image;
         effort.IsEnabled = !image;
@@ -360,11 +374,47 @@ sealed class WorkspaceWindow : Window
         { key.Text = ""; }
         account.IsVisible = !image && selected.SupportsAccount;
         key.IsVisible = !UsesAccount;
-        session = null;
+        session = routes.TryGetValue(chatId, out var route) && route.Provider == selected.Name ? route.Session : null;
         lastPrompt = null;
         repeat.IsEnabled = false;
         RefreshHistory();
         ShowConversation();
+    }
+
+    private async Task LoadModels()
+    {
+        if (!Engine.Gemini || image || running is not null) return;
+        var secret = UsesAccount ? "" : key.Text?.Trim() ?? "";
+        if (!UsesAccount && secret.Length == 0)
+        {
+            status.Text = T("Добавьте API-ключ", "Add an API key");
+            return;
+        }
+        var selected = Engine;
+        var query = new AgentRequest(selected, secret, settings.Folder, "", "", false,
+            settings, "", true, modelCatalog, null, UsesAccount);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            status.Text = T("Загружаю каталог…", "Loading model catalog…");
+            var output = await Agent.Run(query, _ => { }, deadline.Token);
+            if (Engine != selected || image || running is not null) return;
+            var entries = Agent.ParseGeminiCatalog(output.Stdout).ToArray();
+            if (output.Code != 0 || entries.Length == 0)
+            {
+                status.Text = T("Каталог недоступен", "Model catalog unavailable");
+                return;
+            }
+            modelCatalog.Clear();
+            foreach (var entry in entries) modelCatalog[(entry.Name, entry.Effort)] = entry.Id;
+            model.ItemsSource = entries.Select(entry => entry.Name).Distinct().ToArray();
+            model.SelectedIndex = 0;
+            status.Text = T("Каталог обновлён", "Model catalog refreshed");
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        {
+            status.Text = T("Каталог недоступен", "Model catalog unavailable");
+        }
     }
 
     private void SaveKey()
@@ -388,6 +438,7 @@ sealed class WorkspaceWindow : Window
     private void SetFolder(string path)
     {
         settings = settings with { Folder = path };
+        chatId = Guid.NewGuid();
         session = null;
         lastPrompt = null;
         repeat.IsEnabled = false;
@@ -439,7 +490,7 @@ sealed class WorkspaceWindow : Window
     {
         transcript.Children.Clear();
         if (provider.SelectedItem is not Engine _) return;
-        if (turns.TryGetValue(Conversation, out var messages)) transcript.Children.AddRange(messages);
+        if (turns.TryGetValue(chatId, out var messages)) transcript.Children.AddRange(messages);
         if (transcript.Children.Count == 0)
             transcript.Children.Add(Card(new TextBlock { Text = T("Здесь появится ответ агента.", "The agent’s response will appear here.") }));
         scroll.ScrollToEnd();
@@ -487,10 +538,21 @@ sealed class WorkspaceWindow : Window
         { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
 
         var selected = Engine;
-        var source = Conversation;
+        var source = chatId;
         var modelName = (model.Text ?? model.SelectedItem as string ?? "").Trim();
+        var hasRoute = routes.TryGetValue(source, out var previousRoute);
+        var resume = !image && hasRoute && previousRoute.Provider == selected.Name &&
+            (previousRoute.Model.Length == 0 || previousRoute.Model == modelName) ? previousRoute.Session : null;
+        var payload = text;
+        if (!image && resume is null && context.TryGetValue(source, out var historyTurns) && historyTurns.Count > 0)
+        {
+            string Clip(string value) => value.Length <= 2000 ? value : value[..2000] + "…";
+            var excerpt = string.Join("\n\n", historyTurns.TakeLast(5)
+                .Select(turn => $"User: {Clip(turn.Question)}\nAssistant: {Clip(turn.Answer)}"));
+            payload = $"Previous conversation for context. Do not repeat completed actions.\n\n{excerpt}\n\nCurrent request:\n{text}";
+        }
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""), plan.IsChecked == true,
-            settings, text, false, new Dictionary<(string, string), string>(), session, UsesAccount);
+            settings, payload, false, new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
         using var cancellation = new CancellationTokenSource();
         running = cancellation;
         lastPrompt = text;
@@ -528,16 +590,17 @@ sealed class WorkspaceWindow : Window
                 var reply = Agent.Parse(selected, output, secret);
                 message.Text = string.Join("\n\n", new[] { reply.Answer, reply.Diagnostics, reply.Usage,
                     reply.Cost is { } cost ? $"≈ ${cost:0.00####}" : "" }.Where(item => !string.IsNullOrWhiteSpace(item)));
+                if (reply.Success)
+                {
+                    if (!context.TryGetValue(source, out var priorTurns)) context[source] = priorTurns = [];
+                    priorTurns.Add((Redact(text), Redact(reply.Answer)));
+                    if (priorTurns.Count > 5) priorTurns.RemoveAt(0);
+                    routes[source] = (selected.Name, modelName, reply.SessionId ?? resume);
+                }
                 if (reply.Success && reply.SessionId is { } id)
                 {
                     session = id;
-                    var destination = Conversation;
-                    if (source != destination)
-                    {
-                        turns.Remove(source);
-                        if (turns.TryGetValue(destination, out var existing)) existing.AddRange(messages);
-                        else turns[destination] = messages;
-                    }
+                    chats[SessionKey] = source;
                     var title = Redact(text).Split('\n')[0].Trim();
                     settings = settings with { Sessions = (settings.Sessions ?? []).Append(
                         new SavedSession(id, selected.Name, settings.Folder, title[..Math.Min(title.Length, 84)]))

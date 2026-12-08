@@ -37,11 +37,11 @@ jobs:
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
-          Compress-Archive -Path publish/* -DestinationPath Chernushka-3.4.0-preview.1-Windows-x64.zip
+          Compress-Archive -Path publish/* -DestinationPath Chernushka-3.4.0-preview.2-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: Chernushka-Windows-x64
-          path: Chernushka-3.4.0-preview.1-Windows-x64.zip
+          path: Chernushka-3.4.0-preview.2-Windows-x64.zip
 
   release:
     if: github.ref == 'refs/heads/preview/windows-avalonia'
@@ -58,15 +58,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag=v3.4.0-windows-preview.1
-          asset=Chernushka-3.4.0-preview.1-Windows-x64.zip
+          tag=v3.4.0-windows-preview.2
+          asset=Chernushka-3.4.0-preview.2-Windows-x64.zip
           unzip -tq "$asset"
           if gh release view "$tag" --json assets >/dev/null 2>&1; then
             gh release view "$tag" --json assets --jq ".assets[].name" | grep -Fx "$asset" || gh release upload "$tag" "$asset"
             exit
           fi
           gh release create "$tag" "$asset" --target "$GITHUB_SHA" --prerelease \
-            --title 'Chernushka 3.4.0 · Windows preview 1' --notes-file - <<'NOTES'
+            --title 'Chernushka 3.4.0 · Windows preview 2' --notes-file - <<'NOTES'
           ### Windows x64
 
           Распакуйте ZIP целиком и запустите `Chernushka.exe`. .NET входит в сборку. Интерфейс использует Avalonia, Skia и Inter. Есть обычный вид, IDE, скрываемые панели, системная, светлая и тёмная темы.

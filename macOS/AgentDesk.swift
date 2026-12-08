@@ -201,6 +201,7 @@ struct Panel: View {
 
     private func selectSession(_ id: String?, title: String? = nil, loadConversation: Bool = true) {
         conversationLoad?.cancel()
+        transferredTurns = []
         repeatLast = nil
         selectedSession = id.map { SessionSelection(id: $0, workspace: SavedSession.workspace(folder), title: title) }
         runner.clearResult(preserveModels: true)
@@ -589,13 +590,22 @@ struct Panel: View {
         }
         let selectedAutomatically = routed?.id
         let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let geminiEffort = effort.isEmpty ? "low" : effort
         let catalogID = runner.models.first {
-            $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.effort == effort
+            $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.effort == geminiEffort
         }?.id
         let isExactGeminiID = name.wholeMatch(of: /gemini-[a-z0-9.\-]+-(minimal|low|medium|high|xhigh|max)/) != nil
         let exactID = catalogID ?? (isExactGeminiID ? name : nil)
         let chosen = engine
         let resumedID = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
+        let carriedPrompt: String? = prompt.map { text in
+            guard resumedID == nil, !transferredTurns.isEmpty, preservedMode == nil else { return text }
+            let context = transferredTurns.map {
+                "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
+            }.joined(separator: "\n\n")
+            return "Previous conversation for context. Do not repeat completed actions.\n" + context
+                + "\n\nCurrent request:\n" + text
+        }
         let selectedMode = preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
         let allowAll = useCommands && allowAllCommands
@@ -628,8 +638,8 @@ struct Panel: View {
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
-                             prompt: prompt, commands: commands, allFolders: allFolders,
-                             outsideSandbox: outsideSandbox, sessionID: resumedID, account: account)
+                             prompt: carriedPrompt, commands: commands, allFolders: allFolders,
+                             outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb, historyPrompt: prompt)
             }
             if prompt != nil { repeatLast = runTask }
             runTask()
@@ -805,6 +815,19 @@ struct Panel: View {
     @State private var importedConversations: [SavedSession] = []
     @State private var pendingImported: SavedSession?
     @State private var currentPrompt = ""
+    @State private var transferredTurns: [HistoryEntry] = []
+    @AppStorage("allowAgentWeb") private var allowAgentWeb = false
+
+    private func preserveConversation() {
+        let root = SavedSession.workspace(folder)
+        let candidates = history.entries.filter { entry in
+            !entry.response.isEmpty && !entry.isImage && SavedSession.workspace(entry.folder) == root
+                && ((entry.id == runner.completedEntry?.id && entry.response == runner.response) ||
+                    (entry.sessionID != nil && entry.sessionID == selectedSessionID))
+        }
+        let known = Set(transferredTurns.map(\.id))
+        transferredTurns = Array((transferredTurns + candidates.reversed().filter { !known.contains($0.id) }).suffix(5))
+    }
 
     private var isChatLayout: Bool { ideMode && !imageMode }
     private var projectFolders: [String] {
@@ -843,8 +866,8 @@ struct Panel: View {
     }
 
     private var chatTurns: [HistoryEntry] {
-        guard !selectedSessionID.isEmpty else { return [] }
-        return history.entries.filter {
+        guard !selectedSessionID.isEmpty else { return transferredTurns }
+        return transferredTurns + history.entries.filter {
             $0.sessionID == selectedSessionID && $0.engine == engine.rawValue && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
         }.reversed()
     }
@@ -1052,7 +1075,6 @@ struct Panel: View {
         automaticModel = false
         if engine != choice.provider {
             agentEngine = choice.provider
-            selectSession(nil)
         }
         model = choice.id
         effort = ""
@@ -1475,6 +1497,9 @@ struct Panel: View {
                             Button { showFallbackSettings = true } label: { Image(systemName: "arrow.triangle.branch") }
                                 .accessibilityLabel(tr("Резервные провайдеры", "Fallback providers"))
                                 .help(tr("Резервные провайдеры", "Fallback providers")).disabled(runner.working)
+                            if engine == .deepseek || engine == .claude || engine == .router {
+                                Toggle(tr("Веб", "Web"), isOn: $allowAgentWeb).disabled(runner.working)
+                            }
                             Toggle(tr("Авто", "Auto"), isOn: $automaticModel)
                                 .help(tr("Выбирает модель локально для новых разговоров. Активную сессию не переносит между провайдерами.", "Selects a model locally for new conversations. Active sessions stay with their provider."))
                                 .disabled(runner.working)
@@ -1693,6 +1718,7 @@ struct Panel: View {
             .onChange(of: key.wrappedValue) { _ in queueKeySave() }
             .onChange(of: rememberAPIKeys) { if $0 { saveCurrentKey() } else { keySaveDebounce?.cancel() } }
             .onChange(of: folder) { value in
+                transferredTurns = []
                 UserDefaults.standard.set(value, forKey: "folder")
                 var folders = UserDefaults.standard.dictionary(forKey: "engineProjectFolders") ?? [:]
                 folders[engine.rawValue] = value
@@ -1707,6 +1733,10 @@ struct Panel: View {
             }
             .onChange(of: path.wrappedValue) { _ in repeatLast = nil }
             .onChange(of: model) { _ in
+                if !runner.working && !selectedSessionID.isEmpty && pendingAutoRun == nil {
+                    preserveConversation()
+                    selectedSession = nil
+                }
                 if (!codexAccountMode || codexCatalog?.modelsLoaded == true) && !reasoningEfforts.contains(effort) {
                     effort = ""
                 }
@@ -1759,6 +1789,7 @@ struct Panel: View {
                 }.padding(20).frame(width: 440)
             }
             .onChange(of: engineContext) { _ in
+                if pendingImported == nil && pendingCodexSession == nil && pendingAutoRun == nil { preserveConversation() }
                 conversationLoad?.cancel()
                 repeatLast = nil
                 selectedSession = nil

@@ -338,7 +338,7 @@ final class Runner: ObservableObject {
     }
 
     func start(engine: Engine, path: String, folder: String, key: String, model: String,
-               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false) {
+               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil) {
         guard !working else { return }
         canRetryWithAnotherProvider = false
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -357,13 +357,13 @@ final class Runner: ObservableObject {
             task.currentDirectoryURL = URL(fileURLWithPath: folder)
         }
         task.environment = engine.environment(key: key, account: account)
-        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account)
+        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb)
         run(task, engine: engine, key: key, prompt: prompt, timeout: prompt == nil ? 25 : timeout,
-            model: model, resumedSessionID: sessionID)
+            model: model, resumedSessionID: sessionID, historyPrompt: historyPrompt)
     }
 
     private func run(_ task: Process, engine: Engine, key: String, prompt: String?, timeout: Int?,
-                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil) {
+                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil, historyPrompt: String? = nil) {
         if prompt != nil { fileChanges = [] }
         let installing = installerCompletion != nil
         let output = Pipe()
@@ -718,7 +718,7 @@ final class Runner: ObservableObject {
                             && Self.isProviderUnavailable(failure)
                         self.completedEntry = HistoryEntry(id: UUID(), timestamp: start,
                             engine: engine.rawValue, model: redact(completedModel), folder: directory.path,
-                            sessionID: completedID, prompt: String(redact(prompt).prefix(131_072)),
+                            sessionID: completedID, prompt: String(redact(historyPrompt ?? prompt).prefix(131_072)),
                             thinking: finalThinking, response: String(answer.prefix(262_144)),
                             status: self.status, duration: self.lastDuration)
                     }

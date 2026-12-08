@@ -164,9 +164,10 @@ enum Engine: String, CaseIterable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false) -> [String] {
+    func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false) -> [String] {
         let selection = model.isEmpty ? [] : ["--model", model]
-        let thinking = effort.isEmpty ? [] : ["--effort", effort]
+        let resolvedEffort = self == .gemini && effort.isEmpty && model.lowercased().hasPrefix("gemini ") ? "low" : effort
+        let thinking = resolvedEffort.isEmpty ? [] : ["--effort", resolvedEffort]
         let folders = allFolders && !catalog && mode != "plan" ? ["--add-dir", "/"] : []
         switch self {
         case .gemini:
@@ -191,6 +192,7 @@ enum Engine: String, CaseIterable {
                     "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
                     "--settings", commandSettings] + folders + selection + thinking
                 + (sessionID.map { ["--resume", $0] } ?? [])
+                + (allowWeb ? ["--allowedTools", "WebFetch,WebSearch"] : [])
         }
     }
 }

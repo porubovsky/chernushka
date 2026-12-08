@@ -45,7 +45,7 @@ record SavedSession(string Id, string Engine, string Folder, string Title)
     public override string ToString() => Title;
 }
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
-    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue")
+    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue", bool AllowWeb = false)
 {
     private static readonly string DirectoryPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PoruBot Agent");
@@ -143,10 +143,21 @@ static class Agent
             if (r.SessionId is { } conversation) args.AddRange(["--conversation", conversation]);
             args.AddRange(["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
                 sandbox ? "--sandbox" : "--sandbox=false", "--mode", r.Plan ? "plan" : "accept-edits"]);
+            if (model.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase) && effort.Length == 0)
+                effort = "low";
             if (r.Models.TryGetValue((model, effort), out var id)) { model = id; effort = ""; }
             else if (System.Text.RegularExpressions.Regex.IsMatch(model, @"^gemini-.*-(minimal|low|medium|high|xhigh|max)$"))
                 effort = "";
             else if (effort.Length > 0 && r.Engine.Models.Contains(model)) { model += "-" + effort; effort = ""; }
+            if (model.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase))
+            {
+                var catalogArgs = new List<string> { "--settings", JsonSerializer.Serialize(options), "models" };
+                var catalog = await Child(executable, catalogArgs, r.Folder, "", environment, token);
+                var entry = ParseGeminiCatalog(catalog.Stdout).FirstOrDefault(item =>
+                    item.Name.Equals(model, StringComparison.OrdinalIgnoreCase) &&
+                    item.Effort.Equals(effort, StringComparison.OrdinalIgnoreCase));
+                if (entry.Id is not null) { model = entry.Id; effort = ""; }
+            }
             if (model.Length == 0) effort = "";
             payload = JsonSerializer.Serialize(new { @event = "user", message = new { content = payload } }) + "\n";
         }
@@ -160,6 +171,7 @@ static class Agent
         {
             args.AddRange(["-p", "--verbose", "--output-format", "stream-json", "--no-session-persistence",
                 "--permission-mode", r.Plan ? "plan" : "acceptEdits", "--disallowedTools", "Bash,PowerShell,Monitor"]);
+            if (r.Access.AllowWeb) args.AddRange(["--allowedTools", "WebFetch,WebSearch"]);
         }
 
         args.AddRange(folders);
@@ -181,6 +193,18 @@ static class Agent
         });
     }
 
+    internal static IEnumerable<(string Id, string Name, string Effort)> ParseGeminiCatalog(string output)
+    {
+        foreach (var line in output.Split('\n'))
+        {
+            var columns = line.Trim().Split('\t', 2);
+            if (columns.Length != 2) continue;
+            var match = System.Text.RegularExpressions.Regex.Match(columns[1], @"^(.+) \((Low|Medium|High|XHigh|Max|Minimal)\)$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (match.Success) yield return (columns[0], match.Groups[1].Value, match.Groups[2].Value.ToLowerInvariant());
+        }
+    }
+
     private static async Task<string> Install(Engine engine, Action<string> status, CancellationToken token)
     {
         var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
@@ -195,6 +219,15 @@ static class Agent
                 temporary.FullName, "", [], token);
             token.ThrowIfCancellationRequested();
             if (download.Code != 0) throw new InvalidOperationException(download.Stderr);
+            using (var reader = File.OpenText(Path.Combine(temporary.FullName, filename)))
+            {
+                var prefix = new char[512];
+                var count = await reader.ReadAsync(prefix.AsMemory(), token);
+                if (count == 0 || new string(prefix, 0, count).TrimStart().StartsWith('<'))
+                    throw new InvalidOperationException(T(
+                        "Сайт вернул веб-страницу вместо установщика. Для Claude Code можно использовать официальный пакет WinGet: winget install Anthropic.ClaudeCode",
+                        "The download returned a web page instead of the installer. For Claude Code, use the official WinGet package: winget install Anthropic.ClaudeCode"));
+            }
             status(T($"Устанавливаю {engine.Binary}…", $"Installing {engine.Binary}…"));
             var install = engine.Codex
                 ? await Child(Path.Combine(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -203,7 +236,16 @@ static class Agent
                 : await Child(Path.Combine(system, "cmd.exe"), ["/d", "/c", filename],
                     temporary.FullName, "", [], token);
             token.ThrowIfCancellationRequested();
-            if (install.Code != 0) throw new InvalidOperationException(install.Stderr + "\n" + install.Stdout);
+            if (install.Code != 0)
+            {
+                var details = install.Stderr + "\n" + install.Stdout;
+                if (details.Contains("App unavailable in region", StringComparison.OrdinalIgnoreCase) ||
+                    details.Contains("<!DOCTYPE html", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(T(
+                        "Установщик Claude Code получил страницу ограничения доступа. Попробуйте официальный пакет WinGet: winget install Anthropic.ClaudeCode",
+                        "The Claude Code installer received an access restriction page. Try the official WinGet package: winget install Anthropic.ClaudeCode"));
+                throw new InvalidOperationException(details);
+            }
             return engine.Find() ?? throw new InvalidOperationException(T("CLI не найден после установки.", "CLI not found after installation."));
         }
         finally { try { temporary.Delete(true); } catch (IOException) { } }
