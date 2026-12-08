@@ -286,3 +286,40 @@ enum CodexConnection {
         return timeout
     }
 }
+
+enum AntigravitySessionIndex {
+    static func load() -> [SavedSession] {
+        let db = Engine.home + "/.gemini/antigravity-cli/conversation_summaries.db"
+        guard FileManager.default.isReadableFile(atPath: db) else { return [] }
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = ["-readonly", "-json", db,
+            "SELECT conversation_id, substr(title,1,160) AS title, workspace_uris FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 200"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return [] }
+            return (try JSONDecoder().decode([Row].self, from: data)).flatMap(\.sessions)
+        } catch { return [] }
+    }
+
+    private struct Row: Decodable {
+        let conversation_id: String?
+        let title: String
+        let workspace_uris: String
+
+        var sessions: [SavedSession] {
+            guard let id = conversation_id, UUID(uuidString: id) != nil,
+                  let uris = try? JSONDecoder().decode([String].self, from: Data(workspace_uris.utf8)) else { return [] }
+            return uris.compactMap { uri in
+                guard let url = URL(string: uri), url.isFileURL else { return nil }
+                return SavedSession(id: id, engine: Engine.gemini.rawValue, folder: SavedSession.workspace(url.path),
+                    title: title.isEmpty ? tr("Разговор без названия", "Untitled conversation") : title)
+            }
+        }
+    }
+}

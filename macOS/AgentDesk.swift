@@ -42,6 +42,7 @@ struct Panel: View {
     @State private var showRunHistory = false
     @State private var browseCodexAfterHistory = false
     @State private var pendingRestore: HistoryEntry?
+    @State private var restoringConversationOnly = false
     @State private var pendingCodexSession: CodexConnection.Session?
     @State private var conversationLoad: Task<Void, Never>?
     @State private var showThinking = false
@@ -50,12 +51,23 @@ struct Panel: View {
     @State private var repeatLast: (() -> Void)?
     @AppStorage("cliPath") private var cliPath = Runner.executable
     // New windows inherit the last choice, then keep their own working context.
-    @State private var folder = UserDefaults.standard.string(forKey: "folder") ?? ""
+    @State private var folder: String = {
+        let defaults = UserDefaults.standard
+        let engine = defaults.string(forKey: "agentEngine") ?? defaults.string(forKey: "selectedEngine") ?? Engine.gemini.rawValue
+        return defaults.dictionary(forKey: "engineProjectFolders")?[engine] as? String
+            ?? defaults.string(forKey: "folder") ?? ""
+    }()
     @State private var agentEngine = Engine(rawValue: UserDefaults.standard.string(forKey: "agentEngine")
         ?? UserDefaults.standard.string(forKey: "selectedEngine") ?? "") ?? .gemini
     @State private var imageEngine = Engine(rawValue: UserDefaults.standard.string(forKey: "imageEngine") ?? "") ?? .gemini
     private var engine: Engine { engineSelection.wrappedValue }
-    private var engineSelection: Binding<Engine> { imageMode ? $imageEngine : $agentEngine }
+    private var engineSelection: Binding<Engine> {
+        Binding(get: { imageMode ? imageEngine : agentEngine }, set: { next in
+            guard next != engine, !editorDirty else { return }
+            if imageMode { imageEngine = next } else { agentEngine = next }
+            folder = UserDefaults.standard.dictionary(forKey: "engineProjectFolders")?[next.rawValue] as? String ?? ""
+        })
+    }
     @State private var keys: [Engine: String] = [:]
     @AppStorage("rememberAPIKeys") private var rememberAPIKeys = false
     @State private var changedKeys: Set<Engine> = []
@@ -215,12 +227,13 @@ struct Panel: View {
         selectSession(session.id, title: session.title)
     }
 
-    private func openHistory(_ entry: HistoryEntry) {
+    private func openHistory(_ entry: HistoryEntry, conversationOnly: Bool = false) {
         guard !runner.working, !editorDirty, let provider = Engine(rawValue: entry.engine) else { return }
         let previous = engineContext
         imageMode = entry.isImage
         if entry.isImage { imageEngine = provider } else { agentEngine = provider }
         if !entry.folder.isEmpty { folder = entry.folder }
+        restoringConversationOnly = conversationOnly
         pendingRestore = entry
         if engineContext == previous { restorePendingHistory() }
         showRunHistory = false
@@ -239,7 +252,9 @@ struct Panel: View {
         // Keep the saved outgoing prompt as-is, including any template present at the time.
         profile = .free
         if !entry.isImage { model = entry.model }
-        request = entry.prompt
+        request = restoringConversationOnly ? "" : entry.prompt
+        if restoringConversationOnly { currentPrompt = "" }
+        restoringConversationOnly = false
         editedPrompt = nil
         runner.restore(entry)
     }
@@ -738,7 +753,64 @@ struct Panel: View {
     @AppStorage("autoSelectTaskModel") private var automaticModel = false
     @State private var showConnectionSettings = false
     @State private var editorDirty = false
-    @State private var showProjectEditor = true
+    @State private var showProjectEditor = false
+    @State private var showIDESettings = false
+    @State private var showIDEProjects = true
+    @State private var importedConversations: [SavedSession] = []
+    @State private var pendingImported: SavedSession?
+    @State private var currentPrompt = ""
+
+    private var isChatLayout: Bool { ideMode && !imageMode }
+    private var projectFolders: [String] {
+        let configured = UserDefaults.standard.dictionary(forKey: "engineProjectFolders")?.values.compactMap { $0 as? String } ?? []
+        let known = savedSessions.map(\.folder) + history.entries.map(\.folder) + configured
+        return Array(Set(([folder] + known).filter { !$0.isEmpty }.map(SavedSession.workspace))).sorted()
+    }
+
+    private var projectSessionList: [SavedSession] {
+        let root = SavedSession.workspace(folder)
+        var seen = Set<String>()
+        return (savedSessions + importedConversations).filter {
+            $0.folder == root && seen.insert($0.engine + "/" + $0.id).inserted
+        }
+    }
+
+    private var chatTurns: [HistoryEntry] {
+        guard !selectedSessionID.isEmpty else { return [] }
+        return history.entries.filter {
+            $0.sessionID == selectedSessionID && $0.engine == engine.rawValue && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
+        }.reversed()
+    }
+
+    private func openProjectSession(_ session: SavedSession) {
+        guard !editorDirty, !runner.working, let provider = Engine(rawValue: session.engine) else { return }
+        if let local = projectConversations.first(where: { $0.sessionID == session.id && $0.engine == session.engine }) {
+            openHistory(local, conversationOnly: true)
+        } else {
+            let previous = engineContext
+            agentEngine = provider
+            folder = session.folder
+            request = ""
+            currentPrompt = ""
+            if previous == engineContext { selectSession(session.id, title: session.title) }
+            else { pendingImported = session }
+        }
+    }
+
+    private func loadImportedConversations() async {
+        let path = codexExecutable
+        async let codex: [SavedSession] = Task.detached {
+            guard let path else { return [] }
+            return ((try? CodexConnection.sessions(executable: path)) ?? []).map {
+                SavedSession(id: $0.id, engine: Engine.codex.rawValue,
+                             folder: SavedSession.workspace($0.cwd), title: $0.title)
+            }
+        }.value
+        async let agy = Task.detached { AntigravitySessionIndex.load() }.value
+        let sessions = await codex + agy
+        let known = Set(projectFolders)
+        if !Task.isCancelled { importedConversations = sessions.filter { known.contains($0.folder) } }
+    }
 
     private var projectConversations: [HistoryEntry] {
         guard !folder.isEmpty else { return [] }
@@ -815,6 +887,49 @@ struct Panel: View {
         }.padding(20).frame(width: 440)
     }
 
+    private var chatCanvas: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    ForEach(chatTurns) { entry in
+                        chatTurn(prompt: entry.prompt, thinking: entry.thinking, response: entry.response)
+                    }
+                    if runner.working || chatTurns.isEmpty {
+                        chatTurn(prompt: currentPrompt, thinking: runner.thinking, response: runner.response)
+                    }
+                    if runner.working || !runner.diagnostics.isEmpty {
+                        Text(runner.status).font(.caption).foregroundStyle(.secondary)
+                        if !runner.diagnostics.isEmpty {
+                            DisclosureGroup(tr("Диагностика CLI", "CLI diagnostics")) { Text(runner.diagnostics).textSelection(.enabled) }
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("chat-bottom")
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            }
+            .frame(minHeight: 240, maxHeight: .infinity)
+            .onChange(of: runner.response) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: runner.thinking) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: selectedSessionID) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
+        }
+    }
+
+    private func chatTurn(prompt: String, thinking: String, response: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !prompt.isEmpty {
+                HStack {
+                    Spacer(minLength: 30)
+                    Text(prompt).textSelection(.enabled).padding(10)
+                        .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+            if !thinking.isEmpty {
+                DisclosureGroup(tr("Размышления", "Thinking")) { AgentResponseView(response: thinking) }
+                    .font(.caption)
+            }
+            if !response.isEmpty { AgentResponseView(response: response) }
+        }
+    }
+
     private var workspace: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
@@ -881,29 +996,40 @@ struct Panel: View {
             .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
             .padding(.top, 12)
             HStack(alignment: .top, spacing: 16) {
+                if !isChatLayout || showIDEProjects || showIDESettings {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                    if ideMode && !imageMode {
+                    if isChatLayout && showIDEProjects {
                         GroupBox {
                             VStack(alignment: .leading, spacing: 8) {
+                                Menu(tr("Проекты", "Projects")) {
+                                    Button(tr("Открыть папку…", "Open folder…")) { chooseFolder() }
+                                    ForEach(projectFolders, id: \.self) { path in
+                                        Button(path) { folder = path; selectSession(nil); currentPrompt = ""; request = "" }
+                                    }
+                                }.disabled(editorDirty)
+                                if !folder.isEmpty { Text(URL(fileURLWithPath: folder).lastPathComponent).font(.headline) }
                                 Button(tr("Новый разговор", "New conversation")) {
                                     selectSession(nil)
                                     request = ""
+                                    currentPrompt = ""
                                     editedPrompt = nil
                                 }
-                                ForEach(projectConversations) { entry in
-                                    Button { if !editorDirty { openHistory(entry) } } label: {
+                                ForEach(projectSessionList, id: \.self.id) { session in
+                                    Button { openProjectSession(session) } label: {
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text(entry.prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? entry.engine)
-                                                .lineLimit(1)
-                                            Text(entry.model.isEmpty ? entry.engine : entry.engine + " · " + entry.model)
+                                            Text(session.title).lineLimit(1)
+                                            let model = projectConversations.first { $0.sessionID == session.id && $0.engine == session.engine }?.model ?? ""
+                                            Text(model.isEmpty ? session.engine : session.engine + " · " + model)
                                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                         }.frame(maxWidth: .infinity, alignment: .leading)
                                     }.buttonStyle(.plain)
+                                    .disabled(editorDirty)
                                 }
                             }.padding(5)
                         } label: { section(tr("Переписки проекта", "Project conversations"), icon: "bubble.left.and.bubble.right") }
                     }
+                    if !isChatLayout || showIDESettings {
                     GroupBox {
                         VStack(alignment: .leading, spacing: 9) {
                             Picker(imageMode ? tr("Генератор", "Generator") : tr("Движок", "Engine"), selection: engineSelection) {
@@ -982,10 +1108,12 @@ struct Panel: View {
                     } label: { section(tr("Запуск", "Run settings"), icon: "slider.horizontal.3") }
                     if !imageMode { accessControls }
                     }
+                    }
                     .padding(.trailing, 8)
                     .padding(.bottom, 8)
                     .disabled(runner.working)
                 }.frame(width: 320)
+                }
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -994,7 +1122,12 @@ struct Panel: View {
                             Text(tr("Картинка", "Image")).tag(true)
                         }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working)
                         if ideMode && !imageMode {
-                            Toggle(tr("Файлы", "Files"), isOn: $showProjectEditor).disabled(editorDirty)
+                            Button { showIDEProjects.toggle() } label: { Image(systemName: "sidebar.left") }
+                                .accessibilityLabel(tr("Проекты и переписки", "Projects and conversations"))
+                            Button { showIDESettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                                .accessibilityLabel(tr("Модель и настройки", "Model and settings"))
+                            Button { showProjectEditor.toggle() } label: { Image(systemName: "folder") }
+                                .accessibilityLabel(tr("Файлы", "Files")).disabled(editorDirty)
                             Toggle(tr("Автомодель", "Auto model"), isOn: $automaticModel)
                                 .help(tr("Выбирает быструю модель для коротких простых задач. Продолжения сохраняют модель разговора.", "Uses a fast model for short, simple tasks. Resumed conversations keep their model."))
                         }
@@ -1012,9 +1145,8 @@ struct Panel: View {
                             }
                         }
                     }
-                    if !imageMode && engine.supportsSessions {
-                        sessionMenu
-                    }
+                    if !imageMode && engine.supportsSessions && !isChatLayout { sessionMenu }
+                    if isChatLayout { chatCanvas }
                     section(imageMode ? tr("Описание картинки", "Image prompt") : tr("Задача", "Task"), icon: imageMode ? "photo" : "square.and.pencil")
                     TextEditor(text: $request)
                         .font(.system(size: 14)).lineSpacing(4)
@@ -1064,12 +1196,21 @@ struct Panel: View {
                             Button { repeatLast?() } label: { Label(tr("Повторить", "Repeat"), systemImage: "arrow.clockwise") }
                                 .disabled(repeatLast == nil)
                                 .help(tr("Повторно отправить последний запрос с прежними настройками. Действия агента могут повториться.", "Send the last request again with the same settings. Agent actions may be repeated."))
-                            Button { launch(text) } label: { Label(tr("Запустить", "Run"), systemImage: "play.fill") }
+                            Button {
+                                let outgoing = text
+                                launch(outgoing)
+                                if isChatLayout && runner.working {
+                                    currentPrompt = outgoing
+                                    request = ""
+                                    editedPrompt = nil
+                                }
+                            } label: { Label(tr("Запустить", "Run"), systemImage: "play.fill") }
                                 .keyboardShortcut(.return, modifiers: .command)
                                 .buttonStyle(.borderedProminent)
                                 .disabled((imageMode && imageProvider == nil) || !canUseConnection || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
+                    if !isChatLayout {
                     Divider()
                     DisclosureGroup(tr("Ход работы", "Activity"), isExpanded: $showActivity) {
                         if runner.activity.isEmpty {
@@ -1157,6 +1298,7 @@ struct Panel: View {
                     }.frame(minHeight: 220, maxHeight: .infinity)
                         .background(surface, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.20)))
+                    }
                 }
                 if ideMode && !imageMode && showProjectEditor {
                     ProjectEditor(root: folder, dirty: $editorDirty)
@@ -1171,6 +1313,9 @@ struct Panel: View {
 
     var body: some View {
         workspace
+            .task(id: isChatLayout ? "\(folder)|\(codexExecutable ?? "")" : "") {
+                if isChatLayout { await loadImportedConversations() }
+            }
             .sheet(isPresented: $showConnectionSettings) { connectionSettings }
             .background { windowPreferences }
             .task(id: engine) { @MainActor in
@@ -1186,6 +1331,9 @@ struct Panel: View {
             .onChange(of: rememberAPIKeys) { if $0 { saveCurrentKey() } else { keySaveDebounce?.cancel() } }
             .onChange(of: folder) { value in
                 UserDefaults.standard.set(value, forKey: "folder")
+                var folders = UserDefaults.standard.dictionary(forKey: "engineProjectFolders") ?? [:]
+                folders[engine.rawValue] = value
+                UserDefaults.standard.set(folders, forKey: "engineProjectFolders")
                 if selectedSessionID.isEmpty { selectedSession = nil }
                 repeatLast = nil
             }
@@ -1201,14 +1349,17 @@ struct Panel: View {
                 }
             }
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
-            .onChange(of: runner.completedEntry) { if let entry = $0 { history.insert(entry) } }
+            .onChange(of: runner.completedEntry) { if let entry = $0 {
+                history.insert(entry)
+                if entry.sessionID != nil { currentPrompt = "" }
+            } }
             .sheet(isPresented: $showRunHistory, onDismiss: {
                 if browseCodexAfterHistory {
                     browseCodexAfterHistory = false
                     showCodexHistory = true
                 }
             }) {
-                RunHistoryView(store: history, open: openHistory,
+                RunHistoryView(store: history, open: { openHistory($0) },
                                canBrowseCodex: codexExecutable != nil) {
                     browseCodexAfterHistory = true
                     showRunHistory = false
@@ -1257,6 +1408,10 @@ struct Panel: View {
                     selectCodexSession(session)
                 }
                 restorePendingHistory()
+                if let session = pendingImported {
+                    pendingImported = nil
+                    selectSession(session.id, title: session.title)
+                }
                 if !accountMode { loadKeychain(for: engine) }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {
