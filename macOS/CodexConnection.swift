@@ -289,22 +289,48 @@ enum CodexConnection {
 
 enum AntigravitySessionIndex {
     static func load() -> [SavedSession] {
+        let sql = """
+        SELECT conversation_id, substr(coalesce(nullif(trim(title), ''), trim(preview)),1,160) AS title, workspace_uris
+        FROM conversation_summaries WHERE trim(title) != '' OR trim(preview) != ''
+        ORDER BY last_modified_time DESC LIMIT 200
+        """
+        return (query(sql, as: [Row].self) ?? []).flatMap(\.sessions)
+    }
+
+    static func conversation(id: String) -> CodexConnection.Conversation? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        struct Chunk: Decodable { let user: String?; let agent: String? }
+        let rows = query("""
+        SELECT substr(user_body,1,2000) AS user, substr(agent_body,1,5000) AS agent
+        FROM conversations_fts WHERE conversation_id = '\(id)'
+        ORDER BY CAST(chunk_index AS INTEGER) DESC LIMIT 2
+        """, as: [Chunk].self) ?? []
+        let parts = rows.reversed().flatMap { row -> [String] in
+            var lines: [String] = []
+            if let user = row.user, !user.isEmpty { lines.append("**" + tr("Ты", "You") + "**\n\n" + user) }
+            if let agent = row.agent, !agent.isEmpty { lines.append("**Antigravity**\n\n" + agent) }
+            return lines
+        }
+        guard !parts.isEmpty else { return nil }
+        return .init(response: parts.joined(separator: "\n\n"), thinking: "")
+    }
+
+    private static func query<T: Decodable>(_ sql: String, as type: T.Type) -> T? {
         let db = Engine.home + "/.gemini/antigravity-cli/conversation_summaries.db"
-        guard FileManager.default.isReadableFile(atPath: db) else { return [] }
+        guard FileManager.default.isReadableFile(atPath: db) else { return nil }
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-        process.arguments = ["-readonly", "-json", db,
-            "SELECT conversation_id, substr(title,1,160) AS title, workspace_uris FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 200"]
+        process.arguments = ["-readonly", "-json", db, sql]
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return [] }
-            return (try JSONDecoder().decode([Row].self, from: data)).flatMap(\.sessions)
-        } catch { return [] }
+            guard process.terminationStatus == 0 else { return nil }
+            return (try JSONDecoder().decode(type, from: data))
+        } catch { return nil }
     }
 
     private struct Row: Decodable {

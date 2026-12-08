@@ -204,17 +204,25 @@ struct Panel: View {
         repeatLast = nil
         selectedSession = id.map { SessionSelection(id: $0, workspace: SavedSession.workspace(folder), title: title) }
         runner.clearResult(preserveModels: true)
-        guard loadConversation, let id, engine == .codex, let executable = codexExecutable else { return }
+        guard loadConversation, let id else { return }
+        let provider = engine
+        let executable = codexExecutable
+        guard provider == .gemini || (provider == .codex && executable != nil) else {
+            runner.status = tr("Сессия выбрана. Можно продолжить разговор.", "Session selected. You can continue it.")
+            return
+        }
         runner.status = tr("Загружаю разговор…", "Loading conversation…")
         conversationLoad = Task { @MainActor in
-            let conversation = try? await Task.detached {
-                try CodexConnection.conversation(executable: executable, id: id)
+            let conversation = await Task.detached {
+                if provider == .gemini { return AntigravitySessionIndex.conversation(id: id) }
+                guard let executable else { return nil }
+                return try? CodexConnection.conversation(executable: executable, id: id)
             }.value
-            guard !Task.isCancelled, selectedSessionID == id, engine == .codex, !runner.working else { return }
-            if let conversation {
+            guard !Task.isCancelled, selectedSessionID == id, engine == provider, !runner.working else { return }
+            if let conversation, !conversation.response.isEmpty || !conversation.thinking.isEmpty {
                 runner.showConversation(conversation)
             } else {
-                runner.status = tr("Не удалось загрузить ответ из диалога.", "Could not load the conversation response.")
+                runner.status = tr("В локальном индексе нет текста. Можно продолжить этот разговор.", "There is no transcript in the local index. You can continue this conversation.")
             }
         }
     }
@@ -569,11 +577,7 @@ struct Panel: View {
             return
         }
         let selectedAutomatically = ideMode && prompt != nil ? localModel(for: editedPrompt ?? request) : nil
-        let previousModel = ideMode && prompt != nil && !selectedSessionID.isEmpty
-            ? projectConversations.first { $0.sessionID == selectedSessionID && $0.engine == engine.rawValue }?.model
-            : nil
-        let name = selectedAutomatically ?? previousModel.flatMap { $0.isEmpty ? nil : $0 }
-            ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
         let catalogID = runner.models.first {
             $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.effort == effort
         }?.id
@@ -656,7 +660,37 @@ struct Panel: View {
         }
     }
 
-    private var accent: Color { Color(nsColor: .systemIndigo) }
+    @AppStorage("workspaceAppearance") private var workspaceAppearance = "system"
+    @AppStorage("workspaceAccent") private var workspaceAccent = "blue"
+    private var accent: Color {
+        switch workspaceAccent {
+        case "green": return Color(nsColor: .systemGreen)
+        case "orange": return Color(nsColor: .systemOrange)
+        case "gray": return Color(nsColor: .systemGray)
+        case "indigo": return Color(nsColor: .systemIndigo)
+        default: return Color(nsColor: .systemBlue)
+        }
+    }
+
+    private var appearanceMenu: some View {
+        Menu {
+            Picker(tr("Оформление", "Appearance"), selection: $workspaceAppearance) {
+                Text(tr("Системное", "System")).tag("system")
+                Text(tr("Светлое", "Light")).tag("light")
+                Text(tr("Тёмное", "Dark")).tag("dark")
+            }
+            Picker(tr("Цвет акцента", "Accent color"), selection: $workspaceAccent) {
+                Text(tr("Синий", "Blue")).tag("blue")
+                Text(tr("Зелёный", "Green")).tag("green")
+                Text(tr("Оранжевый", "Orange")).tag("orange")
+                Text(tr("Серый", "Gray")).tag("gray")
+                Text(tr("Фиолетовый", "Indigo")).tag("indigo")
+            }
+        } label: { Image(systemName: "paintpalette") }
+        .help(tr("Цветовая тема", "Color theme"))
+        .accessibilityLabel(tr("Цветовая тема", "Color theme"))
+        .fixedSize()
+    }
     private var surface: Color { Color(nsColor: .controlBackgroundColor) }
 
     private func section(_ title: String, icon: String) -> some View {
@@ -767,11 +801,32 @@ struct Panel: View {
         return Array(Set(([folder] + known).filter { !$0.isEmpty }.map(SavedSession.workspace))).sorted()
     }
 
+    @AppStorage("hiddenIDEConversations") private var hiddenIDEConversationData = Data()
+    private var hiddenIDEConversations: [String] {
+        (try? JSONDecoder().decode([String].self, from: hiddenIDEConversationData)) ?? []
+    }
+
+    private func sessionKey(_ session: SavedSession) -> String {
+        session.engine + "/" + session.folder + "/" + session.id
+    }
+
+    private func hideProjectSession(_ session: SavedSession) {
+        let key = sessionKey(session)
+        if !hiddenIDEConversations.contains(key),
+           let data = try? JSONEncoder().encode(hiddenIDEConversations + [key]) {
+            hiddenIDEConversationData = data
+        }
+        if selectedSessionID == session.id && engine.rawValue == session.engine {
+            selectSession(nil)
+            currentPrompt = ""
+        }
+    }
+
     private var projectSessionList: [SavedSession] {
         let root = SavedSession.workspace(folder)
         var seen = Set<String>()
         return (savedSessions + importedConversations).filter {
-            $0.folder == root && seen.insert($0.engine + "/" + $0.id).inserted
+            $0.folder == root && !hiddenIDEConversations.contains(sessionKey($0)) && seen.insert(sessionKey($0)).inserted
         }
     }
 
@@ -897,7 +952,7 @@ struct Panel: View {
                     if runner.working || chatTurns.isEmpty {
                         chatTurn(prompt: currentPrompt, thinking: runner.thinking, response: runner.response)
                     }
-                    if runner.working || !runner.diagnostics.isEmpty {
+                    if runner.working || !runner.diagnostics.isEmpty || (!selectedSessionID.isEmpty && runner.response.isEmpty && chatTurns.isEmpty) {
                         Text(runner.status).font(.caption).foregroundStyle(.secondary)
                         if !runner.diagnostics.isEmpty {
                             DisclosureGroup(tr("Диагностика CLI", "CLI diagnostics")) { Text(runner.diagnostics).textSelection(.enabled) }
@@ -978,6 +1033,7 @@ struct Panel: View {
                     Text(tr("Обычный", "Classic")).tag(false)
                     Text("IDE").tag(true)
                 }.pickerStyle(.segmented).fixedSize().disabled(editorDirty)
+                appearanceMenu
                 Picker(tr("Язык", "Language"), selection: $interfaceLanguage) {
                     Text("Русский").tag("ru")
                     Text("English").tag("en")
@@ -1015,16 +1071,26 @@ struct Panel: View {
                                     currentPrompt = ""
                                     editedPrompt = nil
                                 }
+                                if !hiddenIDEConversations.isEmpty {
+                                    Button(tr("Вернуть скрытые", "Restore hidden")) { hiddenIDEConversationData = Data() }
+                                }
                                 ForEach(projectSessionList, id: \.self.id) { session in
+                                    HStack {
                                     Button { openProjectSession(session) } label: {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(session.title).lineLimit(1)
+                                                .fontWeight(selectedSessionID == session.id && engine.rawValue == session.engine ? .semibold : .regular)
                                             let model = projectConversations.first { $0.sessionID == session.id && $0.engine == session.engine }?.model ?? ""
                                             Text(model.isEmpty ? session.engine : session.engine + " · " + model)
                                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                         }.frame(maxWidth: .infinity, alignment: .leading)
                                     }.buttonStyle(.plain)
                                     .disabled(editorDirty)
+                                    Button { hideProjectSession(session) } label: { Image(systemName: "minus.circle") }
+                                        .buttonStyle(.borderless)
+                                        .help(tr("Убрать из списка", "Remove from list"))
+                                        .accessibilityLabel(tr("Убрать из списка", "Remove from list"))
+                                    }
                                 }
                             }.padding(5)
                         } label: { section(tr("Переписки проекта", "Project conversations"), icon: "bubble.left.and.bubble.right") }
@@ -1124,7 +1190,10 @@ struct Panel: View {
                         if ideMode && !imageMode {
                             Button { showIDEProjects.toggle() } label: { Image(systemName: "sidebar.left") }
                                 .accessibilityLabel(tr("Проекты и переписки", "Projects and conversations"))
-                            Button { showIDESettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                            Button {
+                                showIDESettings.toggle()
+                                if showIDESettings { showIDEProjects = false }
+                            } label: { Image(systemName: "slider.horizontal.3") }
                                 .accessibilityLabel(tr("Модель и настройки", "Model and settings"))
                             Button { showProjectEditor.toggle() } label: { Image(systemName: "folder") }
                                 .accessibilityLabel(tr("Файлы", "Files")).disabled(editorDirty)
@@ -1313,6 +1382,7 @@ struct Panel: View {
 
     var body: some View {
         workspace
+            .preferredColorScheme(workspaceAppearance == "dark" ? .dark : workspaceAppearance == "light" ? .light : nil)
             .task(id: isChatLayout ? "\(folder)|\(codexExecutable ?? "")" : "") {
                 if isChatLayout { await loadImportedConversations() }
             }
