@@ -54,7 +54,7 @@ sealed class DesktopApp : Application
     }
 }
 
-sealed class WorkspaceWindow : Window
+sealed partial class WorkspaceWindow : Window
 {
     private Settings settings;
     private readonly Grid shell = new() { RowDefinitions = new("Auto,*"), RowSpacing = 14, Margin = new(16) };
@@ -161,7 +161,7 @@ sealed class WorkspaceWindow : Window
             referenceLabel.Text = "";
         }), referenceLabel);
         composition.Children.AddRange([Heading(T("Задача", "Task")), request, scope, referenceRow,
-            Row(Action(T("Текст для отправки", "Text to send"), EditPrompt), repeat, stop, send)]);
+            Row(Action(T("Текст для отправки", "Text to send"), () => EditPrompt()), repeat, stop, send)]);
         composition.Children[^1].HorizontalAlignment = HorizontalAlignment.Right;
         scroll.Content = transcript;
         canvas.Children.AddRange([toolbar, scroll, composition]);
@@ -176,10 +176,14 @@ sealed class WorkspaceWindow : Window
                 Action(T("Картинка", "Image"), () => ChangeMode(true), image),
                 Action(T("Проекты", "Projects"), () => ToggleSidebar("projects")),
                 Action(T("Настройки", "Settings"), () => ToggleSidebar("settings")),
-                profile
+                profile, Action(T("Шаблон…", "Template…"), () => EditPrompt(true))
             ]);
+            if (!image)
+                toolbar.Children.AddRange([Action(T("Модели…", "Models…"), PickModel),
+                    Action(T("Резерв…", "Fallback…"), ConfigureRouting), automatic]);
             foreach (var control in toolbar.Children) control.Margin = new Thickness(0, 0, 6, 6);
             profile.IsVisible = !image;
+            toolbar.Children[5].IsVisible = !image && ProfileKey.Length > 0;
             scope.IsVisible = !image && profile.SelectedIndex > 0;
             referenceRow.IsVisible = image;
             Grid.SetRow(composition, ide && !image ? 2 : 1);
@@ -204,17 +208,6 @@ sealed class WorkspaceWindow : Window
             RefreshLayout();
             ShowConversation();
         }
-        var appearance = new ComboBox
-        {
-            ItemsSource = new[] { T("Системная", "System"), T("Светлая", "Light"), T("Тёмная", "Dark") },
-            SelectedIndex = settings.Theme switch { "light" => 1, "dark" => 2, _ => 0 }
-        };
-        appearance.SelectionChanged += (_, _) =>
-        {
-            settings = settings with { Theme = appearance.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" } };
-            ApplyTheme();
-            Save();
-        };
         var language = new ComboBox { ItemsSource = new[] { "Русский", "English" }, SelectedIndex = IsEnglish ? 1 : 0 };
         language.SelectionChanged += (_, _) =>
         {
@@ -237,9 +230,11 @@ sealed class WorkspaceWindow : Window
             Save();
             RefreshLayout();
         }
+        var appearanceButton = Action("◐", ShowAppearance);
+        ToolTip.SetTip(appearanceButton, T("Оформление", "Appearance"));
         var header = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 14 };
         header.Children.AddRange([new TextBlock { Text = "Chernushka", FontSize = 26, FontWeight = FontWeight.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center }, status, Row(classic, chat, appearance, language)]);
+            VerticalAlignment = VerticalAlignment.Center }, status, Row(classic, chat, appearanceButton, language)]);
         Grid.SetColumn(header.Children[1], 1);
         Grid.SetColumn(header.Children[2], 2);
         var scroller = new ScrollViewer { Content = sidebar, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -249,8 +244,20 @@ sealed class WorkspaceWindow : Window
         shell.Children.AddRange([Card(header), body]);
         Content = shell;
 
+        automatic.Content = T("Авто", "Auto");
+        automatic.IsChecked = settings.AutomaticModel;
+        automatic.IsCheckedChanged += (_, _) =>
+        {
+            settings = settings with { AutomaticModel = automatic.IsChecked == true };
+            Save();
+        };
+        request.KeyDown += (_, args) =>
+        {
+            if (args.Key == Avalonia.Input.Key.Enter && args.KeyModifiers == Avalonia.Input.KeyModifiers.Control)
+            { args.Handled = true; _ = Run(); }
+        };
         provider.SelectionChanged += (_, _) => ChangeProvider();
-        profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; promptOverride = null; };
+        profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; promptOverride = null; };
         request.TextChanged += (_, _) => promptOverride = null;
         scope.TextChanged += (_, _) => promptOverride = null;
         history.SelectionChanged += (_, _) =>
@@ -270,6 +277,8 @@ sealed class WorkspaceWindow : Window
         stop.Click += (_, _) => running?.Cancel();
         repeat.Click += async (_, _) => await Run(lastPrompt);
         Closing += (_, _) => running?.Cancel();
+        ActualThemeVariantChanged += (_, _) => RefreshPalette();
+        Opened += (_, _) => RefreshPalette();
         ApplyTheme();
         ChangeProvider();
         RefreshLayout();
@@ -283,13 +292,6 @@ sealed class WorkspaceWindow : Window
         row.Children.AddRange(controls);
         return row;
     }
-
-    private static Border Card(Control child) => new()
-    {
-        Child = child, Padding = new Thickness(12), CornerRadius = new CornerRadius(12),
-        Background = new SolidColorBrush(Color.Parse("#187187A6")), BorderBrush = new SolidColorBrush(Color.Parse("#406A7F9B")),
-        BorderThickness = new Thickness(1)
-    };
 
     private static Button Action(string label, Action handler, bool active = false)
     {
@@ -305,11 +307,6 @@ sealed class WorkspaceWindow : Window
         button.Click += async (_, _) => await handler();
         return button;
     }
-
-    private void ApplyTheme() => RequestedThemeVariant = settings.Theme switch
-    {
-        "dark" => ThemeVariant.Dark, "light" => ThemeVariant.Light, _ => ThemeVariant.Default
-    };
 
     private void Save()
     {
@@ -499,28 +496,49 @@ sealed class WorkspaceWindow : Window
     private string Outgoing()
     {
         var text = request.Text?.Trim() ?? "";
-        string mode = profile.SelectedIndex switch
+        var mode = ProfileKey;
+        if (image || mode.Length == 0) return text;
+        return string.Join("\n\n", new[] { TemplateFor(mode), text, scope.Text?.Trim() ?? "" }.Where(item => item.Length > 0));
+    }
+
+    private string ProfileKey => profile.SelectedIndex switch
         {
             1 => "code", 2 => "data", 3 => "question", _ => ""
         };
-        if (image || mode.Length == 0) return text;
+
+    private string TemplateFor(string mode)
+    {
         var fallback = mode switch
         {
             "code" => T("Выполни задачу с минимальными правками. Проверь результат.", "Make the smallest relevant changes. Verify the result."),
             "data" => T("Проанализируй данные и кратко объясни выводы.", "Analyze the data and briefly explain the findings."),
             _ => T("Ответь прямо и кратко.", "Answer directly and concisely.")
         };
-        return string.Join("\n\n", new[] { settings.PromptTemplates?.GetValueOrDefault(mode) ?? fallback,
-            text, scope.Text?.Trim() ?? "" }.Where(item => item.Length > 0));
+        return settings.PromptTemplates?.GetValueOrDefault(mode) ?? fallback;
     }
 
-    private async Task EditPrompt()
+    private async Task EditPrompt(bool template = false)
     {
-        var editor = new TextBox { Text = promptOverride ?? Outgoing(), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
+        var mode = ProfileKey;
+        if (template && mode.Length == 0) return;
+        var editor = new TextBox { Text = template ? TemplateFor(mode) : promptOverride ?? Outgoing(),
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
         var dialog = new Window { Title = T("Текст для отправки", "Text to send"), Width = 650, Height = 460,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, RequestedThemeVariant = RequestedThemeVariant };
         var layout = new Grid { RowDefinitions = new("*,Auto"), Margin = new Thickness(14), RowSpacing = 10 };
-        var save = Action(T("Применить", "Apply"), () => { promptOverride = editor.Text; dialog.Close(); });
+        var save = Action(T("Применить", "Apply"), () =>
+        {
+            if (template)
+            {
+                var templates = new Dictionary<string, string>(settings.PromptTemplates ?? []);
+                templates[mode] = editor.Text ?? "";
+                settings = settings with { PromptTemplates = templates };
+                promptOverride = null;
+                Save();
+            }
+            else promptOverride = editor.Text;
+            dialog.Close();
+        });
         Grid.SetRow(save, 1);
         layout.Children.AddRange([editor, save]);
         dialog.Content = layout;
@@ -531,15 +549,18 @@ sealed class WorkspaceWindow : Window
     {
         if (running is not null) return;
         var text = previous ?? promptOverride ?? Outgoing();
-        var secret = UsesAccount ? "" : key.Text?.Trim() ?? "";
         if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
         { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
-        if (!UsesAccount && secret.Length == 0)
+        if (!image && settings.AutomaticModel && !routes.ContainsKey(chatId) &&
+            AutomaticModel(request.Text ?? text) is { } automaticChoice)
+            SelectModel(automaticChoice);
+        if (!UsesAccount && string.IsNullOrWhiteSpace(key.Text))
         { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
 
         var selected = Engine;
+        var secret = UsesAccount ? "" : key.Text!.Trim();
         var source = chatId;
-        var modelName = (model.Text ?? model.SelectedItem as string ?? "").Trim();
+        var modelName = (!string.IsNullOrWhiteSpace(model.Text) ? model.Text : model.SelectedItem as string ?? "").Trim();
         var hasRoute = routes.TryGetValue(source, out var previousRoute);
         var resume = !image && hasRoute && previousRoute.Provider == selected.Name &&
             (previousRoute.Model.Length == 0 || previousRoute.Model == modelName) ? previousRoute.Session : null;
@@ -558,14 +579,15 @@ sealed class WorkspaceWindow : Window
         lastPrompt = text;
         send.IsVisible = false;
         stop.IsVisible = true;
-        repeat.IsEnabled = sidebar.IsEnabled = false;
+        repeat.IsEnabled = sidebar.IsEnabled = automatic.IsEnabled = false;
         var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
+        var agentHeading = Heading(selected.Name + (modelName.Length > 0 ? " · " + modelName : ""));
         var card = Card(new StackPanel
         {
             Spacing = 8,
             Children = { Heading(T("Вы", "You")), new SelectableTextBlock { Text = Redact(text), TextWrapping = TextWrapping.Wrap },
-                progress, Heading(T("Агент", "Agent")), message }
+                progress, agentHeading, message }
         });
         if (!turns.TryGetValue(source, out var messages)) turns[source] = messages = [];
         messages.Add(card);
@@ -588,6 +610,33 @@ sealed class WorkspaceWindow : Window
                 var output = await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token);
                 cancellation.Token.ThrowIfCancellationRequested();
                 var reply = Agent.Parse(selected, output, secret);
+                if (settings.AutomaticModel && FailedToConnect(reply) &&
+                    !System.Text.RegularExpressions.Regex.IsMatch(output.Stdout,
+                        "tool_use|command_execution|file_change|function_call", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                {
+                    var fallback = AvailableModels().FirstOrDefault(option => option.Provider != selected && Economy(option) &&
+                        (settings.FallbackProviders ?? []).Contains(option.Provider.Name));
+                    if (fallback is not null && Credential(fallback.Provider) is { } fallbackKey)
+                    {
+                        var fallbackNote = T("Резервный запуск", "Fallback run") + $" · {selected.Name} → {fallback.Provider.Name}";
+                        progress.Text = fallbackNote;
+                        var fallbackAccess = settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = false };
+                        var replacement = requestData with { Engine = fallback.Provider, Key = fallbackKey, Account = fallbackKey.Length == 0,
+                            Model = fallback.Id, Effort = "", SessionId = null, Access = fallbackAccess,
+                            Prompt = settings.ShareFallbackContext ? payload : text };
+                        output = await Agent.Run(replacement, phase => ((IProgress<string>)reports).Report(fallbackNote + " · " + phase), cancellation.Token);
+                        cancellation.Token.ThrowIfCancellationRequested();
+                        reply = Agent.Parse(fallback.Provider, output, fallbackKey);
+                        if (reply.Success)
+                        {
+                            SelectModel(fallback);
+                            selected = fallback.Provider;
+                            modelName = fallback.Id;
+                            resume = null;
+                            agentHeading.Text = $"{selected.Name} · {modelName}";
+                        }
+                    }
+                }
                 message.Text = string.Join("\n\n", new[] { reply.Answer, reply.Diagnostics, reply.Usage,
                     reply.Cost is { } cost ? $"≈ ${cost:0.00####}" : "" }.Where(item => !string.IsNullOrWhiteSpace(item)));
                 if (reply.Success)
@@ -616,7 +665,7 @@ sealed class WorkspaceWindow : Window
         finally
         {
             running = null;
-            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = true;
+            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = automatic.IsEnabled = true;
             stop.IsVisible = false;
             scroll.ScrollToEnd();
         }

@@ -1,7 +1,7 @@
 name: Windows preview
 on:
   push:
-    branches: [preview/windows-avalonia]
+    branches: [preview/windows-avalonia, preview/windows-parity]
   workflow_dispatch:
 
 permissions:
@@ -37,11 +37,16 @@ jobs:
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
-          Compress-Archive -Path publish/* -DestinationPath Chernushka-3.4.0-preview.2-Windows-x64.zip
+          $name = if ($env:GITHUB_REF_NAME -eq 'preview/windows-parity') {
+            'Chernushka-Windows-x64-parity-test.zip'
+          } else { 'Chernushka-3.4.0-preview.2-Windows-x64.zip' }
+          Compress-Archive -Path publish/* -DestinationPath $name
       - uses: actions/upload-artifact@v4
         with:
           name: Chernushka-Windows-x64
-          path: Chernushka-3.4.0-preview.2-Windows-x64.zip
+          path: |
+            Chernushka-*-Windows-x64.zip
+            Chernushka-Windows-x64-parity-test.zip
 
   release:
     if: github.ref == 'refs/heads/preview/windows-avalonia'
