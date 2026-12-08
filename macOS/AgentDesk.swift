@@ -106,9 +106,9 @@ struct Panel: View {
         guard codexAccountMode, let codexExecutable else { return nil }
         return "\(codexExecutable):\(imageMode):\(codexCatalogRevision)"
     }
-    private var codexModels: [CodexConnection.Model] { codexCatalog?.models ?? [] }
+    private var codexModels: [CodexConnection.Model] { codexCatalog?.models ?? unifiedCodexModels }
     private var canUseConnection: Bool {
-        if codexAccountMode { return codexCatalog?.signedIn == true && !codexSigningIn }
+        if codexAccountMode { return (codexCatalog?.signedIn ?? unifiedCodexSignedIn) && !codexSigningIn }
         return accountMode || !key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var selectedCodexModel: CodexConnection.Model? {
@@ -556,7 +556,17 @@ struct Panel: View {
         editedPrompt = nil
     }
 
-    private func launch(_ prompt: String?) {
+    private func launch(_ prompt: String?, routed: UnifiedModel? = nil) {
+        if ideMode, !imageMode, automaticModel, routed == nil, let prompt,
+           selectedSessionID.isEmpty, let candidate = localModel(for: editedPrompt ?? request) {
+            if candidate.provider != engine {
+                pendingAutoRun = (prompt, candidate)
+                agentEngine = candidate.provider
+                return
+            }
+            launch(prompt, routed: candidate)
+            return
+        }
         if prompt != nil, !accountMode, rememberAPIKeys, changedKeys.contains(engine) { saveCurrentKey() }
         if imageMode, prompt != nil {
             guard let provider = imageProvider else { return }
@@ -576,7 +586,7 @@ struct Panel: View {
             run()
             return
         }
-        let selectedAutomatically = ideMode && prompt != nil ? localModel(for: editedPrompt ?? request) : nil
+        let selectedAutomatically = routed?.id
         let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
         let catalogID = runner.models.first {
             $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.effort == effort
@@ -603,7 +613,7 @@ struct Panel: View {
         let selectedEffort = selectedAutomatically != nil || (chosen == .gemini && (exactID != nil || name.isEmpty))
             || !reasoningEfforts.contains(effort) ? "" : effort
         let selectedModel = chosen == .gemini ? exactID ?? name
-            : codexAccountMode && !codexModels.contains(where: { $0.id == name }) ? "" : name
+            : routed == nil && codexAccountMode && !codexModels.contains(where: { $0.id == name }) ? "" : name
         if prompt != nil { conversationLoad?.cancel() }
         let run: (String) -> Void = { executable in
             let runTask = {
@@ -877,20 +887,131 @@ struct Panel: View {
         }
     }
 
-    private func localModel(for prompt: String) -> String? {
-        guard automaticModel, selectedSessionID.isEmpty, prompt.utf8.count <= 1600 else { return nil }
+    private struct UnifiedModel {
+        let provider: Engine
+        let name: String
+        let id: String
+        var key: String { provider.rawValue + "/" + id }
+
+        var economy: Bool {
+            let model = id.lowercased()
+            return ["flash", "haiku", "mini", "nano", ":free"].contains { model.contains($0) }
+        }
+
+        var advanced: Bool {
+            !economy && ["pro", "opus", "astra", "sonnet"].contains { id.lowercased().contains($0) }
+        }
+    }
+
+    @State private var unifiedCodexModels: [CodexConnection.Model] = []
+    @State private var unifiedGeminiModels: [ModelChoice] = []
+    @State private var unifiedRouterModels: [RouterModelIndex.Model] = []
+    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel)?
+    @State private var showUnifiedModels = false
+    @State private var modelSearch = ""
+
+    private func isConnected(_ provider: Engine) -> Bool {
+        let secret = (keys[provider] ?? Engine.inherited[provider.keyName] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch provider {
+        case .codex where codexCLIAccount:
+            return unifiedCodexSignedIn || codexCatalog?.signedIn == true
+        case .gemini where antigravityCLIAccount ?? legacyCLIAccount:
+            return Engine.gemini.resolve(cliPaths[provider.rawValue] ?? "") != nil
+        case .claude where claudeCLIAccount ?? legacyCLIAccount:
+            return Engine.claude.resolve(cliPaths[provider.rawValue] ?? "") != nil
+        default:
+            return !secret.isEmpty
+        }
+    }
+
+    @State private var unifiedCodexSignedIn = false
+
+    private var unifiedModels: [UnifiedModel] {
+        var seen = Set<String>()
+        return Engine.allCases.filter { isConnected($0) }.flatMap { provider -> [UnifiedModel] in
+            var available = provider.presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
+            switch provider {
+            case .gemini:
+                available += unifiedGeminiModels.map { UnifiedModel(provider: provider, name: $0.label, id: $0.id ?? $0.name) }
+            case .codex:
+                available += (unifiedCodexModels + codexModels).map { UnifiedModel(provider: provider, name: $0.displayName, id: $0.id) }
+            case .router:
+                available += unifiedRouterModels.map { UnifiedModel(provider: provider, name: $0.id, id: $0.id) }
+            default: break
+            }
+            let settings = settingsByEngine.filter { $0.key.hasPrefix(provider.rawValue + ".") && !$0.key.hasSuffix(".image") }
+            available += settings.values.map { UnifiedModel(provider: provider, name: $0.model, id: $0.model) }
+            return available + [UnifiedModel(provider: provider, name: tr("По умолчанию", "Default"), id: "")]
+        }.filter { seen.insert($0.key).inserted }
+    }
+
+    private func refreshUnifiedModels() async {
+        for provider in Engine.allCases { loadKeychain(for: provider) }
+        async let routerIDs = RouterModelIndex.load()
+        let executable = codexExecutable
+        if let executable, codexCLIAccount {
+            if let catalog = await Task.detached(operation: {
+                try? CodexConnection.catalog(executable: executable)
+            }).value, !Task.isCancelled {
+                unifiedCodexModels = catalog.models
+                unifiedCodexSignedIn = catalog.signedIn
+            }
+        }
+        let ids = await routerIDs
+        if !Task.isCancelled { unifiedRouterModels = ids }
+    }
+
+    private func localModel(for prompt: String) -> UnifiedModel? {
         let words = prompt.lowercased().split { !$0.isLetter }
         let simple = ["translate", "summarize", "explain", "переведи", "объясни", "резюмируй"]
-        guard let first = words.first, simple.contains(String(first)), words.count <= 110 else { return nil }
-        switch engine {
-        case .deepseek: return "deepseek-flash"
-        case .claude: return "haiku"
-        case .router: return "~anthropic/claude-haiku-latest"
-        case .gemini:
-            return runner.models.first { $0.id?.contains("flash") == true && $0.effort == "low" }?.id
-        case .codex:
-            return codexModels.first { $0.id.hasSuffix("-mini") }?.id
+        let easy = prompt.utf8.count <= 1600 && words.count <= 110
+            && words.first.map { simple.contains(String($0)) } == true && profile != .code
+        let candidates = unifiedModels.filter { easy ? $0.economy : $0.advanced }
+        if easy {
+            let routerPrices = Dictionary(unifiedRouterModels.compactMap { model in
+                model.indicativeCost.map { (model.id, $0) }
+            }, uniquingKeysWith: min)
+            let priced = candidates.compactMap { choice -> (UnifiedModel, Double)? in
+                if choice.provider == .deepseek && choice.id == "deepseek-flash" { return (choice, 0.00066) }
+                if choice.provider == .router, let price = routerPrices[choice.id] { return (choice, price) }
+                return nil
+            }
+            if let cheapest = priced.min(by: { $0.1 < $1.1 }) { return cheapest.0 }
+        } else {
+            if let strong = candidates.first(where: { $0.provider == engine && !$0.id.contains("sonnet") }) { return strong }
+            if let pro = candidates.first(where: { $0.provider == .deepseek }) { return pro }
         }
+        return candidates.first { $0.provider == engine } ?? candidates.first
+    }
+
+    private func selectUnifiedModel(_ choice: UnifiedModel) {
+        automaticModel = false
+        if engine != choice.provider {
+            agentEngine = choice.provider
+            selectSession(nil)
+        }
+        model = choice.id
+        effort = ""
+        showUnifiedModels = false
+    }
+
+    private var unifiedModelPicker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(tr("Найти модель или провайдера", "Find model or provider"), text: $modelSearch)
+            List {
+                ForEach(unifiedModels.filter {
+                    modelSearch.isEmpty || ($0.provider.rawValue + " " + $0.name).localizedCaseInsensitiveContains(modelSearch)
+                }, id: \.key) { choice in
+                    Button { selectUnifiedModel(choice) } label: {
+                        VStack(alignment: .leading) {
+                            Text(choice.name)
+                            Text(choice.provider.rawValue).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.buttonStyle(.plain)
+                }
+            }
+            Button(tr("Закрыть", "Close")) { showUnifiedModels = false }
+        }.padding(16).frame(width: 520, height: 440)
     }
 
     private var connectionSettings: some View {
@@ -942,6 +1063,14 @@ struct Panel: View {
         }.padding(20).frame(width: 440)
     }
 
+    private var agentCostLabel: String? {
+        guard let cost = runner.reportedCost else { return nil }
+        let source = runner.costFromRouter ? tr("OpenRouter ≈", "OpenRouter ≈")
+            : runner.costFromDeepSeek ? tr("DeepSeek, пиковый тариф ≈", "DeepSeek peak rate ≈")
+            : tr("Оценка CLI ≈", "CLI estimate ≈")
+        return source + " " + cost.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
+    }
+
     private var chatCanvas: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -956,6 +1085,14 @@ struct Panel: View {
                         Text(runner.status).font(.caption).foregroundStyle(.secondary)
                         if !runner.diagnostics.isEmpty {
                             DisclosureGroup(tr("Диагностика CLI", "CLI diagnostics")) { Text(runner.diagnostics).textSelection(.enabled) }
+                        }
+                    }
+                    if let usage = runner.usage {
+                        HStack(spacing: 12) {
+                            metric(tr("Вход", "Input"), usage.input_tokens)
+                            metric(tr("Выход", "Output"), usage.output_tokens)
+                            metric(tr("Кэш", "Cache"), usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? usage.cached_input_tokens)
+                            if let label = agentCostLabel { Text(label).font(.caption).foregroundStyle(.secondary) }
                         }
                     }
                     Color.clear.frame(height: 1).id("chat-bottom")
@@ -1197,8 +1334,12 @@ struct Panel: View {
                                 .accessibilityLabel(tr("Модель и настройки", "Model and settings"))
                             Button { showProjectEditor.toggle() } label: { Image(systemName: "folder") }
                                 .accessibilityLabel(tr("Файлы", "Files")).disabled(editorDirty)
-                            Toggle(tr("Автомодель", "Auto model"), isOn: $automaticModel)
-                                .help(tr("Выбирает быструю модель для коротких простых задач. Продолжения сохраняют модель разговора.", "Uses a fast model for short, simple tasks. Resumed conversations keep their model."))
+                            Button(automaticModel ? tr("Модель: Авто", "Model: Auto") : tr("Модели…", "Models…")) {
+                                showUnifiedModels = true
+                            }.disabled(runner.working)
+                            Toggle(tr("Авто", "Auto"), isOn: $automaticModel)
+                                .help(tr("Выбирает модель локально для новых разговоров. Активную сессию не переносит между провайдерами.", "Selects a model locally for new conversations. Active sessions stay with their provider."))
+                                .disabled(runner.working)
                         }
                         if !imageMode {
                             Picker(tr("Режим работы", "Task mode"), selection: $profile) {
@@ -1268,7 +1409,7 @@ struct Panel: View {
                             Button {
                                 let outgoing = text
                                 launch(outgoing)
-                                if isChatLayout && runner.working {
+                                if isChatLayout && (runner.working || pendingAutoRun != nil) {
                                     currentPrompt = outgoing
                                     request = ""
                                     editedPrompt = nil
@@ -1276,7 +1417,7 @@ struct Panel: View {
                             } label: { Label(tr("Запустить", "Run"), systemImage: "play.fill") }
                                 .keyboardShortcut(.return, modifiers: .command)
                                 .buttonStyle(.borderedProminent)
-                                .disabled((imageMode && imageProvider == nil) || !canUseConnection || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(isChatLayout && automaticModel && selectedSessionID.isEmpty && localModel(for: request) != nil)) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                     if !isChatLayout {
@@ -1339,11 +1480,7 @@ struct Panel: View {
                             metric(tr("Всего", "Total"), usage.total_tokens)
                         }
                     }
-                    if let cost = runner.reportedCost {
-                        Text((runner.costFromRouter ? tr("По тарифам OpenRouter: ≈", "OpenRouter estimate: ≈") : tr("Оценка CLI: ≈", "CLI estimate: ≈"))
-                             + cost.formatted(.currency(code: "USD").precision(.fractionLength(2...6))))
-                            .font(.caption)
-                    }
+                    if let label = agentCostLabel { Text(label).font(.caption) }
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             if let url = runner.generatedImage {
@@ -1386,6 +1523,8 @@ struct Panel: View {
             .task(id: isChatLayout ? "\(folder)|\(codexExecutable ?? "")" : "") {
                 if isChatLayout { await loadImportedConversations() }
             }
+            .task(id: isChatLayout) { if isChatLayout { await refreshUnifiedModels() } }
+            .sheet(isPresented: $showUnifiedModels) { unifiedModelPicker }
             .sheet(isPresented: $showConnectionSettings) { connectionSettings }
             .background { windowPreferences }
             .task(id: engine) { @MainActor in
@@ -1483,6 +1622,10 @@ struct Panel: View {
                     selectSession(session.id, title: session.title)
                 }
                 if !accountMode { loadKeychain(for: engine) }
+                if let pending = pendingAutoRun, pending.model.provider == engine {
+                    pendingAutoRun = nil
+                    launch(pending.prompt, routed: pending.model)
+                }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {
                 Button(tr("Скопировать команду", "Copy command")) {
@@ -1498,6 +1641,9 @@ struct Panel: View {
             }
             .onChange(of: runner.status) { status in
                 showDiagnostics = status.hasPrefix(tr("Не удалось создать картинку", "Could not generate the image")) || status.hasPrefix("Antigravity ") || status.hasPrefix(tr("CLI завершился", "CLI exited")) || status.hasPrefix(tr("Каталог не получен", "Could not load the catalog")) || status.hasPrefix(tr("Установка завершилась", "Installation failed"))
+            }
+            .onChange(of: runner.models) { value in
+                if engine == .gemini, !value.isEmpty { unifiedGeminiModels = value }
             }
             .onChange(of: runner.models) { models in
                 guard model.isEmpty, let first = models.first(where: {

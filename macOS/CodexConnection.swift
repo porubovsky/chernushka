@@ -349,3 +349,28 @@ enum AntigravitySessionIndex {
         }
     }
 }
+
+enum RouterModelIndex {
+    struct Model: Decodable {
+        let id: String
+        let pricing: [String: String]?
+        let supported_parameters: [String]?
+
+        var indicativeCost: Double? {
+            guard let pricing, let inputText = pricing["prompt"], let outputText = pricing["completion"],
+                  let input = Double(inputText), let output = Double(outputText),
+                  input.isFinite, output.isFinite, input >= 0, output >= 0 else { return nil }
+            return 1000 * input + 300 * output
+        }
+    }
+
+    static func load() async -> [Model] {
+        struct Catalog: Decodable { let data: [Model] }
+        let url = URL(string: "https://openrouter.ai/api/v1/models")!
+        let request = URLRequest(url: url, timeoutInterval: 8)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let catalog = try? JSONDecoder().decode(Catalog.self, from: data) else { return [] }
+        return catalog.data.filter { $0.supported_parameters?.contains("tools") == true }
+    }
+}

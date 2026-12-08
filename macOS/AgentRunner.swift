@@ -10,6 +10,7 @@ struct Usage: Decodable {
     var total_tokens: Int?
     var cached_input_tokens: Int?
     var cache_read_input_tokens: Int?
+    var cache_creation_input_tokens: Int?
 }
 
 private struct ModelTokenUsage: Decodable {
@@ -181,6 +182,7 @@ final class Runner: ObservableObject {
     @Published var usage: Usage?
     @Published var reportedCost: Double?
     @Published private(set) var costFromRouter = false
+    @Published private(set) var costFromDeepSeek = false
     private var pricingJob: Task<Void, Never>?
     @Published var models: [ModelChoice] = []
     @Published private(set) var finishedSession: SavedSession?
@@ -200,6 +202,7 @@ final class Runner: ObservableObject {
         usage = nil
         reportedCost = nil
         costFromRouter = false
+        costFromDeepSeek = false
         activity = []
         generatedImage = nil
         finishedSession = nil
@@ -215,6 +218,21 @@ final class Runner: ObservableObject {
         if let path = entry.imagePath, FileManager.default.fileExists(atPath: path) {
             generatedImage = URL(fileURLWithPath: path)
         }
+    }
+
+    private static func deepSeekEstimate(model: String, usage: Usage) -> Double? {
+        // USD per million tokens, peak rates from DeepSeek's published pricing.
+        let rate: (input: Double, cache: Double, output: Double)
+        switch model {
+        case "deepseek-flash", "deepseek-flash[1m]": rate = (0.30, 0.006, 1.20)
+        case "deepseek-v4-pro", "deepseek-v4-pro[1m]": rate = (1.32, 0.044, 3.96)
+        default: return nil
+        }
+        guard let input = usage.input_tokens, let output = usage.output_tokens else { return nil }
+        let cache = usage.cache_read_input_tokens ?? 0
+        let cacheWrite = usage.cache_creation_input_tokens ?? 0
+        return ((Double(input) + Double(cacheWrite)) * rate.input + Double(cache) * rate.cache
+                + Double(output) * rate.output) / 1_000_000
     }
 
     func showConversation(_ conversation: CodexConnection.Conversation) {
@@ -244,6 +262,7 @@ final class Runner: ObservableObject {
         pricingJob?.cancel()
         reportedCost = nil
         costFromRouter = false
+        costFromDeepSeek = false
         generatedImage = nil
         let name = codex == nil ? provider.name : "ChatGPT"
         status = tr("\(name) создаёт картинку…", "\(name) is generating an image…")
@@ -360,6 +379,7 @@ final class Runner: ObservableObject {
             pricingJob?.cancel()
             reportedCost = nil
             costFromRouter = false
+        costFromDeepSeek = false
             generatedImage = nil
             finishedSession = nil
         }
@@ -571,6 +591,10 @@ final class Runner: ObservableObject {
                     self.usage = engine == .codex ? openAIUsage : final?.usage
                     self.reportedCost = engine == .claude ? final?.total_cost_usd : nil
                     self.costFromRouter = engine == .router
+                    self.costFromDeepSeek = engine == .deepseek
+                    if engine == .deepseek, let usage = self.usage {
+                        self.reportedCost = Self.deepSeekEstimate(model: completedModel, usage: usage)
+                    }
                     if engine == .router, let modelUsage = pricedUsage {
                         self.pricingJob = Task { [weak self] in
                             let estimate = await RouterPricing.estimate(modelUsage)
