@@ -377,7 +377,7 @@ sealed class AgentWindow : Form
     }
 
     private Engine Selected => (Engine)engine.SelectedItem!;
-    private bool AccountMode => !ImageMode && !Selected.Router && signIn.SelectedIndex == 1;
+    private bool AccountMode => !ImageMode && Selected.SupportsAccount && signIn.SelectedIndex == 1;
     private bool ImageMode => modeChoice.SelectedIndex == 1;
     private string WorkingFolder => folder.Tag as string ?? "";
 
@@ -482,7 +482,7 @@ sealed class AgentWindow : Form
 
     private void UpdateAccess()
     {
-        signIn.Visible = !ImageMode && !Selected.Router;
+        signIn.Visible = !ImageMode && Selected.SupportsAccount;
         key.Parent!.Visible = saveKey.Visible = !AccountMode;
         accountHelp.Visible = AccountMode;
         profile.Visible = !ImageMode;

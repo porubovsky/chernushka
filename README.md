@@ -25,6 +25,7 @@
 | Antigravity | Gemini из Google AI Studio | Аккаунт CLI |
 | Codex | OpenAI | ChatGPT на macOS, аккаунт CLI на Windows |
 | Claude Code | Anthropic | Аккаунт CLI |
+| DeepSeek | DeepSeek API-ключ. Агент работает через Claude Code с прямым подключением к DeepSeek. |
 | OpenRouter через Claude Code | OpenRouter | Требуется API-ключ |
 
 Для «Аккаунта CLI» кнопка «Как войти…» покажет команду входа. В режиме «ChatGPT» на macOS Chernushka использует текущую сессию Codex CLI. Если сессии ещё нет, кнопка «Войти через ChatGPT…» откроет вход в браузере.

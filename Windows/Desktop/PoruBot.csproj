@@ -9,7 +9,7 @@
     <AssemblyName>Chernushka</AssemblyName>
     <Product>Chernushka</Product>
     <ApplicationIcon>../PoruBot.ico</ApplicationIcon>
-    <Version>3.0.1</Version>
+    <Version>3.0.2</Version>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
   <ItemGroup>

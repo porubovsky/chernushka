@@ -13,12 +13,15 @@ record Engine(string Name, string Binary, string Key, string Installer, string[]
             ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]),
         new("Claude Code", "claude", "ANTHROPIC_API_KEY", "https://claude.ai/install.cmd", ["sonnet", "haiku", "opus"]),
         new("Codex", "codex", "CODEX_API_KEY", "https://chatgpt.com/codex/install.ps1", ["gpt-5.4-mini", "gpt-5.4"]),
+        new("DeepSeek", "claude", "DEEPSEEK_API_KEY", "https://claude.ai/install.cmd", ["deepseek-flash", "deepseek-v4-pro"]),
         new("OpenRouter", "claude", "OPENROUTER_API_KEY", "https://claude.ai/install.cmd",
             ["~anthropic/claude-sonnet-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest"])
     ];
     public bool Gemini => Binary == "agy";
     public bool Codex => Binary == "codex";
     public string AccountCommand => Gemini ? "agy" : Codex ? "codex login" : "claude auth login";
+    public bool DeepSeek => Name == "DeepSeek";
+    public bool SupportsAccount => !Router && !DeepSeek;
     public bool Router => Name == "OpenRouter";
     public override string ToString() => Name;
 
@@ -89,7 +92,7 @@ static class Agent
     private static readonly string[] RemovedEnvironment =
     [
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
-        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
         "AGY_ADC_AUTH", "OPENAI_IDENTITY_TOKEN_FILE", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"
     ];
@@ -99,10 +102,16 @@ static class Agent
         string executable = r.Engine.Find() ?? await Install(r.Engine, status, token);
         var environment = new Dictionary<string, string>();
         if (!r.Account) environment[r.Engine.Key] = r.Key;
-        if (r.Engine.Router)
+        if (r.Engine.Router || r.Engine.DeepSeek)
         {
             environment.Clear();
-            environment["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api";
+            environment["ANTHROPIC_BASE_URL"] = r.Engine.DeepSeek ? "https://api.deepseek.com/anthropic" : "https://openrouter.ai/api";
+            if (r.Engine.DeepSeek)
+            {
+                foreach (var variable in new[] { "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL" })
+                    environment[variable] = "deepseek-flash";
+            }
             environment["ANTHROPIC_AUTH_TOKEN"] = r.Key;
             environment["ANTHROPIC_API_KEY"] = "";
         }
@@ -385,7 +394,7 @@ static class Agent
                     if (final.Length > 0) answer = final;
                     success = row.TryGetProperty("is_error", out var isError) && isError.ValueKind == JsonValueKind.False;
                     if (engine.Router && row.TryGetProperty("modelUsage", out var breakdown)) modelUsage = breakdown.Clone();
-                    if (!engine.Router && row.TryGetProperty("total_cost_usd", out var amount)
+                    if (engine.SupportsAccount && row.TryGetProperty("total_cost_usd", out var amount)
                         && amount.ValueKind == JsonValueKind.Number && amount.TryGetDouble(out double reported)) cost = reported;
                     if (row.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
                         notes.AddRange(errors.EnumerateArray().Select(value => value.ToString()));

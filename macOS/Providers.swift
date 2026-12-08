@@ -23,16 +23,16 @@ func reasoningEffortLabel(_ value: String) -> String {
 }
 
 enum Engine: String, CaseIterable {
-    case gemini = "Antigravity", claude = "Claude Code", codex = "Codex", router = "OpenRouter"
+    case gemini = "Antigravity", claude = "Claude Code", codex = "Codex", router = "OpenRouter", deepseek = "DeepSeek"
 
-    var supportsAccount: Bool { self != .router }
+    var supportsAccount: Bool { self != .router && self != .deepseek }
 
     var accountCommand: String {
         switch self {
         case .gemini: return "agy"
         case .claude: return "claude auth login"
         case .codex: return "codex login"
-        case .router: return ""
+        case .router, .deepseek: return ""
         }
     }
 
@@ -43,7 +43,7 @@ enum Engine: String, CaseIterable {
         case .gemini: return "sparkles"
         case .claude: return "asterisk"
         case .codex: return "chevron.left.forwardslash.chevron.right"
-        case .router: return "arrow.triangle.branch"
+        case .router, .deepseek: return "arrow.triangle.branch"
         }
     }
 
@@ -51,7 +51,7 @@ enum Engine: String, CaseIterable {
         switch self {
         case .gemini: return "agy"
         case .codex: return "codex"
-        case .claude, .router: return "claude"
+        case .claude, .router, .deepseek: return "claude"
         }
     }
     var keyName: String {
@@ -60,6 +60,7 @@ enum Engine: String, CaseIterable {
         case .claude: return "ANTHROPIC_API_KEY"
         case .codex: return "CODEX_API_KEY"
         case .router: return "OPENROUTER_API_KEY"
+        case .deepseek: return "DEEPSEEK_API_KEY"
         }
     }
     var presets: [String] {
@@ -67,6 +68,7 @@ enum Engine: String, CaseIterable {
         case .gemini: return []
         case .claude: return ["sonnet", "haiku", "opus"]
         case .codex: return []
+        case .deepseek: return ["deepseek-flash", "deepseek-v4-pro"]
         case .router: return ["~anthropic/claude-sonnet-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest"]
         }
     }
@@ -74,14 +76,14 @@ enum Engine: String, CaseIterable {
         switch self {
         case .gemini: return ["minimal", "low", "medium", "high", "xhigh", "max"]
         case .codex: return ["minimal", "low", "medium", "high", "xhigh"]
-        case .claude, .router: return ["low", "medium", "high", "xhigh", "max"]
+        case .claude, .router, .deepseek: return ["low", "medium", "high", "xhigh", "max"]
         }
     }
     var installer: (url: String, shell: String) {
         switch self {
         case .gemini: return ("https://antigravity.google/cli/install.sh", "/bin/bash")
         case .codex: return ("https://chatgpt.com/codex/install.sh", "/bin/sh")
-        case .claude, .router: return ("https://claude.ai/install.sh", "/bin/bash")
+        case .claude, .router, .deepseek: return ("https://claude.ai/install.sh", "/bin/bash")
         }
     }
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -100,20 +102,26 @@ enum Engine: String, CaseIterable {
     func environment(key: String, account: Bool = false) -> [String: String] {
         var env = Self.inherited
         for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                     "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY",
+                     "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
                      "CODEX_ACCESS_TOKEN", "AGY_ADC_AUTH", "OPENAI_IDENTITY_TOKEN_FILE", "GOOGLE_GEMINI_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL",
                      "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
             env.removeValue(forKey: name)
         }
         env["PATH"] = Self.searchPath
-        if self == .router {
+        if self == .router || self == .deepseek {
             env["ANTHROPIC_AUTH_TOKEN"] = key
-            env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
+            env["ANTHROPIC_BASE_URL"] = self == .deepseek ? "https://api.deepseek.com/anthropic" : "https://openrouter.ai/api"
+            if self == .deepseek {
+                for variable in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                                 "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
+                    env[variable] = "deepseek-flash"
+                }
+            }
             env["ANTHROPIC_API_KEY"] = ""
         } else if !account {
             env[keyName] = key
         }
-        if self == .claude || self == .router {
+        if binary == "claude" {
             env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
         }
         return env
@@ -159,7 +167,7 @@ enum Engine: String, CaseIterable {
                     "-c", #"model_provider="openai""#,
                     "-c", #"shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]"#]
                 + folders + selection + reasoning + (sessionID.map { ["resume", $0, "-"] } ?? ["-"])
-        case .claude, .router:
+        case .claude, .router, .deepseek:
             let commandSettings = #"{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#
             return ["-p", "--verbose", "--output-format", "stream-json", "--no-session-persistence",
                     "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",

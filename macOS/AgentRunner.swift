@@ -474,7 +474,7 @@ final class Runner: ObservableObject {
                         codexError = event.error?.message ?? tr("Codex завершил задачу с ошибкой.", "Codex could not complete the task.")
                     }
                     if event.type == "error", let message = event.message { note(message) }
-                } else if engine == .claude || engine == .router,
+                } else if engine.binary == "claude",
                           let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
                           let type = object["type"] as? String {
                     if type == "result" {

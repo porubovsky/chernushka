@@ -80,7 +80,7 @@ struct Panel: View {
                            set: { claudeCLIAccount = $0 })
         case .codex:
             return $codexCLIAccount
-        case .router:
+        case .router, .deepseek:
             return .constant(false)
         }
     }
@@ -269,7 +269,7 @@ struct Panel: View {
         switch engine {
         case .gemini: return .google
         case .codex: return .openAI
-        case .claude, .router: return nil
+        case .claude, .router, .deepseek: return nil
         }
     }
     @AppStorage("agentCLIPaths") private var storedCLIPaths = Data()
