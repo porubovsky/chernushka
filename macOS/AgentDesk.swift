@@ -1733,10 +1733,6 @@ struct Panel: View {
             }
             .onChange(of: path.wrappedValue) { _ in repeatLast = nil }
             .onChange(of: model) { _ in
-                if !runner.working && !selectedSessionID.isEmpty && pendingAutoRun == nil {
-                    preserveConversation()
-                    selectedSession = nil
-                }
                 if (!codexAccountMode || codexCatalog?.modelsLoaded == true) && !reasoningEfforts.contains(effort) {
                     effort = ""
                 }
