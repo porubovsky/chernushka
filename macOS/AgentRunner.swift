@@ -309,6 +309,10 @@ final class Runner: ObservableObject {
             guard FileManager.default.fileExists(atPath: folder, isDirectory: &directory), directory.boolValue else {
                 status = tr("Рабочая папка недоступна.", "The working folder is unavailable."); return
             }
+            if engine.binary == "claude", mode != "plan", !FileManager.default.isWritableFile(atPath: folder) {
+                status = tr("Нет доступа на запись в папку проекта.", "The project folder is not writable.")
+                return
+            }
             task.currentDirectoryURL = URL(fileURLWithPath: folder)
         }
         task.environment = engine.environment(key: key, account: account)
@@ -391,6 +395,7 @@ final class Runner: ObservableObject {
             var codexUsage: Usage?
             var codexCompleted = false
             var codexError: String?
+            var reportedModel: String?
             var sessionID = resumedSessionID
             var phase: String?
 
@@ -477,7 +482,17 @@ final class Runner: ObservableObject {
                 } else if engine.binary == "claude",
                           let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
                           let type = object["type"] as? String {
+                    if let id = object["session_id"] as? String { sessionID = id }
+                    if type == "system", object["subtype"] as? String == "init" {
+                        reportedModel = object["model"] as? String
+                    }
                     if type == "result" {
+                        if let denials = object["permission_denials"] as? [[String: Any]], !denials.isEmpty {
+                            let tools = Set(denials.compactMap { $0["tool_name"] as? String }).sorted().joined(separator: ", ")
+                            note(tr("Claude Code отклонил инструменты: ", "Claude Code denied tools: ") + tools
+                                + tr(". Проверь режим «Правки файлов», выбранную папку и правила Claude Code.",
+                                     ". Check Edit files mode, the selected folder, and Claude Code permission rules."))
+                        }
                         result = try? decoder.decode(Result.self, from: bytes)
                         if let text = result?.result { showResponse(text) }
                         if engine == .router {
@@ -520,6 +535,7 @@ final class Runner: ObservableObject {
                 .compactMap { $0 }.filter { !$0.isEmpty }.map(redact) + notes
             let collected = catalog
             let completedID = sessionID
+            let completedModel = model.isEmpty ? (reportedModel ?? "") : model
             let finalThinking = reasoning
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.process === task else { return }
@@ -585,7 +601,7 @@ final class Runner: ObservableObject {
                     self.recordActivity(self.status, since: start)
                     if let prompt, let directory = task.currentDirectoryURL {
                         self.completedEntry = HistoryEntry(id: UUID(), timestamp: start,
-                            engine: engine.rawValue, model: redact(model), folder: directory.path,
+                            engine: engine.rawValue, model: redact(completedModel), folder: directory.path,
                             sessionID: completedID, prompt: String(redact(prompt).prefix(131_072)),
                             thinking: finalThinking, response: String(answer.prefix(262_144)),
                             status: self.status, duration: self.lastDuration)

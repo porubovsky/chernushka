@@ -208,6 +208,7 @@ struct Panel: View {
     }
 
     private func selectCodexSession(_ session: CodexConnection.Session) {
+        guard !editorDirty else { return }
         if folder.isEmpty || SavedSession.workspace(folder) != SavedSession.workspace(session.cwd) {
             folder = session.cwd
         }
@@ -215,7 +216,7 @@ struct Panel: View {
     }
 
     private func openHistory(_ entry: HistoryEntry) {
-        guard !runner.working, let provider = Engine(rawValue: entry.engine) else { return }
+        guard !runner.working, !editorDirty, let provider = Engine(rawValue: entry.engine) else { return }
         let previous = engineContext
         imageMode = entry.isImage
         if entry.isImage { imageEngine = provider } else { agentEngine = provider }
@@ -237,6 +238,7 @@ struct Panel: View {
         }
         // Keep the saved outgoing prompt as-is, including any template present at the time.
         profile = .free
+        if !entry.isImage { model = entry.model }
         request = entry.prompt
         editedPrompt = nil
         runner.restore(entry)
@@ -551,7 +553,12 @@ struct Panel: View {
             run()
             return
         }
-        let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedAutomatically = ideMode && prompt != nil ? localModel(for: editedPrompt ?? request) : nil
+        let previousModel = ideMode && prompt != nil && !selectedSessionID.isEmpty
+            ? projectConversations.first { $0.sessionID == selectedSessionID && $0.engine == engine.rawValue }?.model
+            : nil
+        let name = selectedAutomatically ?? previousModel.flatMap { $0.isEmpty ? nil : $0 }
+            ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
         let catalogID = runner.models.first {
             $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.effort == effort
         }?.id
@@ -574,7 +581,7 @@ struct Panel: View {
         let selectedMode = mode
         let account = accountMode
         let limit = limitTime ? timeout : nil
-        let selectedEffort = (chosen == .gemini && (exactID != nil || name.isEmpty))
+        let selectedEffort = selectedAutomatically != nil || (chosen == .gemini && (exactID != nil || name.isEmpty))
             || !reasoningEfforts.contains(effort) ? "" : effort
         let selectedModel = chosen == .gemini ? exactID ?? name
             : codexAccountMode && !codexModels.contains(where: { $0.id == name }) ? "" : name
@@ -727,6 +734,87 @@ struct Panel: View {
         }.disabled(runner.working || (folder.isEmpty && engine != .codex))
     }
 
+    @AppStorage("showIDEWorkspace") private var ideMode = false
+    @AppStorage("autoSelectTaskModel") private var automaticModel = false
+    @State private var showConnectionSettings = false
+    @State private var editorDirty = false
+    @State private var showProjectEditor = true
+
+    private var projectConversations: [HistoryEntry] {
+        guard !folder.isEmpty else { return [] }
+        let root = SavedSession.workspace(folder)
+        var seen = Set<String>()
+        return history.entries.filter { entry in
+            guard !entry.isImage, SavedSession.workspace(entry.folder) == root else { return false }
+            return seen.insert(entry.engine + "/" + (entry.sessionID ?? entry.id.uuidString)).inserted
+        }
+    }
+
+    private func localModel(for prompt: String) -> String? {
+        guard automaticModel, selectedSessionID.isEmpty, prompt.utf8.count <= 1600 else { return nil }
+        let words = prompt.lowercased().split { !$0.isLetter }
+        let simple = ["translate", "summarize", "explain", "переведи", "объясни", "резюмируй"]
+        guard let first = words.first, simple.contains(String(first)), words.count <= 110 else { return nil }
+        switch engine {
+        case .deepseek: return "deepseek-flash"
+        case .claude: return "haiku"
+        case .router: return "~anthropic/claude-haiku-latest"
+        case .gemini:
+            return runner.models.first { $0.id?.contains("flash") == true && $0.effort == "low" }?.id
+        case .codex:
+            return codexModels.first { $0.id.hasSuffix("-mini") }?.id
+        }
+    }
+
+    private var connectionSettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(tr("Подключение", "Connection") + " · " + engine.rawValue).font(.headline)
+            if engine.supportsAccount && (!imageMode || engine == .codex) {
+                Picker(tr("Вход", "Sign-in"), selection: useCLIAccount) {
+                    Text("API key").tag(false)
+                    Text(engine == .codex ? "ChatGPT" : tr("Аккаунт CLI", "CLI account")).tag(true)
+                }
+                .disabled(runner.working)
+            }
+            if codexAccountMode {
+                codexAccountControls
+            } else if accountMode {
+                Button(tr("Как войти…", "How to sign in…")) { showAccountHelp = true }
+            } else {
+                SecureField(engine.keyName, text: key)
+                    .onSubmit { if rememberAPIKeys { saveCurrentKey() } }
+                Toggle(tr("Запоминать ключ", "Remember key"), isOn: $rememberAPIKeys)
+                    .font(.caption)
+                Menu {
+                    Button(tr("Открыть «Пароли»", "Open Passwords")) { openPasswords() }
+                    Button(tr("Привязать существующую запись…", "Link an existing entry…")) { openKeychainSettings() }
+                } label: { Label(tr("Пароли и ключи", "Passwords and keys"), systemImage: "key") }
+                HStack {
+                    if key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(tr("Загрузить ключ", "Load key")) {
+                            UserDefaults.standard.removeObject(forKey: autoloadSetting(engine))
+                            keys.removeValue(forKey: engine)
+                            changedKeys.remove(engine)
+                            loadKeychain(for: engine)
+                        }.disabled(keychainLoading.contains(engine))
+                    } else {
+                        Button(tr("Сохранить ключ", "Save key")) { saveCurrentKey() }
+                            .disabled(keychainSaving.contains(engine))
+                    }
+                }
+                if let message = keychainMessage[engine] {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            TextField(tr("Путь к ", "Path to ") + engine.binary, text: path)
+            if engine.resolve(path.wrappedValue) == nil {
+                Text(tr("CLI установится при запуске.", "The CLI will install when you run a task.")).font(.caption).foregroundStyle(.secondary)
+            }
+            Button(tr("Готово", "Done")) { showConnectionSettings = false }
+                .keyboardShortcut(.defaultAction)
+        }.padding(20).frame(width: 440)
+    }
+
     private var workspace: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
@@ -771,6 +859,10 @@ struct Panel: View {
                 .help(tr("Проверить обновления…", "Check for updates…"))
                 .accessibilityLabel(tr("Проверить обновления", "Check for updates"))
                 .disabled(runner.working)
+                Picker(tr("Вид", "View"), selection: $ideMode) {
+                    Text(tr("Обычный", "Classic")).tag(false)
+                    Text("IDE").tag(true)
+                }.pickerStyle(.segmented).fixedSize().disabled(editorDirty)
                 Picker(tr("Язык", "Language"), selection: $interfaceLanguage) {
                     Text("Русский").tag("ru")
                     Text("English").tag("en")
@@ -791,6 +883,27 @@ struct Panel: View {
             HStack(alignment: .top, spacing: 16) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                    if ideMode && !imageMode {
+                        GroupBox {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Button(tr("Новый разговор", "New conversation")) {
+                                    selectSession(nil)
+                                    request = ""
+                                    editedPrompt = nil
+                                }
+                                ForEach(projectConversations) { entry in
+                                    Button { if !editorDirty { openHistory(entry) } } label: {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(entry.prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? entry.engine)
+                                                .lineLimit(1)
+                                            Text(entry.model.isEmpty ? entry.engine : entry.engine + " · " + entry.model)
+                                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                    }.buttonStyle(.plain)
+                                }
+                            }.padding(5)
+                        } label: { section(tr("Переписки проекта", "Project conversations"), icon: "bubble.left.and.bubble.right") }
+                    }
                     GroupBox {
                         VStack(alignment: .leading, spacing: 9) {
                             Picker(imageMode ? tr("Генератор", "Generator") : tr("Движок", "Engine"), selection: engineSelection) {
@@ -801,49 +914,11 @@ struct Panel: View {
                                     ForEach(Engine.allCases, id: \.self) { Text($0.rawValue) }
                                 }
                             }
-                            if engine.supportsAccount && (!imageMode || engine == .codex) {
-                                Picker(tr("Вход", "Sign-in"), selection: useCLIAccount) {
-                                    Text("API key").tag(false)
-                                    Text(engine == .codex ? "ChatGPT" : tr("Аккаунт CLI", "CLI account")).tag(true)
-                                }
-                                .disabled(runner.working)
-                            }
-                            if codexAccountMode {
-                                codexAccountControls
-                            } else if accountMode {
-                                Button(tr("Как войти…", "How to sign in…")) { showAccountHelp = true }
-                            } else {
-                                SecureField(engine.keyName, text: key)
-                                    .onSubmit { if rememberAPIKeys { saveCurrentKey() } }
-                                Toggle(tr("Запоминать ключ", "Remember key"), isOn: $rememberAPIKeys)
-                                    .font(.caption)
-                                Menu {
-                                    Button(tr("Открыть «Пароли»", "Open Passwords")) { openPasswords() }
-                                    Button(tr("Привязать существующую запись…", "Link an existing entry…")) { openKeychainSettings() }
-                                } label: { Label(tr("Пароли и ключи", "Passwords and keys"), systemImage: "key") }
-                                HStack {
-                                    if key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        Button(tr("Загрузить ключ", "Load key")) {
-                                            UserDefaults.standard.removeObject(forKey: autoloadSetting(engine))
-                                            keys.removeValue(forKey: engine)
-                                            changedKeys.remove(engine)
-                                            loadKeychain(for: engine)
-                                        }.disabled(keychainLoading.contains(engine))
-                                    } else {
-                                        Button(tr("Сохранить ключ", "Save key")) { saveCurrentKey() }
-                                            .disabled(keychainSaving.contains(engine))
-                                    }
-                                }
-                                if let message = keychainMessage[engine] {
-                                    Text(message).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            TextField(tr("Путь к ", "Path to ") + engine.binary, text: path)
-                            if engine.resolve(path.wrappedValue) == nil {
-                                Text(tr("CLI установится при запуске.", "The CLI will install when you run a task.")).font(.caption).foregroundStyle(.secondary)
+                            Button { showConnectionSettings = true } label: {
+                                Label(tr("Настройки подключения…", "Connection settings…"), systemImage: "gearshape")
                             }
                             HStack {
-                                Button { chooseFolder() } label: { Label(tr("Папка…", "Folder…"), systemImage: "folder") }
+                                Button { chooseFolder() } label: { Label(tr("Папка…", "Folder…"), systemImage: "folder") }.disabled(editorDirty)
                                 Text(folder.isEmpty ? tr("Папка не выбрана", "No folder selected") : folder)
                                     .font(.caption).lineLimit(1).truncationMode(.middle).help(folder)
                                 if !folder.isEmpty {
@@ -917,7 +992,12 @@ struct Panel: View {
                         Picker(tr("Режим", "Mode"), selection: $imageMode) {
                             Text(tr("Агент", "Agent")).tag(false)
                             Text(tr("Картинка", "Image")).tag(true)
-                        }.pickerStyle(.segmented).labelsHidden()
+                        }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working)
+                        if ideMode && !imageMode {
+                            Toggle(tr("Файлы", "Files"), isOn: $showProjectEditor).disabled(editorDirty)
+                            Toggle(tr("Автомодель", "Auto model"), isOn: $automaticModel)
+                                .help(tr("Выбирает быструю модель для коротких простых задач. Продолжения сохраняют модель разговора.", "Uses a fast model for short, simple tasks. Resumed conversations keep their model."))
+                        }
                         if !imageMode {
                             Picker(tr("Режим работы", "Task mode"), selection: $profile) {
                                 ForEach(Profile.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -1078,6 +1158,11 @@ struct Panel: View {
                         .background(surface, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.20)))
                 }
+                if ideMode && !imageMode && showProjectEditor {
+                    ProjectEditor(root: folder, dirty: $editorDirty)
+                        .id(folder)
+                        .frame(minWidth: 260, idealWidth: 360, maxWidth: 440)
+                }
             }
         }.padding(18).frame(minWidth: 860, minHeight: 690)
             .background(WindowCloseObserver { runner.stop() })
@@ -1086,6 +1171,7 @@ struct Panel: View {
 
     var body: some View {
         workspace
+            .sheet(isPresented: $showConnectionSettings) { connectionSettings }
             .background { windowPreferences }
             .task(id: engine) { @MainActor in
                 await Task.yield()
@@ -1352,5 +1438,119 @@ private struct WindowCloseObserver: NSViewRepresentable {
 struct AgentDesk: App {
     var body: some Scene {
         WindowGroup("Chernushka", id: "agent") { Panel() }
+    }
+}
+
+private struct ProjectEditor: View {
+    let root: String
+    @Binding var dirty: Bool
+    @State private var directory: URL?
+    @State private var entries: [URL] = []
+    @State private var file: URL?
+    @State private var original = ""
+    @State private var content = ""
+    @State private var error: String?
+
+    private var project: URL? {
+        root.isEmpty ? nil : URL(fileURLWithPath: SavedSession.workspace(root), isDirectory: true)
+    }
+
+    var body: some View {
+        VSplitView {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label(tr("Файлы проекта", "Project files"), systemImage: "folder")
+                    Spacer()
+                    Button { if let directory { list(directory.deletingLastPathComponent()) } } label: {
+                        Image(systemName: "arrow.up")
+                    }.disabled(directory == project || directory == nil)
+                    Button { if let directory { list(directory) } } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }.disabled(directory == nil)
+                }
+                List(entries, id: \.self) { url in
+                    Button { open(url) } label: {
+                        Label(url.lastPathComponent, systemImage: url.hasDirectoryPath ? "folder" : "doc")
+                            .lineLimit(1)
+                    }.buttonStyle(.plain)
+                        .disabled(dirty && !url.hasDirectoryPath)
+                }
+            }.frame(minHeight: 130)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(file?.lastPathComponent ?? tr("Выбери текстовый файл", "Select a text file")).lineLimit(1)
+                    Spacer()
+                    Button(tr("Сбросить", "Discard")) { content = original }.disabled(!dirty)
+                    Button(tr("Сохранить", "Save"), action: save).disabled(!dirty)
+                }
+                if file != nil {
+                    TextEditor(text: $content).font(.system(.body, design: .monospaced))
+                        .accessibilityLabel(tr("Редактор файла", "File editor"))
+                }
+                if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
+            }.frame(minHeight: 160)
+        }
+        .onAppear { if let project { list(project) } }
+        .onChange(of: content) { dirty = $0 != original }
+    }
+
+    private func belongs(_ url: URL) -> Bool {
+        guard let project else { return false }
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return path == project.path || path.hasPrefix(project.path + "/")
+    }
+
+    private func list(_ url: URL) {
+        guard belongs(url) else { return }
+        do {
+            entries = Array(try FileManager.default.contentsOfDirectory(at: url,
+                includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles])
+                .filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true }
+                .sorted {
+                    if $0.hasDirectoryPath != $1.hasDirectoryPath { return $0.hasDirectoryPath }
+                    return $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                }.prefix(500))
+            directory = url
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func read(_ url: URL) throws -> String {
+        guard belongs(url), try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 1_048_577) ?? Data()
+        guard data.count <= 1_048_576, !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
+        return text
+    }
+
+    private func open(_ url: URL) {
+        if url.hasDirectoryPath { list(url); return }
+        guard !dirty else { return }
+        do {
+            let text = try read(url)
+            original = text
+            content = text
+            file = url
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func save() {
+        guard let file else { return }
+        do {
+            guard try read(file) == original else {
+                error = tr("Файл изменился на диске. Скопируй правки и открой файл заново.", "The file changed on disk. Copy your edits and reopen the file.")
+                return
+            }
+            try Data(content.utf8).write(to: file, options: .atomic)
+            original = content
+            dirty = false
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 }

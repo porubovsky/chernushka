@@ -36,7 +36,7 @@ enum Engine: String, CaseIterable {
         }
     }
 
-    var supportsSessions: Bool { self == .gemini || self == .codex }
+    var supportsSessions: Bool { true }
 
     var symbol: String {
         switch self {
@@ -168,10 +168,13 @@ enum Engine: String, CaseIterable {
                     "-c", #"shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]"#]
                 + folders + selection + reasoning + (sessionID.map { ["resume", $0, "-"] } ?? ["-"])
         case .claude, .router, .deepseek:
-            let commandSettings = #"{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#
-            return ["-p", "--verbose", "--output-format", "stream-json", "--no-session-persistence",
+            let sandbox = #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}"#
+            let edits = mode == "accept-edits" ? #","permissions":{"allow":["Edit(./**)"]}"# : ""
+            let commandSettings = #"{"sandbox":"# + sandbox + edits + "}"
+            return ["-p", "--verbose", "--output-format", "stream-json",
                     "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
                     "--settings", commandSettings] + folders + selection + thinking
+                + (sessionID.map { ["--resume", $0] } ?? [])
         }
     }
 }
