@@ -67,6 +67,16 @@ enum LocalRouting {
         ].contains(words(text).joined(separator: " "))
     }
 
+    static func codexModel(_ requested: String, account: Bool, automatic: Bool, available: Set<String>) -> String {
+        guard account else { return requested }
+        return automatic || !available.contains(requested) ? "" : requested
+    }
+
+    static func routeChanged(from previous: (Engine, String)?, to provider: Engine, model: String) -> Bool {
+        guard let previous else { return false }
+        return previous.0 != provider || previous.1.caseInsensitiveCompare(model) != .orderedSame
+    }
+
     static func quality(provider: Engine, id: String) -> Quality? {
         switch (provider, id.lowercased()) {
         case (.gemini, "gemini 3.8 flash"), (.gemini, "gemini-3.8-flash"), (.gemini, "gemini-3.8-flash-low"),

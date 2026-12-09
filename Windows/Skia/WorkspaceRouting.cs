@@ -46,6 +46,8 @@ sealed partial class WorkspaceWindow
     }
     private ModelChoice[] routerCatalog = [];
     private ModelChoice[] codexCatalog = [];
+    private bool codexSignedIn;
+    private bool refreshingCodex;
     private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
     private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null, string[]? Efforts = null, bool IsDefault = false)
     {
@@ -54,6 +56,7 @@ sealed partial class WorkspaceWindow
 
     private string? Credential(Engine engine)
     {
+        if (!image && engine.Codex && UsesCliAccount(engine)) return codexSignedIn ? "" : null;
         if (engine == Engine) return UsesAccount ? "" : Present(key.Text);
         if (UsesCliAccount(engine)) return engine.Find() is not null ? "" : null;
         if (keys.TryGetValue(engine, out var cached)) return Present(cached);
@@ -73,7 +76,8 @@ sealed partial class WorkspaceWindow
         return Engine.All.Where(engine => Credential(engine) is not null).SelectMany(engine =>
         {
             IEnumerable<ModelChoice> options = engine.Models.Select(id => new ModelChoice(engine, id, id));
-            if (engine.Codex) options = codexCatalog.Concat(options);
+            if (engine.Codex && UsesCliAccount(engine))
+                return codexCatalog.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
             if (engine.Router) options = routerCatalog.Concat(options);
             if (engine.Gemini && modelCatalog.Count > 0)
                 options = modelCatalog.Select(entry =>
@@ -130,6 +134,13 @@ sealed partial class WorkspaceWindow
 
     private double? RoutingPrice(Engine provider, string id) => provider.Router
         ? routerCatalog.FirstOrDefault(item => item.Id == id)?.Price : ReferenceCost(provider.Name, id);
+
+    internal static string CodexModel(string requested, bool account, bool automatic, IEnumerable<string> available) =>
+        account && (automatic || !available.Contains(requested, StringComparer.Ordinal)) ? "" : requested;
+
+    internal static bool RouteChanged(string? previousProvider, string? previousModel, string provider, string model) =>
+        previousProvider is not null && (previousProvider != provider ||
+            !string.Equals(previousModel, model, StringComparison.OrdinalIgnoreCase));
 
     internal static string? NativeSession(string? session, bool sameProvider, string priorModel, string model) =>
         sameProvider && priorModel.Equals(model, StringComparison.OrdinalIgnoreCase) ? session : null;
@@ -198,9 +209,11 @@ sealed partial class WorkspaceWindow
     private ModelChoice? AutomaticModel(TaskClass kind)
     {
         if (kind == TaskClass.Unclear) return null;
-        return AvailableModels().Select(option => option.Provider.Gemini
+        return AvailableModels()
+            .Where(option => !option.Provider.Codex || !UsesCliAccount(option.Provider) || option.Id.Length == 0)
+            .Select(option => option.Provider.Gemini
                 ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
-            .Select(option => (Option: option, Quality: Quality(option)))
+            .Select(option => (Option: option, Quality: option.Provider.Codex && UsesCliAccount(option.Provider) ? 1 : Quality(option)))
             .Where(candidate => candidate.Quality is not null &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
             .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value))
@@ -212,19 +225,26 @@ sealed partial class WorkspaceWindow
 
     private bool confirmingEconomyRun;
 
-    private async Task<bool?> ConfirmEconomyRun(Engine provider, string modelId, bool upgrade, bool canShare)
+    private enum RouteDecision { CurrentRequest, WithContext, KeepCurrent }
+
+    private async Task<RouteDecision?> ConfirmEconomyRun(Engine provider, string modelId, bool upgrade, bool canShare,
+                                                         string current)
     {
         confirmingEconomyRun = true;
         var dialog = Dialog(T("Авто · подбор модели", "Auto · model selection"), 475);
         var start = new Button { Content = canShare ? T("Только запрос", "Current request only") : T("Запустить задачу", "Run task") };
-        start.Click += (_, _) => dialog.Close(false);
+        start.Click += (_, _) => dialog.Close(RouteDecision.CurrentRequest);
         var cancel = new Button { Content = T("Отмена", "Cancel") };
         cancel.Click += (_, _) => dialog.Close();
-        var actions = Row(start, cancel);
+        var keep = new Button { Content = T("Остаться на текущей модели", "Keep current model") };
+        ToolTip.SetTip(keep, current);
+        keep.Click += (_, _) => dialog.Close(RouteDecision.KeepCurrent);
+        var actions = new StackPanel { Spacing = 6 };
+        actions.Children.AddRange([start, keep, cancel]);
         if (canShare)
         {
             var share = new Button { Content = T("Запустить с контекстом", "Run with context") };
-            share.Click += (_, _) => dialog.Close(true);
+            share.Click += (_, _) => dialog.Close(RouteDecision.WithContext);
             actions.Children.Insert(1, share);
         }
         var estimate = RoutingPrice(provider, modelId) is { } price
@@ -240,7 +260,7 @@ sealed partial class WorkspaceWindow
                     (canShare ? "\n" + T("Выберите, приложить ли контекст разговора.",
                                           "Choose whether to include conversation context.") : ""),
                 }, actions } };
-        try { return await dialog.ShowDialog<bool?>(this); }
+        try { return await dialog.ShowDialog<RouteDecision?>(this); }
         finally { confirmingEconomyRun = false; }
     }
 
@@ -270,8 +290,8 @@ sealed partial class WorkspaceWindow
             var loads = new List<Task>();
             if (routerCatalog.Length == 0 && Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
                 loads.Add(RefreshOpenRouter());
-            if (codexCatalog.Length == 0 && Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
-                Credential(codex) is not null && codex.Find() is { } executable)
+            if (Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
+                UsesCliAccount(codex) && codex.Find() is { } executable)
                 loads.Add(RefreshCodex(codex, executable));
             await Task.WhenAll(loads);
             if (dialog.IsVisible) { choices = AvailableModels(); Filter(); }
@@ -302,19 +322,33 @@ sealed partial class WorkspaceWindow
 
     private async Task RefreshCodex(Engine engine, string executable)
     {
+        if (refreshingCodex) return;
+        refreshingCodex = true;
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-            var choices = await CodexSessions.Models(executable, timeout.Token);
-            codexCatalog = choices.Select(model => new ModelChoice(engine, model.Id, model.Name, Efforts: model.Efforts, IsDefault: model.IsDefault)).ToArray();
-            UpdateThinkingChoices();
+            var catalog = await CodexSessions.Models(executable, timeout.Token);
+            codexSignedIn = catalog.SignedIn;
+            codexCatalog = catalog.Models.Select(model => new ModelChoice(engine, model.Id, model.Name, Efforts: model.Efforts, IsDefault: model.IsDefault)).ToArray();
+            if (Engine.Codex && UsesAccount)
+            {
+                var previous = ModelId;
+                model.ItemsSource = new[] { "" }.Concat(codexCatalog.Select(option => option.Id)).ToArray();
+                model.Text = CodexModel(previous, true, false, codexCatalog.Select(option => option.Id));
+                UpdateThinkingChoices();
+            }
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or JsonException or
-            InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            InvalidOperationException or System.ComponentModel.Win32Exception) { codexSignedIn = false; codexCatalog = []; }
+        finally { refreshingCodex = false; }
     }
 
     private void RefreshRoutingCatalog()
     {
+        var codex = Engine.All.First(engine => engine.Codex);
+        if ((automatic.IsChecked == true || Engine.Codex) &&
+            UsesCliAccount(codex) && !codexSignedIn && codex.Find() is { } executable)
+            _ = RefreshCodex(codex, executable);
         if (automatic.IsChecked == true && routerCatalog.Length == 0 &&
             Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
             _ = RefreshOpenRouter();

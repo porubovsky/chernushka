@@ -45,6 +45,13 @@ sealed partial class WorkspaceWindow
             ClassifyTurn("Продолжай!", ["Проверь безопасность авторизации", "Продолжай"]) != TaskClass.Complex ||
             ClassifyTurn("Переведи слово security", ["Проверь безопасность авторизации"]) != TaskClass.Simple)
             throw new InvalidOperationException("Cost-aware model selection or follow-up classification is incorrect.");
+        if (CodexModel("gpt-5.4", true, true, ["gpt-5.4"]) != "" ||
+            CodexModel("gpt-5.4", true, false, ["gpt-6-sol"]) != "" ||
+            CodexModel("gpt-5.4", false, true, []) != "gpt-5.4" ||
+            RouteChanged("DeepSeek", "deepseek-flash", "DeepSeek", "deepseek-flash") ||
+            !RouteChanged("DeepSeek", "deepseek-flash", "DeepSeek", "deepseek-v4-pro") ||
+            !RouteChanged("DeepSeek", "deepseek-flash", "Codex", ""))
+            throw new InvalidOperationException("Codex authentication or model-switch confirmation was incorrect.");
         if (NativeSession("session", true, "gemini-flash-low", "gemini-flash-low") != "session" ||
             NativeSession("session", true, "gemini-flash-low", "gemini-flash-high") is not null ||
             NativeSession("session", false, "shared-model", "shared-model") is not null)

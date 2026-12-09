@@ -656,7 +656,10 @@ struct Panel: View {
         return LocalRouting.referenceCost(provider: provider, id: model)
     }
 
-    private func confirmAutoRoute(_ provider: Engine, model: String, simple: Bool, canShare: Bool) -> Bool? {
+    private enum RouteDecision { case currentRequest, withContext, keepCurrent }
+
+    private func confirmAutoRoute(_ provider: Engine, model: String, simple: Bool, canShare: Bool,
+                                  current: String) -> RouteDecision? {
         let alert = NSAlert()
         alert.messageText = tr("Авто · подбор модели", "Auto · model selection")
         let upgrade = simple && LocalRouting.quality(provider: provider, id: model) != .economical
@@ -676,12 +679,35 @@ struct Panel: View {
         alert.addButton(withTitle: canShare ? tr("Только текущий запрос", "Current request only")
             : tr("Запустить задачу", "Run task"))
         alert.addButton(withTitle: tr("Отмена", "Cancel"))
+        let keep = alert.addButton(withTitle: tr("Остаться на текущей модели", "Keep current model"))
+        keep.toolTip = current
         if canShare { alert.addButton(withTitle: tr("Запустить с контекстом", "Run with context")) }
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return false
-        case .alertThirdButtonReturn: return canShare ? true : nil
-        default: return nil
+        let result = alert.runModal()
+        switch result {
+        case .alertFirstButtonReturn: return .currentRequest
+        case .alertThirdButtonReturn: return .keepCurrent
+        default:
+            let withContext = NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1
+            return canShare && result.rawValue == withContext ? .withContext : nil
         }
+    }
+
+    private var lastConversationRoute: (Engine, String)? {
+        if let selection = selectedSession { return (selection.provider, selection.model ?? "") }
+        guard let turn = chatTurns.last(where: { !$0.response.isEmpty }), let provider = Engine(rawValue: turn.engine) else { return nil }
+        return (provider, turn.model)
+    }
+
+    private func continueManually(_ prompt: String, on route: (Engine, String)) {
+        automaticModel = false
+        let choice = UnifiedModel(provider: route.0, name: route.1, id: route.1)
+        if route.0 != engine {
+            pendingAutoRun = (prompt, choice, mode, true, false)
+            switchAgentProvider(to: route.0)
+            return
+        }
+        model = route.1
+        launch(prompt, routed: choice, scopedRetry: true, autoConsent: true)
     }
 
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
@@ -705,8 +731,15 @@ struct Panel: View {
             let canShare = nativeContext || !chatTurns.isEmpty || runner.completedEntry.map {
                 !$0.isImage && !$0.response.isEmpty && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
             } == true
-            guard let consent = quick ? false : confirmAutoRoute(candidate.provider, model: candidate.id,
-                                                                 simple: kind == .simple, canShare: canShare) else { return }
+            var consent = !quick
+            if let current = lastConversationRoute,
+               LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
+                guard let decision = confirmAutoRoute(candidate.provider, model: candidate.id,
+                                                      simple: kind == .simple, canShare: canShare && !quick,
+                                                      current: current.0.rawValue + " · " + current.1) else { return }
+                if decision == .keepCurrent { continueManually(prompt, on: current); return }
+                consent = decision == .withContext
+            }
             if candidate.provider != engine {
                 pendingAutoRun = (prompt, candidate, mode, consent, quick)
                 switchAgentProvider(to: candidate.provider)
@@ -741,7 +774,7 @@ struct Panel: View {
         let protectedAuto = automaticModel && prompt != nil
         let selectedMode = quickGreeting ? "plan" : preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
-        let allowAll = useCommands && allowAllCommands && !protectedAuto
+        let allowAll = useCommands && allowAllCommands && !protectedAuto && !scopedRetry
         guard !useCommands || allowAll || activeCommands != nil else {
             runner.status = tr("Проверь список команд Antigravity.", "Review the Antigravity command list.")
             showCommands = true
@@ -757,7 +790,8 @@ struct Panel: View {
         let selectedEffort = selectedAutomatically == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
         let selectedModel = chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
                                                                    in: geminiCatalog)
-            : routed == nil && codexAccountMode && !codexModels.contains(where: { $0.id == name }) ? "" : name
+            : chosen == .codex ? LocalRouting.codexModel(name, account: account, automatic: protectedAuto,
+                                                        available: Set(codexModels.map(\.id))) : name
         let localTurns = chatTurns
         let completed = runner.completedEntry.flatMap { entry in
             entry.isImage || entry.response.isEmpty || localTurns.contains(where: { $0.id == entry.id })
@@ -766,9 +800,18 @@ struct Panel: View {
         let recentTurns = localTurns + (completed.map { [$0] } ?? [])
         let canShare = existingSession != nil || !recentTurns.isEmpty
         func confirm() -> Bool? {
-            guard protectedAuto else { return true }
+            guard protectedAuto, let current = lastConversationRoute,
+                  LocalRouting.routeChanged(from: current, to: chosen, model: selectedModel)
+            else { return !quickGreeting }
             let simple = prompt.map { LocalRouting.classify($0) == .simple } ?? false
-            return confirmAutoRoute(chosen, model: selectedModel, simple: simple, canShare: canShare && !quickGreeting)
+            guard let decision = confirmAutoRoute(chosen, model: selectedModel, simple: simple,
+                                                  canShare: canShare && !quickGreeting,
+                                                  current: current.0.rawValue + " · " + current.1) else { return nil }
+            if decision == .keepCurrent, let prompt {
+                continueManually(prompt, on: current)
+                return nil
+            }
+            return decision == .withContext
         }
         guard let initialConsent = autoConsent ?? confirm() else { return }
         if prompt != nil { cancelConversationLoad() }
@@ -1140,21 +1183,23 @@ struct Panel: View {
             let presets: [String]
             switch provider {
             case .gemini: presets = geminiCatalog.isEmpty ? [ModelChoice.knownFlash.selector] : []
-            case .codex: presets = ["gpt-5.4-mini", "gpt-5.4"]
+            case .codex: presets = codexCLIAccount ? [] : ["gpt-5.4-mini", "gpt-5.4"]
             default: presets = provider.presets
             }
             var available = presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
             switch provider {
             case .gemini:
                 available += geminiCatalog.map { UnifiedModel(provider: provider, name: $0.label, id: $0.selector) }
-            case .codex:
-                available += (unifiedCodexModels + codexModels).map { UnifiedModel(provider: provider, name: $0.displayName, id: $0.id) }
+            case .codex where codexCLIAccount:
+                available += codexModels.map { UnifiedModel(provider: provider, name: $0.displayName, id: $0.id) }
             case .router:
                 available += unifiedRouterModels.map { UnifiedModel(provider: provider, name: $0.id, id: $0.id) }
             default: break
             }
             let settings = settingsByEngine.filter { $0.key.hasPrefix(provider.rawValue + ".") && !$0.key.hasSuffix(".image") }
-            available += settings.values.map { UnifiedModel(provider: provider, name: $0.model, id: $0.model) }
+            if provider != .codex || !codexCLIAccount {
+                available += settings.values.map { UnifiedModel(provider: provider, name: $0.model, id: $0.model) }
+            }
             return available + [UnifiedModel(provider: provider, name: tr("По умолчанию", "Default"), id: "")]
         }.filter { seen.insert($0.key).inserted }
     }
@@ -1177,6 +1222,9 @@ struct Panel: View {
 
     private func localModel(for kind: LocalRouting.TaskClass) -> UnifiedModel? {
         let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality)? in
+            if choice.provider == .codex && codexCLIAccount {
+                return choice.id.isEmpty ? (choice, .standard) : nil
+            }
             let id = choice.provider == .gemini ? ModelChoice.resolve(choice.id, effort: "", in: geminiCatalog) : choice.id
             guard let quality = LocalRouting.quality(provider: choice.provider, id: id) else { return nil }
             if kind == .complex && quality == .economical { return nil }
@@ -2058,7 +2106,8 @@ struct Panel: View {
                 if !accountMode { loadKeychain(for: engine) }
                 if let pending = pendingAutoRun, pending.model.provider == engine {
                     pendingAutoRun = nil
-                    launch(pending.prompt, routed: pending.model, preservedMode: pending.mode,
+                    if !automaticModel { model = pending.model.id }
+                    launch(pending.prompt, routed: pending.model, preservedMode: pending.mode, scopedRetry: !automaticModel,
                            autoConsent: pending.consent, quickGreeting: pending.quick)
                 }
             }

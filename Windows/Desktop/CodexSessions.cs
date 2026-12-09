@@ -91,11 +91,15 @@ static class CodexSessions
             throw new IOException("Codex returned a duplicate history cursor.");
         });
 
-    internal static Task<(string Id, string Name, string[] Efforts, bool IsDefault)[]> Models(string executable, CancellationToken token) =>
+    internal static Task<(bool SignedIn, (string Id, string Name, string[] Efforts, bool IsDefault)[] Models)> Models(string executable, CancellationToken token) =>
         Connect(executable, token, async call =>
         {
+            var account = await call("account/read", new { refreshToken = false });
+            bool signedIn = account.TryGetProperty("account", out var info) &&
+                Text(info, "type") is "chatgpt" or "chatgptAuthTokens";
+            if (!signedIn) return (SignedIn: false, Models: Array.Empty<(string Id, string Name, string[] Efforts, bool IsDefault)>());
             var result = await call("model/list", new { includeHidden = false, limit = 100 });
-            return ArrayOf(result, "data").Select(model =>
+            var models = ArrayOf(result, "data").Select(model =>
             {
                 var id = Text(model, "model");
                 if (id.Length == 0) id = Text(model, "id");
@@ -105,6 +109,7 @@ static class CodexSessions
                 bool isDefault = model.TryGetProperty("isDefault", out var flag) && flag.ValueKind == JsonValueKind.True;
                 return (Id: id, Name: name.Length == 0 ? id : name, Efforts: efforts, IsDefault: isDefault);
             }).Where(model => model.Id.Length > 0).ToArray();
+            return (SignedIn: true, Models: models);
         });
 
     internal static Task<LocalTurn[]> Transcript(string executable, string provider, string folder, string id, CancellationToken token) =>

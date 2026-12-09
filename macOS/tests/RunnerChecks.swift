@@ -65,6 +65,12 @@ struct RunnerChecks {
         precondition(handoff.contains("Assistant: Answer 6") && !handoff.contains("Internal detail"))
         precondition(handoff.hasSuffix("Current request:\nNew request"))
         precondition(ConversationHandoff.prompt("New request", turns: []) == "New request")
+        precondition(LocalRouting.codexModel("gpt-5.4", account: true, automatic: true, available: ["gpt-5.4"]) == "")
+        precondition(LocalRouting.codexModel("gpt-5.4", account: true, automatic: false, available: ["gpt-6-sol"]) == "")
+        precondition(LocalRouting.codexModel("gpt-5.4", account: false, automatic: true, available: []) == "gpt-5.4")
+        precondition(!LocalRouting.routeChanged(from: (.deepseek, "deepseek-flash"), to: .deepseek, model: "deepseek-flash"))
+        precondition(LocalRouting.routeChanged(from: (.deepseek, "deepseek-flash"), to: .deepseek, model: "deepseek-v4-pro"))
+        precondition(LocalRouting.routeChanged(from: (.deepseek, "deepseek-flash"), to: .codex, model: ""))
         print("PASS shared economy-routing fixtures")
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent("porubot-tests-\(UUID().uuidString)")

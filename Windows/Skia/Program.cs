@@ -412,7 +412,7 @@ sealed partial class WorkspaceWindow : Window
                 _ => level
             }
         });
-        provider.SelectionChanged += (_, _) => { ChangeProvider(); SynchronizeEngineChoice(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
+        provider.SelectionChanged += (_, _) => { ChangeProvider(); SynchronizeEngineChoice(); RefreshRoutingCatalog(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
         profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
         request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
         scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
@@ -472,12 +472,21 @@ sealed partial class WorkspaceWindow : Window
     private void SaveAccess()
     {
         if (changingProvider) return;
+        bool previousAccount = UsesAccount;
         var accountModes = new Dictionary<string, bool>(settings.AccountModes ?? []);
         if (!image && provider.SelectedItem is Engine current && current.SupportsAccount)
             accountModes[current.Name] = account.IsChecked == true;
         settings = settings with { AccountModes = accountModes, AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
             OutsideSandbox = outsideSandbox.IsChecked == true, AllowWeb = web.IsChecked == true };
         key.IsVisible = !UsesAccount;
+        if (Engine.Codex && previousAccount != UsesAccount)
+        {
+            codexSignedIn = false;
+            codexCatalog = [];
+            model.ItemsSource = UsesAccount ? new[] { "" } : Engine.Models;
+            model.SelectedIndex = 0;
+            RefreshRoutingCatalog();
+        }
         Save();
     }
 
@@ -537,8 +546,10 @@ sealed partial class WorkspaceWindow : Window
         lastEngine = selected;
         googleImageModel.IsVisible = image && selected.Gemini;
         imageCatalogStatus.IsVisible = googleImageModel.IsVisible && !string.IsNullOrEmpty(imageCatalogStatus.Text);
-        model.ItemsSource = selected.Gemini && modelCatalog.Count > 0
-            ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
+        model.ItemsSource = selected.Codex && UsesAccount
+            ? new[] { "" }.Concat(codexCatalog.Select(option => option.Id)).ToArray()
+            : selected.Gemini && modelCatalog.Count > 0
+                ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
         model.SelectedIndex = 0;
         model.IsEnabled = !image;
         UpdateThinkingChoices();
@@ -824,7 +835,7 @@ sealed partial class WorkspaceWindow : Window
 
     private void UpdateElapsed() => elapsed.Text = $"{(int)stopwatch.Elapsed.TotalMinutes}:{stopwatch.Elapsed.Seconds:00}";
 
-    private async Task Run(string? previous = null)
+    private async Task Run(string? previous = null, bool keepAutoAccess = false)
     {
         if (running is not null || confirmingEconomyRun) return;
         var text = previous ?? promptOverride ?? Outgoing();
@@ -857,27 +868,48 @@ sealed partial class WorkspaceWindow : Window
             }
         }
         var selected = proposed?.Provider ?? Engine;
+        var useAccount = !image && UsesCliAccount(selected);
+        if (selected.Codex && useAccount && !codexSignedIn && selected.Find() is { } executable)
+            await RefreshCodex(selected, executable);
         var requestedEffort = proposed is null ? effort.SelectedItem as string ?? "" : "";
         var modelName = proposed?.Id ?? ModelId;
         if (selected.Gemini)
             modelName = Agent.ResolveGeminiModel(modelName, requestedEffort, modelCatalog);
+        if (selected.Codex && useAccount)
+        {
+            modelName = CodexModel(modelName, useAccount, protectedAuto, codexCatalog.Select(option => option.Id));
+            if (modelName.Length == 0) requestedEffort = "";
+        }
         var secret = Credential(selected);
         if (secret is null)
-        { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
+        {
+            status.Text = useAccount ? T("Войдите в аккаунт через CLI", "Sign in through the CLI")
+                : T("Добавьте API-ключ в настройках", "Add an API key in settings");
+            return;
+        }
 
         var hasRoute = routes.TryGetValue(source, out var previousRoute);
         var nativeSession = !image && hasRoute
             ? NativeSession(previousRoute.Session, previousRoute.Provider == selected.Name, previousRoute.Model, modelName)
             : null;
         var quick = proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
-        bool share = !image;
-        if (protectedAuto)
+        bool share = !image && !quick;
+        if (protectedAuto && hasRoute && RouteChanged(previousRoute.Provider, previousRoute.Model, selected.Name, modelName))
         {
-            var consent = quick ? false : await ConfirmEconomyRun(selected, modelName,
+            var consent = await ConfirmEconomyRun(selected, modelName,
                 kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
-                nativeSession is not null || historyTurns is { Count: > 0 });
+                !quick && (nativeSession is not null || historyTurns is { Count: > 0 }),
+                previousRoute.Provider + " · " + previousRoute.Model);
             if (consent is null) return;
-            share = consent.Value;
+            if (consent == RouteDecision.KeepCurrent)
+            {
+                if (Engine.All.FirstOrDefault(item => item.Name == previousRoute.Provider) is not { } currentProvider) return;
+                automatic.IsChecked = false;
+                SelectModel(new ModelChoice(currentProvider, previousRoute.Model, previousRoute.Model));
+                await Run(text, keepAutoAccess: true);
+                return;
+            }
+            share = consent == RouteDecision.WithContext;
         }
 
         if (proposed is not null) SelectModel(proposed);
@@ -893,12 +925,12 @@ sealed partial class WorkspaceWindow : Window
         var payload = quick ? text + T("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.") : text;
         if (share && resume is null && historyTurns is not null)
             payload = HandoffPrompt(text, historyTurns);
-        var requestAccess = scopedRetry || protectedAuto
+        var requestAccess = scopedRetry || protectedAuto || keepAutoAccess
             ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = !quick && settings.AllowWeb }
             : settings;
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, requestedEffort,
             quick || (!scopedRetry && plan.IsChecked == true), requestAccess, payload, false,
-            new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
+            new Dictionary<(string, string), string>(modelCatalog), resume, useAccount);
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
