@@ -15,11 +15,27 @@ struct RunnerChecks {
             let prompt: String
             let historyBytes: Int
             let classification: String
+            let greeting: Bool?
         }
         let fixtureData = try Data(contentsOf: URL(fileURLWithPath: "tests/auto-routing.json"))
         for item in try JSONDecoder().decode([RoutingFixture].self, from: fixtureData) {
             let actual = LocalRouting.classify(item.prompt, historyCharacters: item.historyBytes)
             precondition(String(describing: actual) == item.classification)
+            if let greeting = item.greeting { precondition(LocalRouting.isGreeting(item.prompt) == greeting) }
+        }
+        let geminiCatalog = ModelChoice.catalog(
+            "flash-low\tGemini 3.8 Flash (Low)\nflash-high\tGemini 3.8 Flash (High)\nGemini Test (XHigh)\n"
+        )
+        let flash = "Gemini 3.8 Flash"
+        precondition(ModelChoice.variants(for: flash, in: geminiCatalog).map(\.effort) == ["low", "high"])
+        precondition(ModelChoice.resolve(flash, effort: "high", in: geminiCatalog) == "flash-high")
+        precondition(ModelChoice.resolve(flash, effort: "xhigh", in: geminiCatalog) == "flash-low")
+        precondition(ModelChoice.resolve("flash-high", effort: "low", in: geminiCatalog) == "flash-high")
+        precondition(ModelChoice.resolve(flash, effort: "", in: []) == "gemini-3.8-flash-low")
+        precondition(ModelChoice.resolve("Gemini Test", effort: "xhigh", in: geminiCatalog) == "Gemini Test (XHigh)")
+        for effort in ["", "low"] {
+            let args = Engine.gemini.arguments(model: flash, effort: effort, mode: "plan", catalog: false)
+            precondition(!args.contains("--effort"))
         }
         print("PASS shared economy-routing fixtures")
         let files = FileManager.default

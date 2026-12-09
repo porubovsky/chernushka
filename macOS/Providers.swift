@@ -28,23 +28,38 @@ enum LocalRouting {
 
     static func classify(_ text: String, historyCharacters: Int = 0) -> TaskClass {
         let normalized = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if normalized.isEmpty || ["почини", "исправь", "fix it", "сделай как раньше"].contains(normalized) && historyCharacters == 0 {
-            return .unclear
-        }
-        let words = normalized.split { !$0.isLetter }.map(String.init)
+        let tokens = words(normalized)
+        let intent = tokens.joined(separator: " ")
+        if tokens.isEmpty || (historyCharacters == 0 &&
+            ["почини", "исправь", "fix it", "сделай как раньше"].contains(intent)) { return .unclear }
+        if isGreeting(text) || (tokens.count <= 5 &&
+            ["переведи", "translate"].contains(tokens[0]) &&
+            !normalized.contains("\n") && !normalized.contains("```")) { return .simple }
         let complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files"]
-        if complex.contains(where: { normalized.contains($0) }) || normalized.utf8.count + historyCharacters > 8_000 {
+        if complex.contains(where: { normalized.contains($0) }) || normalized.utf8.count > 8_000 {
             return .complex
         }
         let work = ["файл", "папк", "проект", "зависимост", "поиск", "источник", "file", "folder", "project", "search", "debug", "отлад", "исправ"]
-        if work.contains(where: { term in words.contains(where: { $0.hasPrefix(term) }) }) ||
-            normalized.contains("```") || normalized.utf8.count + historyCharacters > 1_600 { return .working }
+        if work.contains(where: { term in tokens.contains(where: { $0.hasPrefix(term) }) }) ||
+            normalized.contains("```") || normalized.utf8.count > 1_600 { return .working }
         return .simple
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    static func isGreeting(_ text: String) -> Bool {
+        text.utf8.count <= 100 && [
+            "привет", "привет как дела", "здравствуй", "здравствуйте", "добрый день",
+            "hi", "hello", "hey", "hi how are you", "hello how are you", "hey how are you"
+        ].contains(words(text).joined(separator: " "))
     }
 
     static func quality(provider: Engine, id: String) -> Quality? {
         switch (provider, id.lowercased()) {
         case (.gemini, "gemini 3.8 flash"), (.gemini, "gemini-3.8-flash"), (.gemini, "gemini-3.8-flash-low"),
+             (.gemini, "gemini 3.8 flash (low)"),
              (.deepseek, "deepseek-flash"), (.codex, "gpt-5.4-mini"), (.claude, "haiku"),
              (.router, "~anthropic/claude-haiku-latest"): return .economical
         case (.claude, "sonnet"), (.codex, "gpt-5.4"), (.router, "~anthropic/claude-sonnet-latest"): return .standard
@@ -132,13 +147,6 @@ enum Engine: String, CaseIterable {
         case .router: return ["~anthropic/claude-sonnet-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest"]
         }
     }
-    var efforts: [String] {
-        switch self {
-        case .gemini: return ["minimal", "low", "medium", "high", "xhigh", "max"]
-        case .codex: return ["minimal", "low", "medium", "high", "xhigh"]
-        case .claude, .router, .deepseek: return ["low", "medium", "high", "xhigh", "max"]
-        }
-    }
     var installer: (url: String, shell: String) {
         switch self {
         case .gemini: return ("https://antigravity.google/cli/install.sh", "/bin/bash")
@@ -210,8 +218,7 @@ enum Engine: String, CaseIterable {
 
     func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false) -> [String] {
         let selection = model.isEmpty ? [] : ["--model", model]
-        let resolvedEffort = self == .gemini && effort.isEmpty && model.lowercased().hasPrefix("gemini ") ? "low" : effort
-        let thinking = resolvedEffort.isEmpty ? [] : ["--effort", resolvedEffort]
+        let thinking = effort.isEmpty ? [] : ["--effort", effort]
         let folders = allFolders && !catalog && mode != "plan" ? ["--add-dir", "/"] : []
         switch self {
         case .gemini:
@@ -220,7 +227,7 @@ enum Engine: String, CaseIterable {
             return catalog ? setting + ["models"] : setting + [
                 "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
                 sandbox ? "--sandbox" : "--sandbox=false", "--mode", mode
-            ] + folders + selection + thinking + (sessionID.map { ["--conversation", $0] } ?? [])
+            ] + folders + selection + (sessionID.map { ["--conversation", $0] } ?? [])
         case .codex:
             let reasoning = effort.isEmpty ? [] : ["-c", "model_reasoning_effort=\"\(effort)\""]
             let sandbox = mode == "plan" ? "read-only" : "workspace-write"

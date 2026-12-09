@@ -104,7 +104,8 @@ sealed partial class WorkspaceWindow : Window
         item.Name == googleImageModel.Text).Id ?? googleImageModel.Text?.Trim() ?? "";
     private readonly ComboBox model = new() { IsEditable = true };
     private readonly Dictionary<(string, string), string> modelCatalog = new();
-    private readonly ComboBox effort = new() { ItemsSource = new[] { "", "minimal", "low", "medium", "high", "xhigh", "max" }, SelectedIndex = 0 };
+    private readonly ComboBox effort = new() { ItemsSource = new[] { "" }, SelectedIndex = 0 };
+    private string ModelId => (!string.IsNullOrWhiteSpace(model.Text) ? model.Text : model.SelectedItem as string ?? "").Trim();
     private readonly ComboBox profile = new() { SelectedIndex = 0 };
     private readonly ComboBox history = new();
     private readonly ToggleSwitch allCommands = new();
@@ -131,7 +132,7 @@ sealed partial class WorkspaceWindow : Window
     private string? agentPromptOverride, imagePromptOverride, agentPrevious, imagePrevious;
     private string? draftSession;
     private Engine? draftAgentEngine, draftImageEngine;
-    private int draftAgentEffort;
+    private string? draftAgentEffort;
     private Action<bool>? changeMode;
     private string? draftAgentModel;
     private Guid agentChat;
@@ -292,7 +293,7 @@ sealed partial class WorkspaceWindow : Window
                 agentChat = chatId;
                 draftSession = session;
                 draftAgentEngine = Engine;
-                draftAgentEffort = effort.SelectedIndex;
+                draftAgentEffort = effort.SelectedItem as string;
                 draftAgentModel = model.Text ?? model.SelectedItem as string;
             }
             else
@@ -312,7 +313,7 @@ sealed partial class WorkspaceWindow : Window
             {
                 model.SelectedIndex = -1;
                 model.Text = previousModel;
-                effort.SelectedIndex = draftAgentEffort;
+                UpdateThinkingChoices(draftAgentEffort);
             }
             request.Text = value ? imageDraft : agentDraft;
             promptOverride = value ? imagePromptOverride : agentPromptOverride;
@@ -396,6 +397,19 @@ sealed partial class WorkspaceWindow : Window
             if (args.Key == Avalonia.Input.Key.Enter && args.KeyModifiers == Avalonia.Input.KeyModifiers.Control)
             { args.Handled = true; _ = Run(); }
         };
+        model.SelectionChanged += (_, _) => UpdateThinkingChoices();
+        model.PropertyChanged += (_, args) => { if (args.Property == ComboBox.TextProperty) UpdateThinkingChoices(); };
+        effort.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<string>((level, _) => new TextBlock
+        {
+            Text = level switch
+            {
+                "" => T("По умолчанию", "Default"), "none" => T("Без размышлений", "None"),
+                "minimal" => T("Минимальный", "Minimal"), "low" => T("Низкий", "Low"),
+                "medium" => T("Средний", "Medium"), "high" => T("Высокий", "High"),
+                "xhigh" => T("Очень высокий", "Extra high"), "max" => T("Максимальный", "Maximum"),
+                _ => level
+            }
+        });
         provider.SelectionChanged += (_, _) => { ChangeProvider(); SynchronizeEngineChoice(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
         profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
         request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
@@ -525,7 +539,7 @@ sealed partial class WorkspaceWindow : Window
             ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
         model.SelectedIndex = 0;
         model.IsEnabled = !image;
-        effort.IsEnabled = !image;
+        UpdateThinkingChoices();
         key.PlaceholderText = selected.Key;
         try { key.Text = keys.GetValueOrDefault(selected) ??
             (OperatingSystem.IsWindows() ? Settings.ReadKey(selected) : null) ?? Environment.GetEnvironmentVariable(selected.Key); }
@@ -539,6 +553,20 @@ sealed partial class WorkspaceWindow : Window
         repeat.IsEnabled = false;
         RefreshHistory();
         ShowConversation();
+    }
+
+    private void UpdateThinkingChoices(string? preferred = null)
+    {
+        if (provider.SelectedItem is not Engine selected) return;
+        var chosen = preferred ?? effort.SelectedItem as string ?? "";
+        var levels = selected.Gemini ? Agent.GeminiEfforts(ModelId, modelCatalog)
+            : selected.Codex ? codexCatalog.FirstOrDefault(item => item.Id == ModelId ||
+                (ModelId.Length == 0 && item.IsDefault))?.Efforts ?? [] : [];
+        var options = new[] { "" }.Concat(levels).ToArray();
+        if (effort.ItemsSource is not string[] current || !current.SequenceEqual(options))
+            effort.ItemsSource = options;
+        effort.SelectedItem = options.Contains(chosen) ? chosen : "";
+        effort.IsEnabled = !image && levels.Length > 0;
     }
 
     private void UpdateGoogleImageModelId() => selectedImageId.Text =
@@ -602,10 +630,14 @@ sealed partial class WorkspaceWindow : Window
                 status.Text = T("Каталог недоступен", "Model catalog unavailable");
                 return;
             }
+            var previousModel = ModelId;
+            var previousEffort = effort.SelectedItem as string;
             modelCatalog.Clear();
             foreach (var entry in entries) modelCatalog[(entry.Name, entry.Effort)] = entry.Id;
             model.ItemsSource = entries.Select(entry => entry.Name).Distinct().ToArray();
-            model.SelectedIndex = 0;
+            if (previousModel.Length == 0) model.SelectedIndex = 0;
+            else { model.SelectedIndex = -1; model.Text = previousModel; }
+            UpdateThinkingChoices(previousEffort);
             status.Text = T("Каталог обновлён", "Model catalog refreshed");
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception)
@@ -796,21 +828,49 @@ sealed partial class WorkspaceWindow : Window
         var text = previous ?? promptOverride ?? Outgoing();
         if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
         { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
-        if (!image && !scopedRetry && settings.AutomaticModel && previous is null)
+        var protectedAuto = !image && settings.AutomaticModel;
+        var task = string.Join("\n", text, scope.Text);
+        var source = chatId;
+        context.TryGetValue(source, out var historyTurns);
+        var kind = ClassifyTask(task, historyTurns?.Count ?? 0);
+        ModelChoice? proposed = null;
+        if (protectedAuto && !scopedRetry && previous is null)
         {
-            var automaticChoice = AutomaticModel(text + "\n" + scope.Text);
-            if (automaticChoice is null)
+            if (kind == TaskClass.Unclear)
+            {
+                status.Text = T("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?");
+                return;
+            }
+            proposed = AutomaticModel(kind);
+            if (proposed is null)
             {
                 status.Text = T("Авто · уточните задачу или подключите подходящую модель.",
                     "Auto · clarify the task or connect a suitable model.");
                 return;
             }
-            SelectModel(automaticChoice);
         }
-        if (!UsesAccount && string.IsNullOrWhiteSpace(key.Text))
+        var selected = proposed?.Provider ?? Engine;
+        var modelName = proposed?.Id ?? ModelId;
+        var secret = Credential(selected);
+        if (secret is null)
         { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
 
-        var selected = Engine;
+        var hasRoute = routes.TryGetValue(source, out var previousRoute);
+        var nativeSession = !image && hasRoute && previousRoute.Provider == selected.Name &&
+            (previousRoute.Model.Length == 0 || previousRoute.Model == modelName) ? previousRoute.Session : null;
+        var crossProvider = hasRoute && previousRoute.Provider != selected.Name;
+        var quick = proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
+        bool share = !crossProvider;
+        if (protectedAuto)
+        {
+            var consent = quick ? false : await ConfirmEconomyRun(selected, modelName,
+                kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
+                nativeSession is not null || historyTurns is { Count: > 0 });
+            if (consent is null) return;
+            share = consent.Value;
+        }
+
+        if (proposed is not null) SelectModel(proposed);
         string? imageModelId = image && selected.Gemini ? GoogleImageSelection : null;
         if (imageModelId is not null)
         {
@@ -818,33 +878,22 @@ sealed partial class WorkspaceWindow : Window
             settings = settings with { GoogleImageModelId = imageModelId };
             Save();
         }
-        var secret = UsesAccount ? "" : key.Text!.Trim();
-        var source = chatId;
-        var modelName = (!string.IsNullOrWhiteSpace(model.Text) ? model.Text : model.SelectedItem as string ?? "").Trim();
-        var hasRoute = routes.TryGetValue(source, out var previousRoute);
-        var resume = !image && hasRoute && previousRoute.Provider == selected.Name &&
-            (previousRoute.Model.Length == 0 || previousRoute.Model == modelName) ? previousRoute.Session : null;
-        var payload = text;
-        bool crossProvider = hasRoute && previousRoute.Provider != selected.Name;
-        bool attachCrossProvider = false;
-        if (!image && settings.AutomaticModel && !scopedRetry)
-        {
-            var consent = await ConfirmEconomyRun(selected, modelName, crossProvider &&
-                context.TryGetValue(source, out var availableHistory) && availableHistory.Count > 0);
-            if (consent is null) return;
-            attachCrossProvider = consent == true;
-        }
-        if (!image && (!crossProvider || attachCrossProvider) && resume is null &&
-            context.TryGetValue(source, out var historyTurns) && historyTurns.Count > 0)
+
+        var resume = share ? nativeSession : null;
+        var payload = quick ? text + T("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.") : text;
+        if (!image && share && resume is null && historyTurns is { Count: > 0 })
         {
             string Clip(string value) => value.Length <= 2000 ? value : value[..2000] + "…";
             var excerpt = string.Join("\n\n", historyTurns.TakeLast(5)
                 .Select(turn => $"User: {Clip(turn.Question)}\nAssistant: {Clip(turn.Answer)}"));
             payload = $"Previous conversation for context. Do not repeat completed actions.\n\n{excerpt}\n\nCurrent request:\n{text}";
         }
-        var requestAccess = scopedRetry || (!image && settings.AutomaticModel) ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false } : settings;
+        var requestAccess = scopedRetry || protectedAuto
+            ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = !quick && settings.AllowWeb }
+            : settings;
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""),
-            !scopedRetry && plan.IsChecked == true, requestAccess, payload, false, new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
+            quick || (!scopedRetry && plan.IsChecked == true), requestAccess, payload, false,
+            new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));

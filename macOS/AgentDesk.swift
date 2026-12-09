@@ -119,11 +119,22 @@ struct Panel: View {
         return accountMode || !key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var selectedCodexModel: CodexConnection.Model? {
-        codexModels.first { $0.id == model } ?? codexModels.first { $0.isDefault == true }
+        codexModels.first { model.isEmpty ? $0.isDefault == true : $0.id == model }
     }
+    private var geminiCatalog: [ModelChoice] { runner.models.isEmpty ? unifiedGeminiModels : runner.models }
+
     private var reasoningEfforts: [String] {
-        guard codexAccountMode, let selectedCodexModel else { return engine.efforts }
-        return selectedCodexModel.supportedReasoningEfforts?.map(\.reasoningEffort) ?? engine.efforts
+        switch engine {
+        case .gemini:
+            let variants = ModelChoice.variants(for: model.trimmingCharacters(in: .whitespacesAndNewlines), in: geminiCatalog)
+            return ["none", "minimal", "low", "medium", "high", "xhigh", "max"].filter { level in
+                variants.contains { $0.effort == level }
+            }
+        case .codex:
+            return selectedCodexModel?.supportedReasoningEfforts?.map(\.reasoningEffort) ?? []
+        case .claude, .router, .deepseek:
+            return []
+        }
     }
 
     @MainActor
@@ -618,20 +629,58 @@ struct Panel: View {
         editedPrompt = nil
     }
 
-    private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil, scopedRetry: Bool = false) {
+    private func confirmAutoRoute(_ provider: Engine, model: String, simple: Bool, canShare: Bool) -> Bool? {
+        let alert = NSAlert()
+        alert.messageText = tr("Авто · подбор модели", "Auto · model selection")
+        let upgrade = simple && LocalRouting.quality(provider: provider, id: model) != .economical
+            ? tr("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
+                 "An economy model is unavailable. A higher-tier model was selected.\n\n") : ""
+        let label = model.isEmpty ? tr("По умолчанию", "Default") : model
+        alert.informativeText = provider.rawValue + " · " + label + "\n\n" + upgrade +
+            tr("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
+               "The task cost is unknown. The CLI may call the model more than once during a task.") +
+            (canShare ? "\n" + tr("Выбери, приложить ли контекст разговора.",
+                                 "Choose whether to include conversation context.") : "")
+        alert.addButton(withTitle: canShare ? tr("Только текущий запрос", "Current request only")
+            : tr("Запустить задачу", "Run task"))
+        alert.addButton(withTitle: tr("Отмена", "Cancel"))
+        if canShare { alert.addButton(withTitle: tr("Запустить с контекстом", "Run with context")) }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return false
+        case .alertThirdButtonReturn: return canShare ? true : nil
+        default: return nil
+        }
+    }
+
+    private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
+                        scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false) {
         if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
-            guard let candidate = localModel(for: prompt) else {
+            let task = [prompt, scope].joined(separator: "\n")
+            let kind = LocalRouting.classify(task, historyCharacters: chatTurns.isEmpty ? 0 : 1)
+            guard kind != .unclear else {
+                runner.status = tr("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?")
+                return
+            }
+            guard let candidate = localModel(for: kind) else {
                 runner.status = tr("Авто · уточни задачу или подключи подходящую модель.",
                                    "Auto · clarify the task or connect a suitable model.")
                 return
             }
+            let quick = LocalRouting.isGreeting(task) &&
+                LocalRouting.quality(provider: candidate.provider, id: candidate.id) == .economical
+            let nativeContext = candidate.provider == engine && !selectedSessionID.isEmpty
+            let canShare = nativeContext || !chatTurns.isEmpty || runner.completedEntry.map {
+                !$0.isImage && !$0.response.isEmpty && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
+            } == true
+            guard let consent = quick ? false : confirmAutoRoute(candidate.provider, model: candidate.id,
+                                                                 simple: kind == .simple, canShare: canShare) else { return }
             if candidate.provider != engine {
                 preserveConversation()
-                pendingAutoRun = (prompt, candidate, mode)
+                pendingAutoRun = (prompt, candidate, mode, consent, quick)
                 agentEngine = candidate.provider
                 return
             }
-            launch(prompt, routed: candidate)
+            launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick)
             return
         }
         if prompt != nil, !accountMode, rememberAPIKeys, changedKeys.contains(engine) { saveCurrentKey() }
@@ -655,16 +704,10 @@ struct Panel: View {
         }
         let selectedAutomatically = routed?.id
         let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let geminiEffort = effort.isEmpty ? "low" : effort
-        let catalogID = runner.models.first {
-            $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.effort == geminiEffort
-        }?.id
-        let isExactGeminiID = name.wholeMatch(of: /gemini-[a-z0-9.\-]+-(minimal|low|medium|high|xhigh|max)/) != nil
-        let exactID = catalogID ?? (isExactGeminiID ? name : nil)
         let chosen = engine
-        let resumedID = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
-        let protectedAuto = automaticModel && prompt != nil && !scopedRetry
-        let selectedMode = preservedMode ?? mode
+        let existingSession = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
+        let protectedAuto = automaticModel && prompt != nil
+        let selectedMode = quickGreeting ? "plan" : preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
         let allowAll = useCommands && allowAllCommands && !protectedAuto
         guard !useCommands || allowAll || activeCommands != nil else {
@@ -679,36 +722,29 @@ struct Panel: View {
         let workingFolder = folder
         let account = accountMode
         let limit = limitTime ? timeout : nil
-        let selectedEffort = selectedAutomatically != nil || (chosen == .gemini && (exactID != nil || name.isEmpty))
-            || !reasoningEfforts.contains(effort) ? "" : effort
-        let selectedModel = chosen == .gemini ? exactID ?? name
+        let selectedEffort = selectedAutomatically == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
+        let selectedModel = chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
+                                                                   in: geminiCatalog)
             : routed == nil && codexAccountMode && !codexModels.contains(where: { $0.id == name }) ? "" : name
-        if prompt != nil { conversationLoad?.cancel() }
-        let priorTurns = resumedID == nil ? Array(transferredTurns.suffix(5)) : []
-        var sendPriorTurns = false
-        func confirm() -> Bool {
-            sendPriorTurns = false
-            guard protectedAuto else { return true }
-            let alert = NSAlert()
-            alert.messageText = tr("Авто · С экономией", "Auto · Economy")
-            alert.informativeText = chosen.rawValue + " · " + selectedModel + "\n\n" +
-                tr("Цена неизвестна. CLI не гарантирует максимальную сумму списания за задачу. Продолжить один раз?",
-                   "Price unknown. The CLI cannot guarantee a maximum charge for this task. Continue once?")
-                + (priorTurns.isEmpty ? "" : "\n" +
-                    tr("Можно отправить только текущий запрос или приложить до пяти последних пар реплик.",
-                       "You can send only the current request or attach up to five recent exchanges."))
-            alert.addButton(withTitle: priorTurns.isEmpty ? tr("Продолжить один раз", "Continue once") : tr("Только текущий запрос", "Current request only"))
-            alert.addButton(withTitle: tr("Отмена", "Cancel"))
-            if !priorTurns.isEmpty {
-                alert.addButton(withTitle: tr("Один раз с контекстом", "Continue once with context"))
-            }
-            let choice = alert.runModal()
-            sendPriorTurns = !priorTurns.isEmpty && choice == .alertThirdButtonReturn
-            return choice == .alertFirstButtonReturn || sendPriorTurns
+        let localTurns = chatTurns
+        let completed = runner.completedEntry.flatMap { entry in
+            entry.isImage || entry.response.isEmpty || localTurns.contains(where: { $0.id == entry.id })
+                || SavedSession.workspace(entry.folder) != SavedSession.workspace(folder) ? nil : entry
         }
-        guard confirm() else { return }
+        let recentTurns = Array((localTurns + (completed.map { [$0] } ?? [])).suffix(5))
+        let canShare = existingSession != nil || !recentTurns.isEmpty
+        func confirm() -> Bool? {
+            guard protectedAuto else { return false }
+            let simple = prompt.map { LocalRouting.classify($0) == .simple } ?? false
+            return confirmAutoRoute(chosen, model: selectedModel, simple: simple, canShare: canShare && !quickGreeting)
+        }
+        guard let initialConsent = autoConsent ?? confirm() else { return }
+        if prompt != nil { conversationLoad?.cancel() }
+        if protectedAuto && existingSession != nil { preserveConversation() }
         let run: (String) -> Void = { executable in
-            let runTask = {
+            let runTask = { (shareContext: Bool) in
+                let resumedID = !quickGreeting && (!protectedAuto || shareContext) ? existingSession : nil
+                let priorTurns = resumedID == nil && shareContext ? recentTurns : []
                 guard (!allowAll || allowAllCommands), (!allFolders || allFoldersEnabled),
                       (!outsideSandbox || outsideSandboxEnabled),
                       (!useCommands || allowAll || activeCommands == commands) else {
@@ -716,7 +752,10 @@ struct Panel: View {
                     return
                 }
                 let outgoing = prompt.map { original in
-                    guard sendPriorTurns else { return original }
+                    if quickGreeting {
+                        return original + tr("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.")
+                    }
+                    guard !priorTurns.isEmpty else { return original }
                     let context = priorTurns.map {
                         "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
                     }.joined(separator: "\n\n")
@@ -726,15 +765,15 @@ struct Panel: View {
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
                              prompt: outgoing, commands: commands, allFolders: allFolders,
-                             outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb, historyPrompt: prompt)
+                             outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: !quickGreeting && allowAgentWeb, historyPrompt: prompt)
             }
             if prompt != nil {
                 repeatLast = {
-                    guard confirm() else { return }
-                    runTask()
+                    guard let share = confirm() else { return }
+                    runTask(share)
                 }
             }
-            runTask()
+            runTask(initialConsent)
         }
         if let executable = chosen.resolve(preferred) {
             run(executable)
@@ -1027,7 +1066,7 @@ struct Panel: View {
     @State private var showFallbackSettings = false
     @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
     @AppStorage("shareFallbackContext") private var shareFallbackContext = false
-    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String)?
+    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool)?
     @State private var showUnifiedModels = false
     @FocusState private var modelButtonFocused: Bool
     @State private var modelSearch = ""
@@ -1053,14 +1092,14 @@ struct Panel: View {
         return Engine.allCases.filter { isConnected($0) }.flatMap { provider -> [UnifiedModel] in
             let presets: [String]
             switch provider {
-            case .gemini: presets = ["Gemini 3.8 Flash"]
+            case .gemini: presets = geminiCatalog.isEmpty ? [ModelChoice.knownFlash.selector] : []
             case .codex: presets = ["gpt-5.4-mini", "gpt-5.4"]
             default: presets = provider.presets
             }
             var available = presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
             switch provider {
             case .gemini:
-                available += unifiedGeminiModels.map { UnifiedModel(provider: provider, name: $0.label, id: $0.id ?? $0.name) }
+                available += geminiCatalog.map { UnifiedModel(provider: provider, name: $0.label, id: $0.selector) }
             case .codex:
                 available += (unifiedCodexModels + codexModels).map { UnifiedModel(provider: provider, name: $0.displayName, id: $0.id) }
             case .router:
@@ -1089,17 +1128,12 @@ struct Panel: View {
         if !Task.isCancelled { unifiedRouterModels = ids }
     }
 
-    private func localModel(for prompt: String) -> UnifiedModel? {
-        let task = prompt + "\n" + scope
-        let historySize = (transferredTurns + chatTurns).suffix(5).reduce(0) {
-            $0 + $1.prompt.utf8.count + $1.response.utf8.count
-        }
-        let kind = LocalRouting.classify(task, historyCharacters: historySize)
-        guard kind != .unclear else { return nil }
+    private func localModel(for kind: LocalRouting.TaskClass) -> UnifiedModel? {
         let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality)? in
-            guard let quality = LocalRouting.quality(provider: choice.provider, id: choice.id) else { return nil }
+            let id = choice.provider == .gemini ? ModelChoice.resolve(choice.id, effort: "", in: geminiCatalog) : choice.id
+            guard let quality = LocalRouting.quality(provider: choice.provider, id: id) else { return nil }
             if kind == .complex && quality == .economical { return nil }
-            return (choice, quality)
+            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id), quality)
         }
         return choices.sorted { lhs, rhs in
             if lhs.1 != rhs.1 { return lhs.1.rawValue < rhs.1.rawValue }
@@ -1126,13 +1160,10 @@ struct Panel: View {
                         if enabled { values.insert(provider.rawValue) } else { values.remove(provider.rawValue) }
                         fallbackProviderList = values.sorted().joined(separator: "|")
                     }
-                ))
+                )).disabled(true)
             }
             Toggle(tr("Передавать контекст резервному провайдеру", "Share context with fallback provider"),
-                   isOn: $shareFallbackContext)
-            Text(tr("Если включено, последние сообщения будут отправлены другому провайдеру вместе с запросом.",
-                    "If enabled, recent messages are sent to the other provider along with the request."))
-                .font(.caption).foregroundStyle(.secondary)
+                   isOn: $shareFallbackContext).disabled(true)
             Button(tr("Готово", "Done")) { showFallbackSettings = false }
                 .keyboardShortcut(.defaultAction)
         }.padding(20).frame(width: 420)
@@ -1287,10 +1318,12 @@ struct Panel: View {
 
     private func retryScopedEdit(_ entry: HistoryEntry) {
         guard !runner.working, canUseConnection, entry.engine == engine.rawValue else { return }
-        retryableEdit = nil
         let choice = UnifiedModel(provider: engine, name: entry.model, id: entry.model)
         launch(entry.prompt, routed: choice, preservedMode: "accept-edits", scopedRetry: true)
-        if isChatLayout && runner.working { currentPrompt = entry.prompt }
+        if runner.working {
+            retryableEdit = nil
+            if isChatLayout { currentPrompt = entry.prompt }
+        }
     }
 
     @ViewBuilder
@@ -1556,12 +1589,16 @@ struct Panel: View {
                                 } else {
                                     TextField(tr("Имя или ID модели", "Model name or ID"), text: runSettings.model)
                                 }
-                                Picker(tr("Уровень размышлений", "Thinking level"), selection: runSettings.effort) {
+                                Picker(tr("Уровень размышлений", "Thinking level"), selection: Binding(
+                                    get: { reasoningEfforts.contains(effort) ? effort : "" },
+                                    set: { effort = $0 }
+                                )) {
                                     Text(tr("По умолчанию", "Default")).tag("")
                                     ForEach(reasoningEfforts, id: \.self) {
                                         Text(reasoningEffortLabel($0)).tag($0)
                                     }
                                 }
+                                .disabled(reasoningEfforts.isEmpty)
                                 Picker(tr("Режим CLI", "CLI mode"), selection: runSettings.mode) {
                                     if engine == .gemini { Text(tr("Авто в песочнице", "Automatic in sandbox")).tag("auto") }
                                     Text(tr("Правки файлов", "Edit files")).tag("accept-edits")
@@ -1883,11 +1920,6 @@ struct Panel: View {
                 if codexAccountMode { repeatLast = nil }
             }
             .onChange(of: path.wrappedValue) { _ in repeatLast = nil }
-            .onChange(of: model) { _ in
-                if (!codexAccountMode || codexCatalog?.modelsLoaded == true) && !reasoningEfforts.contains(effort) {
-                    effort = ""
-                }
-            }
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
             .onChange(of: runner.completedEntry) { if let entry = $0 {
                 history.insert(entry)
@@ -1970,7 +2002,8 @@ struct Panel: View {
                 if !accountMode { loadKeychain(for: engine) }
                 if let pending = pendingAutoRun, pending.model.provider == engine {
                     pendingAutoRun = nil
-                    launch(pending.prompt, routed: pending.model, preservedMode: pending.mode)
+                    launch(pending.prompt, routed: pending.model, preservedMode: pending.mode,
+                           autoConsent: pending.consent, quickGreeting: pending.quick)
                 }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {

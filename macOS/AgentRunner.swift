@@ -127,8 +127,29 @@ struct ModelChoice: Hashable {
     let id: String?
     var label: String { effort.isEmpty ? name : "\(name) · \(effort)" }
 
+    // The installed CLI has accepted this exact ID. A loaded catalog takes precedence.
+    static let knownFlash = Self(name: "Gemini 3.8 Flash", effort: "low", id: "gemini-3.8-flash-low")
+    var selector: String { id ?? (effort.isEmpty ? name : "\(name) (\(effort == "xhigh" ? "XHigh" : effort.capitalized))") }
+
+    static func variants(for model: String, in catalog: [Self]) -> [Self] {
+        let family = model.lowercased()
+        let entries = catalog.isEmpty ? [knownFlash] : catalog
+        let exact = entries.filter { $0.selector.lowercased() == family && !$0.effort.isEmpty }
+        if !exact.isEmpty { return exact }
+        return entries.filter {
+            let name = $0.name.lowercased()
+            return name == family || name.replacingOccurrences(of: " ", with: "-") == family
+        }
+    }
+
+    static func resolve(_ model: String, effort: String, in catalog: [Self]) -> String {
+        let choices = variants(for: model, in: catalog)
+        return (choices.first { $0.effort == effort }
+            ?? choices.first { $0.effort == "low" } ?? choices.first)?.selector ?? model
+    }
+
     static func catalog(_ output: String) -> [Self] {
-        let expression = /(?i)^(.+?)\s+\((low|medium|high|xhigh|max|minimal)\)$/
+        let expression = /(?i)^(.+?)\s+\((none|low|medium|high|xhigh|max|minimal)\)$/
         var entries: [Self] = []
         for line in output.split(whereSeparator: \.isNewline) {
             let columns = line.split(separator: "\t", maxSplits: 1)

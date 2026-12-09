@@ -91,7 +91,7 @@ static class CodexSessions
             throw new IOException("Codex returned a duplicate history cursor.");
         });
 
-    internal static Task<(string Id, string Name)[]> Models(string executable, CancellationToken token) =>
+    internal static Task<(string Id, string Name, string[] Efforts, bool IsDefault)[]> Models(string executable, CancellationToken token) =>
         Connect(executable, token, async call =>
         {
             var result = await call("model/list", new { includeHidden = false, limit = 100 });
@@ -100,7 +100,10 @@ static class CodexSessions
                 var id = Text(model, "model");
                 if (id.Length == 0) id = Text(model, "id");
                 var name = Text(model, "displayName");
-                return (Id: id, Name: name.Length == 0 ? id : name);
+                var efforts = ArrayOf(model, "supportedReasoningEfforts").Select(level => Text(level, "reasoningEffort"))
+                    .Where(level => level.Length > 0).Distinct().ToArray();
+                bool isDefault = model.TryGetProperty("isDefault", out var flag) && flag.ValueKind == JsonValueKind.True;
+                return (Id: id, Name: name.Length == 0 ? id : name, Efforts: efforts, IsDefault: isDefault);
             }).Where(model => model.Id.Length > 0).ToArray();
         });
 

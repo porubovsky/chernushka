@@ -4,6 +4,9 @@
   {"prompt":"Напиши скрипт, который сложит два числа","historyBytes":0,"classification":"simple"},
   {"prompt":"Исправь формулу в одном файле проекта","historyBytes":0,"classification":"working"},
   {"prompt":"Проверь безопасность авторизации","historyBytes":0,"classification":"complex"},
-  {"prompt":"Объясни CSV","historyBytes":9000,"classification":"complex"},
-  {"prompt":"Почини","historyBytes":0,"classification":"unclear"}
+  {"prompt":"Объясни CSV","historyBytes":9000,"classification":"simple"},
+  {"prompt":"Почини!","historyBytes":0,"classification":"unclear"},
+  {"prompt":"Переведи слово security","historyBytes":0,"classification":"simple"},
+  {"prompt":"Привет, как дела?","historyBytes":9000,"classification":"simple","greeting":true},
+  {"prompt":"Привет! Исправь файл.","historyBytes":0,"classification":"working","greeting":false}
 ]

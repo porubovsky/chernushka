@@ -47,7 +47,7 @@ sealed partial class WorkspaceWindow
     private ModelChoice[] routerCatalog = [];
     private ModelChoice[] codexCatalog = [];
     private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
-    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null)
+    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null, string[]? Efforts = null, bool IsDefault = false)
     {
         public override string ToString() => $"{Provider.Name} · {Label}";
     }
@@ -75,9 +75,12 @@ sealed partial class WorkspaceWindow
             IEnumerable<ModelChoice> options = engine.Models.Select(id => new ModelChoice(engine, id, id));
             if (engine.Codex) options = codexCatalog.Concat(options);
             if (engine.Router) options = routerCatalog.Concat(options);
-            if (engine.Gemini)
-                options = options.Concat(modelCatalog.Select(entry =>
-                    new ModelChoice(engine, entry.Value, $"{entry.Key.Item1} · {entry.Key.Item2}")));
+            if (engine.Gemini && modelCatalog.Count > 0)
+                options = modelCatalog.Select(entry =>
+                    new ModelChoice(engine, entry.Value, entry.Key.Item2.Length == 0
+                        ? entry.Key.Item1 : $"{entry.Key.Item1} · {entry.Key.Item2}"));
+            else if (engine.Gemini)
+                options = options.Prepend(new ModelChoice(engine, Agent.KnownFlashId, "Gemini 3.8 Flash · Low"));
             if (engine == Engine && !string.IsNullOrWhiteSpace(model.Text))
                 options = options.Append(new ModelChoice(engine, model.Text.Trim(), model.Text.Trim()));
             return options.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
@@ -106,20 +109,30 @@ sealed partial class WorkspaceWindow
     internal static TaskClass ClassifyTask(string text, int historyBytes = 0)
     {
         var normalized = text.Trim().ToLowerInvariant();
-        if (normalized.Length == 0 || historyBytes == 0 &&
-            (normalized is "почини" or "исправь" or "fix it" or "сделай как раньше")) return TaskClass.Unclear;
-        var words = Regex.Matches(normalized, @"\p{L}+").Select(match => match.Value).ToArray();
+        var words = Words(normalized);
+        var intent = string.Join(' ', words);
+        if (words.Length == 0 || historyBytes == 0 &&
+            (intent is "почини" or "исправь" or "fix it" or "сделай как раньше")) return TaskClass.Unclear;
+        if (IsGreeting(text) || (words.Length <= 5 && (words[0] is "переведи" or "translate") &&
+            !normalized.Contains('\n') && !normalized.Contains("```"))) return TaskClass.Simple;
         string[] complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files"];
-        if (complex.Any(normalized.Contains) || Encoding.UTF8.GetByteCount(normalized) + historyBytes > 8000) return TaskClass.Complex;
+        if (complex.Any(normalized.Contains) || Encoding.UTF8.GetByteCount(normalized) > 8000) return TaskClass.Complex;
         string[] work = ["файл", "папк", "проект", "зависимост", "поиск", "источник", "file", "folder", "project", "search", "debug", "отлад", "исправ"];
         if (work.Any(prefix => words.Any(word => word.StartsWith(prefix, StringComparison.Ordinal))) ||
-            normalized.Contains("```") || Encoding.UTF8.GetByteCount(normalized) + historyBytes > 1600) return TaskClass.Working;
+            normalized.Contains("```") || Encoding.UTF8.GetByteCount(normalized) > 1600) return TaskClass.Working;
         return TaskClass.Simple;
     }
 
+    private static string[] Words(string text) =>
+        Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}]+").Select(match => match.Value).ToArray();
+
+    internal static bool IsGreeting(string text) => Encoding.UTF8.GetByteCount(text) <= 100 &&
+        (string.Join(' ', Words(text)) is "привет" or "привет как дела" or "здравствуй" or "здравствуйте" or "добрый день"
+            or "hi" or "hello" or "hey" or "hi how are you" or "hello how are you" or "hey how are you");
+
     private static int? Quality(ModelChoice choice) => (choice.Provider.Name, choice.Id.ToLowerInvariant()) switch
     {
-        ("Antigravity", "gemini 3.8 flash" or "gemini-3.8-flash" or "gemini-3.8-flash-low") or
+        ("Antigravity", "gemini 3.8 flash" or "gemini-3.8-flash" or "gemini-3.8-flash-low" or "gemini 3.8 flash (low)") or
         ("DeepSeek", "deepseek-flash") or ("Codex", "gpt-5.4-mini") or ("Claude Code", "haiku") or
         ("OpenRouter", "~anthropic/claude-haiku-latest") => 0,
         ("Claude Code", "sonnet") or ("Codex", "gpt-5.4") or ("OpenRouter", "~anthropic/claude-sonnet-latest") => 1,
@@ -127,47 +140,46 @@ sealed partial class WorkspaceWindow
         _ => null
     };
 
-    private ModelChoice? AutomaticModel(string prompt)
+    private ModelChoice? AutomaticModel(TaskClass kind)
     {
-        int historyBytes = context.TryGetValue(chatId, out var historyTurns)
-            ? historyTurns.TakeLast(5).Sum(turn => Encoding.UTF8.GetByteCount(turn.Question) + Encoding.UTF8.GetByteCount(turn.Answer))
-            : 0;
-        var kind = ClassifyTask(prompt, historyBytes);
         if (kind == TaskClass.Unclear) return null;
-        var match = AvailableModels().Select(option => (Option: option, Quality: Quality(option)))
+        return AvailableModels().Select(option => option.Provider.Gemini
+                ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
+            .Select(option => (Option: option, Quality: Quality(option)))
             .Where(candidate => candidate.Quality is not null &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
             .OrderBy(candidate => candidate.Quality)
             .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
             .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
             .FirstOrDefault().Option;
-        return match is { Provider.Gemini: true } && match.Provider.Models.Contains(match.Id)
-            ? match with { Id = match.Id + "-low" } : match;
     }
 
     private bool confirmingEconomyRun;
 
-    private async Task<bool?> ConfirmEconomyRun(Engine provider, string modelId, bool canShare)
+    private async Task<bool?> ConfirmEconomyRun(Engine provider, string modelId, bool upgrade, bool canShare)
     {
         confirmingEconomyRun = true;
-        var dialog = Dialog(T("Авто · С экономией", "Auto · Economy"), 475);
-        var start = new Button { Content = canShare ? T("Только запрос", "Current request only") : T("Продолжить один раз", "Continue once") };
+        var dialog = Dialog(T("Авто · подбор модели", "Auto · model selection"), 475);
+        var start = new Button { Content = canShare ? T("Только запрос", "Current request only") : T("Запустить задачу", "Run task") };
         start.Click += (_, _) => dialog.Close(false);
         var cancel = new Button { Content = T("Отмена", "Cancel") };
         cancel.Click += (_, _) => dialog.Close();
         var actions = Row(start, cancel);
         if (canShare)
         {
-            var share = new Button { Content = T("Один раз с контекстом", "Continue once with context") };
+            var share = new Button { Content = T("Запустить с контекстом", "Run with context") };
             share.Click += (_, _) => dialog.Close(true);
             actions.Children.Insert(1, share);
         }
         dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 9,
-            Children = { Heading(provider.Name + " · " + modelId),
+            Children = { Heading(provider.Name + " · " + (modelId.Length == 0 ? T("По умолчанию", "Default") : modelId)),
                 new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Text =
-                    T("Цена неизвестна. CLI не гарантирует максимальную сумму списания за задачу.",
-                      "Price unknown. The CLI cannot guarantee a maximum charge for this task.") +
-                    (canShare ? "\n" + T("Можно приложить до пяти последних пар реплик.", "You can attach up to five recent exchanges.") : ""),
+                    (upgrade ? T("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
+                                 "An economy model is unavailable. A higher-tier model was selected.\n\n") : "") +
+                    T("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
+                      "The task cost is unknown. The CLI may call the model more than once during a task.") +
+                    (canShare ? "\n" + T("Выберите, приложить ли контекст разговора.",
+                                          "Choose whether to include conversation context.") : ""),
                 }, actions } };
         try { return await dialog.ShowDialog<bool?>(this); }
         finally { confirmingEconomyRun = false; }
@@ -235,7 +247,8 @@ sealed partial class WorkspaceWindow
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             var choices = await CodexSessions.Models(executable, timeout.Token);
-            codexCatalog = choices.Select(model => new ModelChoice(engine, model.Id, model.Name)).ToArray();
+            codexCatalog = choices.Select(model => new ModelChoice(engine, model.Id, model.Name, Efforts: model.Efforts, IsDefault: model.IsDefault)).ToArray();
+            UpdateThinkingChoices();
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or JsonException or
             InvalidOperationException or System.ComponentModel.Win32Exception) { }
@@ -287,7 +300,7 @@ sealed partial class WorkspaceWindow
         var enabled = (settings.FallbackProviders ?? []).ToHashSet(StringComparer.Ordinal);
         foreach (var engine in Engine.All)
         {
-            var choice = new CheckBox { Content = engine.Name, IsChecked = enabled.Contains(engine.Name) };
+            var choice = new CheckBox { Content = engine.Name, IsChecked = enabled.Contains(engine.Name), IsEnabled = false };
             choice.IsCheckedChanged += (_, _) =>
             {
                 if (choice.IsChecked == true) enabled.Add(engine.Name);
@@ -300,7 +313,7 @@ sealed partial class WorkspaceWindow
         var contextToggle = new ToggleSwitch
         {
             Content = T("Передавать контекст", "Share conversation context"),
-            IsChecked = settings.ShareFallbackContext
+            IsEnabled = false, IsChecked = settings.ShareFallbackContext
         };
         contextToggle.IsCheckedChanged += (_, _) =>
         {

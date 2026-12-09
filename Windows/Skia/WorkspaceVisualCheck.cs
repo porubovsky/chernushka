@@ -22,7 +22,20 @@ sealed partial class WorkspaceWindow
                 fixture.GetProperty("historyBytes").GetInt32());
             if (!actual.ToString().Equals(fixture.GetProperty("classification").GetString(), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("An economy-routing fixture did not match.");
+            if (fixture.TryGetProperty("greeting", out var greeting) &&
+                IsGreeting(fixture.GetProperty("prompt").GetString() ?? "") != greeting.GetBoolean())
+                throw new InvalidOperationException("A greeting fixture did not match.");
         }
+        const string flash = "Gemini 3.8 Flash";
+        var geminiCatalog = Agent.ParseGeminiCatalog("flash-low\tGemini 3.8 Flash (Low)\nflash-high\tGemini 3.8 Flash (High)\nGemini Test (XHigh)")
+            .ToDictionary(entry => (entry.Name, entry.Effort), entry => entry.Id);
+        if (!Agent.GeminiEfforts(flash, geminiCatalog).SequenceEqual(new[] { "low", "high" }) ||
+            Agent.ResolveGeminiModel(flash, "high", geminiCatalog) != "flash-high" ||
+            Agent.ResolveGeminiModel(flash, "xhigh", geminiCatalog) != "flash-low" ||
+            Agent.ResolveGeminiModel("flash-high", "low", geminiCatalog) != "flash-high" ||
+            Agent.ResolveGeminiModel(flash, "", new Dictionary<(string, string), string>()) != Agent.KnownFlashId ||
+            Agent.ResolveGeminiModel("Gemini Test", "xhigh", geminiCatalog) != "Gemini Test (XHigh)")
+            throw new InvalidOperationException("Antigravity model variants selected an unsupported level.");
 
         const string proposal = """
             {"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"calculator.py","old_string":"return a - b","new_string":"return a + b"}}]}}

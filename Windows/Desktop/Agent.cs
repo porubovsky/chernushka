@@ -145,22 +145,8 @@ static class Agent
             if (r.SessionId is { } conversation) args.AddRange(["--conversation", conversation]);
             args.AddRange(["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
                 sandbox ? "--sandbox" : "--sandbox=false", "--mode", r.Plan ? "plan" : "accept-edits"]);
-            if (model.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase) && effort.Length == 0)
-                effort = "low";
-            if (r.Models.TryGetValue((model, effort), out var id)) { model = id; effort = ""; }
-            else if (System.Text.RegularExpressions.Regex.IsMatch(model, @"^gemini-.*-(minimal|low|medium|high|xhigh|max)$"))
-                effort = "";
-            else if (effort.Length > 0 && r.Engine.Models.Contains(model)) { model += "-" + effort; effort = ""; }
-            if (model.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase))
-            {
-                var catalogArgs = new List<string> { "--settings", JsonSerializer.Serialize(options), "models" };
-                var catalog = await Child(executable, catalogArgs, r.Folder, "", environment, token);
-                var entry = ParseGeminiCatalog(catalog.Stdout).FirstOrDefault(item =>
-                    item.Name.Equals(model, StringComparison.OrdinalIgnoreCase) &&
-                    item.Effort.Equals(effort, StringComparison.OrdinalIgnoreCase));
-                if (entry.Id is not null) { model = entry.Id; effort = ""; }
-            }
-            if (model.Length == 0) effort = "";
+            model = ResolveGeminiModel(model, effort, r.Models);
+            effort = "";
             payload = JsonSerializer.Serialize(new { @event = "user", message = new { content = payload } }) + "\n";
         }
         else if (r.Engine.Codex)
@@ -223,15 +209,50 @@ static class Agent
         return [];
     }
 
+    internal const string KnownFlashId = "gemini-3.8-flash-low";
+    private static readonly Dictionary<(string, string), string> KnownGeminiModels =
+        new() { [("Gemini 3.8 Flash", "low")] = KnownFlashId };
+    internal static readonly string[] GeminiEffortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+    private static KeyValuePair<(string, string), string>[] GeminiVariants(string model,
+        IReadOnlyDictionary<(string, string), string> catalog)
+    {
+        var entries = catalog.Count == 0 ? KnownGeminiModels : catalog;
+        var exact = entries.Where(entry => entry.Key.Item2.Length > 0 &&
+            entry.Value.Equals(model, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (exact.Length > 0) return exact;
+        return entries.Where(entry => entry.Key.Item1.Equals(model, StringComparison.OrdinalIgnoreCase) ||
+            entry.Key.Item1.Replace(' ', '-').Equals(model, StringComparison.OrdinalIgnoreCase)).ToArray();
+    }
+
+    internal static string[] GeminiEfforts(string model, IReadOnlyDictionary<(string, string), string> catalog)
+    {
+        var variants = GeminiVariants(model, catalog);
+        return GeminiEffortOrder.Where(level => variants.Any(entry => entry.Key.Item2 == level)).ToArray();
+    }
+
+    internal static string ResolveGeminiModel(string model, string effort, IReadOnlyDictionary<(string, string), string> catalog)
+    {
+        var variants = GeminiVariants(model, catalog);
+        return variants.FirstOrDefault(entry => entry.Key.Item2 == effort).Value ??
+            variants.FirstOrDefault(entry => entry.Key.Item2 == "low").Value ??
+            variants.FirstOrDefault().Value ?? model;
+    }
+
     internal static IEnumerable<(string Id, string Name, string Effort)> ParseGeminiCatalog(string output)
     {
         foreach (var line in output.Split('\n'))
         {
             var columns = line.Trim().Split('\t', 2);
-            if (columns.Length != 2) continue;
-            var match = System.Text.RegularExpressions.Regex.Match(columns[1], @"^(.+) \((Low|Medium|High|XHigh|Max|Minimal)\)$",
+            var label = System.Text.RegularExpressions.Regex.Replace(columns[^1].Trim(), @"^[-*•]\s+", "");
+            var match = System.Text.RegularExpressions.Regex.Match(label, @"^(.+)\s+\((None|Minimal|Low|Medium|High|XHigh|Max)\)$",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (match.Success) yield return (columns[0], match.Groups[1].Value, match.Groups[2].Value.ToLowerInvariant());
+            if (match.Success)
+                yield return (columns.Length == 2 ? columns[0].Trim() : label,
+                    match.Groups[1].Value.TrimEnd(), match.Groups[2].Value.ToLowerInvariant());
+            else if (label.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase) ||
+                     label.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase))
+                yield return (columns.Length == 2 ? columns[0].Trim() : label, label, "");
         }
     }
 
