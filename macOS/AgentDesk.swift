@@ -306,6 +306,17 @@ struct Panel: View {
     @State private var discoveredGoogleImages: [ImageGeneration.GoogleModel] = []
     private let googleImageModels: [ImageGeneration] = [.google, .google21, .google2]
 
+    private var googleImageKey: String {
+        (keys[.gemini] ?? Engine.inherited[Engine.gemini.keyName] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func refreshGoogleImageCatalog() async {
+        guard imageMode && engine == .gemini && !googleImageKey.isEmpty else { return }
+        if let models = try? await ImageGeneration.googleCatalog(key: googleImageKey), !Task.isCancelled {
+            discoveredGoogleImages = models
+        }
+    }
+
     private var imageProvider: ImageGeneration? {
         switch engine {
         case .gemini:
@@ -1798,12 +1809,8 @@ struct Panel: View {
                 if isChatLayout { await loadImportedConversations() }
             }
             .task(id: isChatLayout) { if isChatLayout { await refreshUnifiedModels() } }
-            .task(id: imageMode && engine == .gemini) {
-                guard imageMode && engine == .gemini else { return }
-                let secret = (keys[.gemini] ?? Engine.inherited[Engine.gemini.keyName] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if let models = try? await ImageGeneration.googleCatalog(key: secret), !Task.isCancelled {
-                    discoveredGoogleImages = models
-                }
+            .task(id: imageMode && engine == .gemini && !googleImageKey.isEmpty) {
+                await refreshGoogleImageCatalog()
             }
             .sheet(isPresented: $showFallbackSettings) { fallbackSettings }
             .sheet(isPresented: $showUnifiedModels) { unifiedModelPicker }
