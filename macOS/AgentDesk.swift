@@ -1543,13 +1543,13 @@ struct Panel: View {
                         }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working)
                         if ideMode && !imageMode {
                             Button { showProjectEditor = false; showIDEProjects.toggle() } label: { Image(systemName: "sidebar.left") }
-                                .accessibilityLabel(tr("Проекты и переписки", "Projects and conversations"))
+                                .accessibilityLabel(tr("Проекты и переписки", "Projects and conversations")).disabled(editorDirty)
                             Button {
                                 showProjectEditor = false
                                 showIDESettings.toggle()
                                 if showIDESettings { showIDEProjects = false }
                             } label: { Image(systemName: "slider.horizontal.3") }
-                                .accessibilityLabel(tr("Модель и настройки", "Model and settings"))
+                                .accessibilityLabel(tr("Модель и настройки", "Model and settings")).disabled(editorDirty)
                             Button { showProjectEditor.toggle() } label: { Image(systemName: "folder") }
                                 .accessibilityLabel(tr("Файлы", "Files")).disabled(editorDirty)
                         }
