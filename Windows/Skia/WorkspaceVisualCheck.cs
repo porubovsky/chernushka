@@ -66,11 +66,14 @@ sealed partial class WorkspaceWindow
         var puzzle = TaskDecision("Докажи решение задачи о монетах", null, []);
         var confused = TaskDecision("Во блин, ничего не понял", puzzle.Task, []);
         var failedTask = TaskDecision("Решение неверное", puzzle.Task, []);
+        var closed = TaskDecision("Задача решена", puzzle.Task, []);
+        var reopened = TaskDecision("Решение неверное", closed.Task, []);
         var freshTask = TaskDecision("Новая задача: переведи слово security", puzzle.Task, []);
         var oldChat = TaskDecision("А почему?", null, ["Проверь безопасность авторизации"]);
         var scopedHandoff = HandoffPrompt("Решение неверное", exchanges, "Original problem");
         if (!confused.KeepsRoute || confused.Kind != TaskClass.Complex || confused.Reason != "explanation" ||
             confused.Task?.Id != puzzle.Task?.Id || !failedTask.Escalates || MinimumQuality(failedTask, 1) != 2 ||
+            closed.Task?.Active != false || reopened.Task?.Active != true || reopened.Task?.Id != puzzle.Task?.Id ||
             !freshTask.ResetsContext || freshTask.Kind != TaskClass.Simple || freshTask.Task?.Id == puzzle.Task?.Id ||
             !oldChat.KeepsRoute || oldChat.Kind != TaskClass.Complex ||
             !scopedHandoff.Contains("Original problem") || scopedHandoff.Contains("Question 4") ||

@@ -892,7 +892,7 @@ struct Panel: View {
                 RoutingLog.write(id, "launch", ["provider": chosen.rawValue, "model": RoutingLog.model(selectedModel),
                                                "connection": account ? "account" : "api_key",
                                                "context": resumedID != nil ? "native_session" : priorTurns.isEmpty ? "none" : "excerpt",
-                                               "excerptTurns": min(5, priorTurns.count)])
+                                               "excerptTurns": min(escalation && taskState != nil ? 2 : 5, priorTurns.count)])
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,

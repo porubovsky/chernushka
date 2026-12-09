@@ -89,16 +89,18 @@ enum LocalRouting {
             let kind = classify($0)
             return kind == .working || kind == .complex
         }).map { TaskState(id: UUID(), kind: classify($0), anchor: String($0.prefix(1500)), active: true) }
-        if boundary == nil, let task = inherited, task.active || matches(explanations) {
+        let explanation = matches(explanations) || ["во блин ничего не понял", "блин ничего не понял"].contains(normalized)
+        let reportedFailure = matches(failures)
+        if boundary == nil, let task = inherited, task.active || explanation || reportedFailure {
             let raw = classify(text, historyCharacters: 1)
             let reason: String
             if closing.contains(normalized) { reason = "task_closed" }
-            else if matches(explanations) || ["во блин ничего не понял", "блин ничего не понял"].contains(normalized) { reason = "explanation" }
-            else if matches(failures) { reason = "reported_failure" }
+            else if explanation { reason = "explanation" }
+            else if reportedFailure { reason = "reported_failure" }
             else if raw != .unclear && raw.rawValue > task.kind.rawValue { reason = "increased_complexity" }
             else { reason = "active_task" }
             let kind = reason == "increased_complexity" ? raw : task.kind
-            let active = task.active && reason != "task_closed"
+            let active = reportedFailure || (task.active && reason != "task_closed")
             return TurnDecision(task: .init(id: task.id, kind: kind, anchor: task.anchor, active: active),
                                 kind: kind, reason: reason)
         }

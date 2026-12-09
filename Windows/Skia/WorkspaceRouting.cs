@@ -218,16 +218,18 @@ sealed partial class WorkspaceWindow
             ? previous.LastOrDefault(prompt => ClassifyTask(prompt) is TaskClass.Working or TaskClass.Complex)
             : null;
         var inherited = existing ?? (anchor is null ? null : new RoutingTask(Guid.NewGuid(), (int)ClassifyTask(anchor), Clip(anchor), true));
-        if (boundary is null && inherited is { } task && (task.Active || explanations.Any(StartsWith)))
+        bool explanation = explanations.Any(StartsWith) || normalized is "во блин ничего не понял" or "блин ничего не понял";
+        bool reportedFailure = failures.Any(StartsWith);
+        if (boundary is null && inherited is { } task && (task.Active || explanation || reportedFailure))
         {
             var raw = ClassifyTask(text, 1);
             var reason = closing.Contains(normalized) ? "task_closed"
-                : explanations.Any(StartsWith) || normalized is "во блин ничего не понял" or "блин ничего не понял" ? "explanation"
-                : failures.Any(StartsWith) ? "reported_failure"
+                : explanation ? "explanation"
+                : reportedFailure ? "reported_failure"
                 : raw != TaskClass.Unclear && (int)raw > task.Kind ? "increased_complexity"
                 : "active_task";
             var kind = reason == "increased_complexity" ? raw : (TaskClass)task.Kind;
-            return new(task with { Kind = (int)kind, Active = task.Active && reason != "task_closed" }, kind, reason);
+            return new(task with { Kind = (int)kind, Active = reportedFailure || (task.Active && reason != "task_closed") }, kind, reason);
         }
 
         var content = boundary is null ? text : normalized[boundary.Length..].Trim();

@@ -989,7 +989,7 @@ sealed partial class WorkspaceWindow : Window
         RoutingLog.Write(routingId, "launch", new { provider = selected.Name, model = RoutingLog.Model(modelName),
             connection = useAccount ? "account" : "api_key", context = resume is not null ? "native_session" :
                 payload != text && share ? "excerpt" : "none",
-            excerptTurns = share && resume is null ? Math.Min(5, historyTurns?.Count ?? 0) : 0 });
+            excerptTurns = share && resume is null ? Math.Min(originalTask is null ? 5 : 2, historyTurns?.Count ?? 0) : 0 });
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
