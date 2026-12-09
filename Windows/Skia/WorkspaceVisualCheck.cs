@@ -63,6 +63,19 @@ sealed partial class WorkspaceWindow
             HandoffPrompt("New request", []) != "New request")
             throw new InvalidOperationException("Handoff did not send the latest conversation excerpt.");
 
+        var routeId = Guid.NewGuid();
+        var logPath = Path.Combine(Path.GetTempPath(), routeId + ".jsonl");
+        try
+        {
+            RoutingLog.Write(routeId, "classified", new { taskClass = "simple" }, logPath);
+            RoutingLog.Write(routeId, "finished", new { durationSeconds = 1 }, logPath);
+            var lines = File.ReadAllLines(logPath);
+            if (lines.Length != 2 || lines.Any(line => !line.Contains(routeId.ToString())) ||
+                RoutingLog.Model("sk-example-private") != "[redacted]")
+                throw new InvalidOperationException("Auto routing log could not correlate its events.");
+        }
+        finally { File.Delete(logPath); }
+
         const string proposal = """
             {"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"calculator.py","old_string":"return a - b","new_string":"return a + b"}}]}}
             """;

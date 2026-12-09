@@ -31,3 +31,10 @@
 Источники: [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/), [Google](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash), [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini), [GPT-5.4](https://developers.openai.com/api/docs/models/gpt-5.4), [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [алиасы Claude Code](https://code.claude.com/docs/en/model-config).
 
 Проверочные примеры для macOS и Windows находятся в [tests/auto-routing.json](tests/auto-routing.json).
+
+
+## Журнал решений
+
+Кнопка «Показать журнал „Авто“» находится в истории запусков. JSONL содержит класс задачи, ранжирование и справочную цену кандидатов, причины исключения, выбор пользователя, способ передачи контекста и итог запуска. Связанные события имеют общий ID. Приложение хранит текущий и предыдущий файл, каждый примерно до 2 МиБ.
+
+Публичные сборки записывают только метаданные. Текст запросов, ответов, содержимое переданного контекста и API-ключи в публичный журнал не попадают.

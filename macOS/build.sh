@@ -14,7 +14,9 @@ case "$architecture" in
   *) echo "Unsupported macOS architecture: $architecture" >&2; exit 1 ;;
 esac
 target="$architecture-apple-macos13.0"
-swiftc -swift-version 5 -enable-bare-slash-regex -target "$target" -parse-as-library \
+swift_flags=(-swift-version 5)
+if [[ "${PORUBOT_PRIVATE_ROUTING_TEXT:-0}" == "1" ]]; then swift_flags+=(-D PRIVATE_ROUTING_TEXT); fi
+swiftc "${swift_flags[@]}" -enable-bare-slash-regex -target "$target" -parse-as-library \
   "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/AgentResponseView.swift" \
   "$here/Providers.swift" "$here/CodexConnection.swift" "$here/CodexHistoryView.swift" \
   "$here/HistoryStore.swift" "$here/RunHistoryView.swift" \

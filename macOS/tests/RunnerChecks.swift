@@ -77,6 +77,21 @@ struct RunnerChecks {
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: folder) }
 
+        let routingFile = folder.appendingPathComponent("routing.jsonl")
+        let routingID = UUID()
+        var routingFields: [String: Any] = ["taskClass": "simple", "model": "deepseek-flash"]
+        routingFields.merge(RoutingLog.text("sample prompt with local-secret", secrets: ["local-secret"])) { first, _ in first }
+        RoutingLog.write(routingID, "classified", routingFields, to: routingFile)
+        RoutingLog.write(routingID, "finished", ["durationSeconds": 1], to: routingFile)
+        let routeLines = try String(contentsOf: routingFile, encoding: .utf8).split(separator: "\n")
+        precondition(routeLines.count == 2 && routeLines.allSatisfy { $0.contains(routingID.uuidString) })
+        #if PRIVATE_ROUTING_TEXT
+        precondition(routeLines[0].contains("sample prompt") && !routeLines[0].contains("local-secret"))
+        #else
+        precondition(!routeLines[0].contains("sample prompt"))
+        #endif
+        let logPermissions = try files.attributesOfItem(atPath: routingFile.path)[.posixPermissions] as? NSNumber
+        precondition(logPermissions?.intValue == 0o600)
         let validPNG = folder.appendingPathComponent("valid.png")
         try Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")!.write(to: validPNG)
         let reference = try ImageGeneration.readReference(validPNG)

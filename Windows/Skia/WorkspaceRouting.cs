@@ -206,21 +206,43 @@ sealed partial class WorkspaceWindow
         _ => null
     };
 
-    private ModelChoice? AutomaticModel(TaskClass kind)
+    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId)
     {
-        if (kind == TaskClass.Unclear) return null;
-        return AvailableModels()
-            .Where(option => !option.Provider.Codex || !UsesCliAccount(option.Provider) || option.Id.Length == 0)
-            .Select(option => option.Provider.Gemini
+        var excluded = new Dictionary<string, int>();
+        void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
+
+        var rejected = new List<object>();
+        var choices = AvailableModels().Select(option => option.Provider.Gemini
                 ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
-            .Select(option => (Option: option, Quality: option.Provider.Codex && UsesCliAccount(option.Provider) ? 1 : Quality(option)))
+            .Select(option =>
+            {
+                bool codexAccount = option.Provider.Codex && UsesCliAccount(option.Provider);
+                int? quality = codexAccount ? (option.Id.Length == 0 ? 1 : null) : Quality(option);
+                var price = quality is null ? null : option.Price ?? RoutingPrice(option.Provider, option.Id);
+                if (quality is null)
+                    Exclude(codexAccount ? "codex_account_uses_default" : $"{option.Provider.Name}:unclassified");
+                if (kind == TaskClass.Complex && quality == 0)
+                    rejected.Add(new { provider = option.Provider.Name, model = RoutingLog.Model(option.Id),
+                        reason = "economical_excluded_for_complex", referenceUSD = price });
+                return (Option: option, Quality: quality, Price: price);
+            })
             .Where(candidate => candidate.Quality is not null &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
             .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value))
-            .ThenBy(candidate => RoutingPrice(candidate.Option.Provider, candidate.Option.Id) ?? double.PositiveInfinity)
+            .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
             .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
             .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
-            .FirstOrDefault().Option;
+            .ToArray();
+        var ranked = choices.Select(candidate => new
+        {
+            provider = candidate.Option.Provider.Name, model = RoutingLog.Model(candidate.Option.Id),
+            quality = candidate.Quality switch { 0 => "economical", 1 => "standard", _ => "premium" },
+            tier = RouteTier(kind, candidate.Quality!.Value), referenceUSD = candidate.Price
+        });
+        RoutingLog.Write(routingId, "ranking", new { ranked, excluded, rejected,
+            unavailableProviders = Engine.All.Where(provider => Credential(provider) is null).Select(provider => provider.Name),
+            currentProvider = Engine.Name });
+        return choices.FirstOrDefault().Option;
     }
 
     private bool confirmingEconomyRun;
@@ -436,4 +458,47 @@ sealed partial class WorkspaceWindow
         RequestedThemeVariant = RequestedThemeVariant, WindowStartupLocation = WindowStartupLocation.CenterOwner
     };
 
+}
+
+
+static class RoutingLog
+{
+    internal static readonly string PathToLog = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PoruBot Agent", "routing.jsonl");
+    private const long SizeLimit = 2 * 1024 * 1024;
+    private static readonly object gate = new();
+
+    internal static string Model(string? id)
+    {
+        if (string.IsNullOrEmpty(id)) return "default";
+        return id.Length <= 120 && !id.StartsWith("sk-", StringComparison.OrdinalIgnoreCase) &&
+            !id.StartsWith("AIza", StringComparison.Ordinal) &&
+            Regex.IsMatch(id, @"^[~a-zA-Z0-9][a-zA-Z0-9 ._~:/()\[\]-]*$") ? id : "[redacted]";
+    }
+
+    internal static void Write(Guid? id, string kind, object? fields = null, string? file = null)
+    {
+        if (id is null) return;
+        file ??= PathToLog;
+        var row = new Dictionary<string, object?>
+        {
+            ["id"] = id, ["event"] = kind, ["time"] = DateTimeOffset.UtcNow
+        };
+        if (fields is not null)
+            foreach (var property in JsonSerializer.SerializeToElement(fields).EnumerateObject())
+                row[property.Name] = property.Value;
+        var line = JsonSerializer.Serialize(row) + "\n";
+        lock (gate)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                var info = new FileInfo(file);
+                if (info.Exists && info.Length + Encoding.UTF8.GetByteCount(line) > SizeLimit)
+                    File.Move(file, Path.ChangeExtension(file, "previous.jsonl"), overwrite: true);
+                File.AppendAllText(file, line, Encoding.UTF8);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
 }

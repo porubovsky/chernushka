@@ -90,3 +90,63 @@ final class HistoryStore: ObservableObject {
         }
     }
 }
+
+
+enum RoutingLog {
+    #if PRIVATE_ROUTING_TEXT
+    private static let filename = "routing-private.jsonl"
+    #else
+    private static let filename = "routing.jsonl"
+    #endif
+    static let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/PoruBot").appendingPathComponent(filename)
+    private static let limit: UInt64 = 2 * 1024 * 1024
+    private static let lock = NSLock()
+
+    static func model(_ value: String) -> String {
+        if value.isEmpty { return "default" }
+        guard value.count <= 120, value.range(of: #"^[~a-zA-Z0-9][a-zA-Z0-9 ._~:/()\[\]-]*$"#, options: .regularExpression) != nil,
+              !value.lowercased().hasPrefix("sk-"), !value.hasPrefix("AIza") else { return "[redacted]" }
+        return value
+    }
+
+    static func text(_ value: String, secrets: [String]) -> [String: Any] {
+        #if PRIVATE_ROUTING_TEXT
+        var clean = value
+        for secret in secrets where !secret.isEmpty { clean = clean.replacingOccurrences(of: secret, with: "[redacted]") }
+        clean = clean.replacingOccurrences(of: #"(?i)\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,})\b"#,
+                                           with: "[redacted]", options: .regularExpression)
+        return ["text": String(clean.prefix(12_000))]
+        #else
+        return [:]
+        #endif
+    }
+
+    static func write(_ id: UUID?, _ event: String, _ fields: [String: Any] = [:], to file: URL = url) {
+        guard let id else { return }
+        var row = fields
+        row["id"] = id.uuidString
+        row["event"] = event
+        row["time"] = ISO8601DateFormatter().string(from: Date())
+        guard var data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return }
+        data.append(10)
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        do {
+            let parent = file.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            if let size = (try? fm.attributesOfItem(atPath: file.path)[.size]) as? NSNumber,
+               size.uint64Value + UInt64(data.count) > limit {
+                _ = rename(file.path, file.deletingPathExtension().appendingPathExtension("previous.jsonl").path)
+            }
+            if !fm.fileExists(atPath: file.path) {
+                guard fm.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { return }
+            }
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+        } catch { }
+    }
+}

@@ -835,7 +835,7 @@ sealed partial class WorkspaceWindow : Window
 
     private void UpdateElapsed() => elapsed.Text = $"{(int)stopwatch.Elapsed.TotalMinutes}:{stopwatch.Elapsed.Seconds:00}";
 
-    private async Task Run(string? previous = null, bool keepAutoAccess = false)
+    private async Task Run(string? previous = null, bool keepAutoAccess = false, Guid? routingId = null)
     {
         if (running is not null || confirmingEconomyRun) return;
         var text = previous ?? promptOverride ?? Outgoing();
@@ -851,17 +851,26 @@ sealed partial class WorkspaceWindow : Window
         }
         context.TryGetValue(source, out var historyTurns);
         var kind = ClassifyTurn(task, historyTurns?.Select(turn => turn.Question) ?? []);
+        if (protectedAuto)
+        {
+            routingId ??= Guid.NewGuid();
+            RoutingLog.Write(routingId, previous is null && !scopedRetry ? "classified" : "repeat",
+                new { taskClass = kind.ToString().ToLowerInvariant(), inputBytes = System.Text.Encoding.UTF8.GetByteCount(task),
+                      availableTurns = historyTurns?.Count ?? 0 });
+        }
         ModelChoice? proposed = null;
         if (protectedAuto && !scopedRetry && previous is null)
         {
             if (kind == TaskClass.Unclear)
             {
+                RoutingLog.Write(routingId, "needs_clarification");
                 status.Text = T("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?");
                 return;
             }
-            proposed = AutomaticModel(kind);
+            proposed = AutomaticModel(kind, routingId);
             if (proposed is null)
             {
+                RoutingLog.Write(routingId, "no_candidate");
                 status.Text = T("Авто · уточните задачу или подключите подходящую модель.",
                     "Auto · clarify the task or connect a suitable model.");
                 return;
@@ -883,6 +892,7 @@ sealed partial class WorkspaceWindow : Window
         var secret = Credential(selected);
         if (secret is null)
         {
+            RoutingLog.Write(routingId, "launch_failed", new { reason = "connection_unavailable" });
             status.Text = useAccount ? T("Войдите в аккаунт через CLI", "Sign in through the CLI")
                 : T("Добавьте API-ключ в настройках", "Add an API key in settings");
             return;
@@ -894,19 +904,24 @@ sealed partial class WorkspaceWindow : Window
             : null;
         var quick = proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
         bool share = !image && !quick;
+        if (proposed is not null)
+            RoutingLog.Write(routingId, "proposed", new { provider = selected.Name, model = RoutingLog.Model(modelName),
+                quickGreeting = quick });
         if (protectedAuto && hasRoute && RouteChanged(previousRoute.Provider, previousRoute.Model, selected.Name, modelName))
         {
             var consent = await ConfirmEconomyRun(selected, modelName,
                 kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
                 !quick && (nativeSession is not null || historyTurns is { Count: > 0 }),
                 previousRoute.Provider + " · " + previousRoute.Model);
-            if (consent is null) return;
+            if (consent is null) { RoutingLog.Write(routingId, "cancelled"); return; }
+            RoutingLog.Write(routingId, "switch_decision", new { choice = consent.ToString(),
+                previousProvider = previousRoute.Provider, previousModel = RoutingLog.Model(previousRoute.Model) });
             if (consent == RouteDecision.KeepCurrent)
             {
                 if (Engine.All.FirstOrDefault(item => item.Name == previousRoute.Provider) is not { } currentProvider) return;
                 automatic.IsChecked = false;
                 SelectModel(new ModelChoice(currentProvider, previousRoute.Model, previousRoute.Model));
-                await Run(text, keepAutoAccess: true);
+                await Run(text, keepAutoAccess: true, routingId: routingId);
                 return;
             }
             share = consent == RouteDecision.WithContext;
@@ -931,6 +946,10 @@ sealed partial class WorkspaceWindow : Window
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, requestedEffort,
             quick || (!scopedRetry && plan.IsChecked == true), requestAccess, payload, false,
             new Dictionary<(string, string), string>(modelCatalog), resume, useAccount);
+        RoutingLog.Write(routingId, "launch", new { provider = selected.Name, model = RoutingLog.Model(modelName),
+            connection = useAccount ? "account" : "api_key", context = resume is not null ? "native_session" :
+                payload != text && share ? "excerpt" : "none",
+            excerptTurns = share && resume is null ? Math.Min(5, historyTurns?.Count ?? 0) : 0 });
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
@@ -1045,6 +1064,8 @@ sealed partial class WorkspaceWindow : Window
         catch (Exception error) { status.Text = T("Ошибка", "Error"); message.Text = Redact(error.Message); }
         finally
         {
+            RoutingLog.Write(routingId, "finished", new { status = status.Text, provider = selected.Name,
+                model = RoutingLog.Model(modelName), durationSeconds = (int)stopwatch.Elapsed.TotalSeconds });
             running = null;
             settings = settings with { RunLog = (settings.RunLog ?? []).Append(new LocalTurn(
                 requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? "", image, status.Text))

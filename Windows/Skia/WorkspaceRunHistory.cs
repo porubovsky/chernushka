@@ -57,8 +57,21 @@ sealed partial class WorkspaceWindow
             open.IsEnabled = remove.IsEnabled = list.SelectedIndex >= 0;
             detail.Text = index >= 0 && index < old.Length ? string.Join("\n\n", new[] { old[index].Status, old[index].Question, old[index].Answer }.Where(value => !string.IsNullOrEmpty(value))) : "";
         };
+        var showRouting = Action(T("Показать журнал «Авто»", "Show Auto routing log"), () =>
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe")
+                {
+                    ArgumentList = { "/select," + RoutingLog.PathToLog }
+                });
+            }
+            catch (System.ComponentModel.Win32Exception)
+            { state.Text = T("Не удалось открыть журнал.", "Could not open the log."); }
+        });
+        showRouting.IsEnabled = File.Exists(RoutingLog.PathToLog);
         dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 8,
-            Children = { state, list, new ScrollViewer { Content = detail, MaxHeight = 210 },
+            Children = { state, showRouting, list, new ScrollViewer { Content = detail, MaxHeight = 210 },
                 Row(open, remove, clear, Action(T("Закрыть", "Close"), () => dialog.Close())) } };
         Refresh(false);
         await dialog.ShowDialog(this);

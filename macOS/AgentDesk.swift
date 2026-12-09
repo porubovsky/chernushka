@@ -698,29 +698,37 @@ struct Panel: View {
         return (provider, turn.model)
     }
 
-    private func continueManually(_ prompt: String, on route: (Engine, String)) {
+    private func continueManually(_ prompt: String, on route: (Engine, String), routingID: UUID? = nil) {
         automaticModel = false
         let choice = UnifiedModel(provider: route.0, name: route.1, id: route.1)
         if route.0 != engine {
-            pendingAutoRun = (prompt, choice, mode, true, false)
+            pendingAutoRun = (prompt, choice, mode, true, false, routingID)
             switchAgentProvider(to: route.0)
             return
         }
         model = route.1
-        launch(prompt, routed: choice, scopedRetry: true, autoConsent: true)
+        launch(prompt, routed: choice, scopedRetry: true, autoConsent: true, routingID: routingID)
     }
 
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
-                        scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false) {
+                        scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false,
+                        routingID: UUID? = nil) {
         if !imageMode, prompt != nil, loadingConversation { return }
         if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
             let task = [prompt, scope].joined(separator: "\n")
             let kind = LocalRouting.classifyTurn(task, previous: chatTurns.map(\.prompt))
+            let id = UUID()
+            var classification: [String: Any] = ["taskClass": String(describing: kind),
+                                                 "inputBytes": task.utf8.count, "availableTurns": chatTurns.count]
+            classification.merge(RoutingLog.text(prompt, secrets: routingSecrets)) { first, _ in first }
+            RoutingLog.write(id, "classified", classification)
             guard kind != .unclear else {
+                RoutingLog.write(id, "needs_clarification")
                 runner.status = tr("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?")
                 return
             }
-            guard let candidate = localModel(for: kind) else {
+            guard let candidate = localModel(for: kind, routingID: id) else {
+                RoutingLog.write(id, "no_candidate")
                 runner.status = tr("Авто · уточни задачу или подключи подходящую модель.",
                                    "Auto · clarify the task or connect a suitable model.")
                 return
@@ -732,20 +740,27 @@ struct Panel: View {
                 !$0.isImage && !$0.response.isEmpty && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
             } == true
             var consent = !quick
+            RoutingLog.write(id, "proposed", ["provider": candidate.provider.rawValue, "model": RoutingLog.model(candidate.id),
+                                             "quickGreeting": quick])
             if let current = lastConversationRoute,
                LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
                 guard let decision = confirmAutoRoute(candidate.provider, model: candidate.id,
                                                       simple: kind == .simple, canShare: canShare && !quick,
-                                                      current: current.0.rawValue + " · " + current.1) else { return }
-                if decision == .keepCurrent { continueManually(prompt, on: current); return }
+                                                      current: current.0.rawValue + " · " + current.1) else {
+                    RoutingLog.write(id, "cancelled")
+                    return
+                }
+                RoutingLog.write(id, "switch_decision", ["choice": String(describing: decision),
+                                                        "previousProvider": current.0.rawValue, "previousModel": RoutingLog.model(current.1)])
+                if decision == .keepCurrent { continueManually(prompt, on: current, routingID: id); return }
                 consent = decision == .withContext
             }
             if candidate.provider != engine {
-                pendingAutoRun = (prompt, candidate, mode, consent, quick)
+                pendingAutoRun = (prompt, candidate, mode, consent, quick, id)
                 switchAgentProvider(to: candidate.provider)
                 return
             }
-            launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick)
+            launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick, routingID: id)
             return
         }
         if prompt != nil, !accountMode, rememberAPIKeys, changedKeys.contains(engine) { saveCurrentKey() }
@@ -817,13 +832,14 @@ struct Panel: View {
         if prompt != nil { cancelConversationLoad() }
         let previousModel = selectedSession?.model
         let run: (String) -> Void = { executable in
-            let runTask = { (shareContext: Bool) in
+            let runTask = { (shareContext: Bool, id: UUID?) in
                 let resumedID = ConversationHandoff.resumeID(existingSession, previousModel: previousModel,
                                                               model: selectedModel, share: shareContext && !quickGreeting)
                 let priorTurns = resumedID == nil && shareContext ? recentTurns : []
                 guard (!allowAll || allowAllCommands), (!allFolders || allFoldersEnabled),
                       (!outsideSandbox || outsideSandboxEnabled),
                       (!useCommands || allowAll || activeCommands == commands) else {
+                    RoutingLog.write(id, "permissions_changed")
                     runner.status = tr("Доступ агента изменился. Запусти задачу с текущими настройками.", "Agent access has changed. Run the task with the current settings.")
                     return
                 }
@@ -835,19 +851,32 @@ struct Panel: View {
                 }
                 if prompt != nil, resumedID == nil { preserveConversation() }
                 sentModel = selectedModel
+                runningRoutingID = id
+                RoutingLog.write(id, "launch", ["provider": chosen.rawValue, "model": RoutingLog.model(selectedModel),
+                                               "connection": account ? "account" : "api_key",
+                                               "context": resumedID != nil ? "native_session" : priorTurns.isEmpty ? "none" : "excerpt",
+                                               "excerptTurns": min(5, priorTurns.count)])
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
                              prompt: outgoing, commands: commands, allFolders: allFolders,
                              outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: !quickGreeting && allowAgentWeb, historyPrompt: prompt)
+                if !runner.working {
+                    RoutingLog.write(id, "launch_failed")
+                    runningRoutingID = nil
+                }
             }
             if prompt != nil {
                 repeatLast = {
                     guard let share = confirm() else { return }
-                    runTask(share)
+                    let repeatID = (protectedAuto || routingID != nil) ? UUID() : nil
+                    var fields = RoutingLog.text(prompt ?? "", secrets: routingSecrets)
+                    fields["originalDecision"] = routingID?.uuidString
+                    RoutingLog.write(repeatID, "repeat", fields)
+                    runTask(share, repeatID)
                 }
             }
-            runTask(initialConsent)
+            runTask(initialConsent, routingID)
         }
         if let executable = chosen.resolve(preferred) {
             run(executable)
@@ -1025,6 +1054,8 @@ struct Panel: View {
     @State private var importedTurns: [HistoryEntry] = []
     @State private var loadingConversation = false
     @State private var sentModel: String?
+    @State private var runningRoutingID: UUID?
+    private var routingSecrets: [String] { Array(keys.values) + Engine.allCases.compactMap { Engine.inherited[$0.keyName] } }
     @AppStorage("allowAgentWeb") private var allowAgentWeb = false
 
     private func cancelConversationLoad() {
@@ -1156,7 +1187,7 @@ struct Panel: View {
     @State private var showFallbackSettings = false
     @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
     @AppStorage("shareFallbackContext") private var shareFallbackContext = false
-    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool)?
+    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool, routingID: UUID?)?
     @State private var showUnifiedModels = false
     @FocusState private var modelButtonFocused: Bool
     @State private var modelSearch = ""
@@ -1220,22 +1251,39 @@ struct Panel: View {
         if !Task.isCancelled { unifiedRouterModels = ids }
     }
 
-    private func localModel(for kind: LocalRouting.TaskClass) -> UnifiedModel? {
-        let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality)? in
+    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID) -> UnifiedModel? {
+        var excluded: [String: Int] = [:]
+        var rejected: [[String: Any]] = []
+        let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality, Double?)? in
             if choice.provider == .codex && codexCLIAccount {
-                return choice.id.isEmpty ? (choice, .standard) : nil
+                if choice.id.isEmpty { return (choice, .standard, nil) }
+                excluded["codex_account_uses_default", default: 0] += 1
+                return nil
             }
             let id = choice.provider == .gemini ? ModelChoice.resolve(choice.id, effort: "", in: geminiCatalog) : choice.id
-            guard let quality = LocalRouting.quality(provider: choice.provider, id: id) else { return nil }
-            if kind == .complex && quality == .economical { return nil }
-            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id), quality)
-        }
-        return choices.min { lhs, rhs in
+            guard let quality = LocalRouting.quality(provider: choice.provider, id: id) else {
+                excluded[choice.provider.rawValue + ":unclassified", default: 0] += 1
+                return nil
+            }
+            let price = routingPrice(choice.provider, model: id)
+            if kind == .complex && quality == .economical {
+                rejected.append(["provider": choice.provider.rawValue, "model": RoutingLog.model(id),
+                                 "reason": "economical_excluded_for_complex", "referenceUSD": price as Any? ?? NSNull()])
+                return nil
+            }
+            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id), quality, price)
+        }.sorted { lhs, rhs in
             LocalRouting.prefers((lhs.0.provider, lhs.0.id, lhs.1), over: (rhs.0.provider, rhs.0.id, rhs.1),
-                                 for: kind, current: engine,
-                                 candidatePrice: routingPrice(lhs.0.provider, model: lhs.0.id),
-                                 otherPrice: routingPrice(rhs.0.provider, model: rhs.0.id))
-        }?.0
+                                 for: kind, current: engine, candidatePrice: lhs.2, otherPrice: rhs.2)
+        }
+        let ranked: [[String: Any]] = choices.map { choice, quality, price in
+            ["provider": choice.provider.rawValue, "model": RoutingLog.model(choice.id), "quality": String(describing: quality),
+             "tier": LocalRouting.tier(for: kind, quality: quality), "referenceUSD": price as Any? ?? NSNull()]
+        }
+        RoutingLog.write(routingID, "ranking", ["ranked": ranked, "excluded": excluded, "rejected": rejected,
+                                                "unavailableProviders": Engine.allCases.filter { !isConnected($0) }.map(\.rawValue),
+                                                "currentProvider": engine.rawValue])
+        return choices.first?.0
     }
 
     private var fallbackProviders: Set<String> {
@@ -2023,6 +2071,11 @@ struct Panel: View {
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
             .onChange(of: runner.completedEntry) { if let entry = $0 {
                 history.insert(entry)
+                var result: [String: Any] = ["status": entry.status, "provider": entry.engine,
+                                             "model": RoutingLog.model(entry.model), "durationSeconds": entry.duration as Any? ?? NSNull()]
+                result.merge(RoutingLog.text(entry.response, secrets: routingSecrets)) { first, _ in first }
+                RoutingLog.write(runningRoutingID, "finished", result)
+                runningRoutingID = nil
                 if !entry.isImage, !entry.response.isEmpty,
                    SavedSession.workspace(entry.folder) == SavedSession.workspace(folder),
                    entry.sessionID != selectedSession?.id || entry.sessionID == nil {
@@ -2108,7 +2161,7 @@ struct Panel: View {
                     pendingAutoRun = nil
                     if !automaticModel { model = pending.model.id }
                     launch(pending.prompt, routed: pending.model, preservedMode: pending.mode, scopedRetry: !automaticModel,
-                           autoConsent: pending.consent, quickGreeting: pending.quick)
+                           autoConsent: pending.consent, quickGreeting: pending.quick, routingID: pending.routingID)
                 }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {
