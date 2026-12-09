@@ -310,7 +310,7 @@ final class Runner: ObservableObject {
                     let redact = { (text: String) in key.isEmpty ? text : text.replacingOccurrences(
                         of: key, with: tr("[ключ скрыт]", "[key redacted]")) }
                     completedEntry = HistoryEntry(id: UUID(), timestamp: start,
-                        engine: provider == .google ? Engine.gemini.rawValue : Engine.codex.rawValue,
+                        engine: provider.isGoogle ? Engine.gemini.rawValue : Engine.codex.rawValue,
                         model: codex == nil ? provider.model : "ChatGPT", folder: folder,
                         sessionID: nil, prompt: redact(prompt), thinking: "", response: "",
                         status: status, duration: lastDuration, imagePath: generatedImage.path)

@@ -2,13 +2,57 @@ import Foundation
 import ImageIO
 
 enum ImageGeneration: Equatable {
-    case google, openAI
+    case google, google21, google2, customGoogle(String), openAI
+
+    var isGoogle: Bool { self != .openAI }
 
     var model: String {
-        self == .google ? "gemini-nano-banana-2.1" : "gpt-image-2.6-flare"
+        switch self {
+        case .google: return "gemini-nano-banana-3"
+        case .google21: return "gemini-nano-banana-2.1"
+        case .google2: return "gemini-3.1-flash-image"
+        case .customGoogle(let id): return id
+        case .openAI: return "gpt-image-2.6-flare"
+        }
     }
 
-    var name: String { self == .google ? "Nano Banana 2.1" : "GPT Image 2.6 Flare" }
+    var name: String {
+        switch self {
+        case .google: return "Nano Banana 3"
+        case .google21: return "Nano Banana 2.1"
+        case .google2: return "Nano Banana 2"
+        case .customGoogle(let id): return id
+        case .openAI: return "GPT Image 2.6 Flare"
+        }
+    }
+
+    struct GoogleModel: Decodable {
+        let name: String
+        let displayName: String?
+        var id: String { String(name.split(separator: "/").last ?? "") }
+        var isImageModel: Bool { id.hasPrefix("gemini-") && (id.contains("nano-banana") || id.contains("-image")) }
+    }
+
+    static func googleCatalog(key: String, session: URLSession = .shared) async throws -> [GoogleModel] {
+        struct Page: Decodable { let models: [GoogleModel]; let nextPageToken: String? }
+        guard !key.isEmpty else { return [] }
+        var results: [GoogleModel] = []
+        var pageToken: String?
+        repeat {
+            var components = URLComponents(string: "https://generativelanguage.googleapis.com/v1beta/models")!
+            components.queryItems = [URLQueryItem(name: "pageSize", value: "1000")]
+            if let pageToken { components.queryItems?.append(URLQueryItem(name: "pageToken", value: pageToken)) }
+            var request = URLRequest(url: components.url!, timeoutInterval: 8)
+            request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+            let (data, response) = try await session.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+            let page = try JSONDecoder().decode(Page.self, from: data)
+            results += page.models.filter(\.isImageModel)
+            if page.nextPageToken == pageToken { break }
+            pageToken = page.nextPageToken
+        } while pageToken != nil
+        return results
+    }
 
     struct OpenAIResponse: Decodable {
         struct Item: Decodable { let b64_json: Data? }
@@ -34,14 +78,14 @@ enum ImageGeneration: Equatable {
     func generate(prompt: String, key: String, folder: URL, timeout: Int?, reference: URL? = nil, session: URLSession = .shared) async throws -> URL {
         guard !key.isEmpty else { throw Failure(tr("Вставь API-ключ провайдера.", "Enter the provider's API key.")) }
         let edits = self == .openAI && reference != nil
-        let endpoint = self == .google ? "https://generativelanguage.googleapis.com/v1beta/interactions"
+        let endpoint = isGoogle ? "https://generativelanguage.googleapis.com/v1beta/interactions"
             : "https://api.openai.com/v1/images/" + (edits ? "edits" : "generations")
         var request = URLRequest(url: URL(string: endpoint)!)
         request.timeoutInterval = timeout.map(TimeInterval.init) ?? session.configuration.timeoutIntervalForResource
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let sample = try reference.map { try Self.readReference($0) }
-        if self == .google {
+        if isGoogle {
             request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
             var input = [["type": "text", "text": prompt]]
             if let sample {
@@ -76,7 +120,7 @@ enum ImageGeneration: Equatable {
         }
         let image: Data
         let ext: String
-        if self == .google {
+        if isGoogle {
             let response = try decoder.decode(Response.self, from: data)
             guard let part = response.output_image ?? response.steps?.flatMap({ $0.content ?? [] }).last(where: { $0.type == "image" }),
                   let bytes = part.data, !bytes.isEmpty else { throw Failure(tr("Gemini API вернул ответ без картинки.", "Gemini API returned no image.")) }

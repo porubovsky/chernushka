@@ -4,10 +4,37 @@ using System.Text.Json;
 
 static class ImageGeneration
 {
-    private const string GoogleModel = "gemini-nano-banana-2.1";
+    internal const string GoogleModel = "gemini-nano-banana-3";
     private const string OpenAIModel = "gpt-image-2.6-flare";
-    public static string Name(Engine engine) => engine.Gemini ? "Nano Banana 2.1" : "GPT Image 2.6 Flare";
+    public static string Name(Engine engine) => engine.Gemini ? "Nano Banana 3" : "GPT Image 2.6 Flare";
     private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
+
+    internal static async Task<IReadOnlyList<(string Name, string Id)>> GoogleCatalog(string key, CancellationToken token)
+    {
+        var results = new List<(string Name, string Id)>();
+        var visited = new HashSet<string>();
+        string pageToken = "";
+        do
+        {
+            var url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
+            if (pageToken.Length > 0) url += "&pageToken=" + Uri.EscapeDataString(pageToken);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Add("x-goog-api-key", key);
+            using var response = await Http.SendAsync(request, token);
+            if (!response.IsSuccessStatusCode) return results;
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+            foreach (var row in json.RootElement.GetProperty("models").EnumerateArray())
+            {
+                var id = (row.GetProperty("name").GetString() ?? "").Split('/').Last();
+                if (!id.StartsWith("gemini-", StringComparison.Ordinal) ||
+                    (!id.Contains("nano-banana") && !id.Contains("-image"))) continue;
+                var name = row.TryGetProperty("displayName", out var display) ? display.GetString() : null;
+                results.Add((name ?? id, id));
+            }
+            pageToken = json.RootElement.TryGetProperty("nextPageToken", out var next) ? next.GetString() ?? "" : "";
+        } while (pageToken.Length > 0 && visited.Add(pageToken));
+        return results;
+    }
 
     private sealed record ReferenceImage(byte[] Bytes, string Mime, string Extension);
 
@@ -29,7 +56,7 @@ static class ImageGeneration
         return new(bytes, mime, extension);
     }
 
-    public static async Task<string> Generate(Engine engine, string prompt, string key, string folder, CancellationToken token, string? reference = null, HttpClient? client = null)
+    public static async Task<string> Generate(Engine engine, string prompt, string key, string folder, CancellationToken token, string? reference = null, HttpClient? client = null, string? googleModel = null)
     {
         if (!engine.Gemini && !engine.Codex) throw new InvalidOperationException(T("Выбери Google или OpenAI.", "Choose Google or OpenAI."));
         var edits = engine.Codex && reference is not null;
@@ -43,7 +70,7 @@ static class ImageGeneration
             var input = new List<object> { new { type = "text", text = prompt } };
             if (sample is { } image)
                 input.Add(new { type = "image", mime_type = image.Mime, data = Convert.ToBase64String(image.Bytes) });
-            request.Content = JsonContent.Create(new { model = GoogleModel, input, store = false });
+            request.Content = JsonContent.Create(new { model = string.IsNullOrWhiteSpace(googleModel) ? GoogleModel : googleModel.Trim(), input, store = false });
         }
         else
         {

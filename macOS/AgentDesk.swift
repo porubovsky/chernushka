@@ -301,9 +301,19 @@ struct Panel: View {
             if !Task.isCancelled, engine == provider { saveCurrentKey() }
         }
     }
+    @AppStorage("googleImageModel") private var googleImageModel = "gemini-nano-banana-3"
+    @AppStorage("customGoogleImageModel") private var customGoogleImageModel = ""
+    @State private var discoveredGoogleImages: [ImageGeneration.GoogleModel] = []
+    private let googleImageModels: [ImageGeneration] = [.google, .google21, .google2]
+
     private var imageProvider: ImageGeneration? {
         switch engine {
-        case .gemini: return .google
+        case .gemini:
+            if googleImageModel == "custom" {
+                let id = customGoogleImageModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                return id.isEmpty ? nil : .customGoogle(id)
+            }
+            return googleImageModels.first { $0.model == googleImageModel } ?? .customGoogle(googleImageModel)
         case .codex: return .openAI
         case .claude, .router, .deepseek: return nil
         }
@@ -1591,6 +1601,24 @@ struct Panel: View {
                         Button(tr("Повторить правку в этой папке", "Retry edit in this folder")) { retryScopedEdit(entry) }
                             .disabled(runner.working || !canUseConnection || entry.engine != engine.rawValue)
                     }
+                    if imageMode && engine == .gemini {
+                        Picker(tr("Модель изображения", "Image model"), selection: $googleImageModel) {
+                            ForEach(googleImageModels, id: \.model) { item in Text(item.name).tag(item.model) }
+                            ForEach(discoveredGoogleImages.filter { item in
+                                !googleImageModels.contains { $0.model == item.id }
+                            }, id: \.id) { item in Text(item.displayName ?? item.id).tag(item.id) }
+                            if googleImageModel != "custom",
+                               !googleImageModels.contains(where: { $0.model == googleImageModel }),
+                               !discoveredGoogleImages.contains(where: { $0.id == googleImageModel }) {
+                                Text(googleImageModel).tag(googleImageModel)
+                            }
+                            Text(tr("Свой ID модели…", "Custom model ID…")).tag("custom")
+                        }.disabled(runner.working)
+                        if googleImageModel == "custom" {
+                            TextField(tr("ID модели Gemini API", "Gemini API model ID"), text: $customGoogleImageModel)
+                                .textFieldStyle(.roundedBorder).disabled(runner.working)
+                        }
+                    }
                     section(imageMode ? tr("Описание картинки", "Image prompt") : tr("Задача", "Task"), icon: imageMode ? "photo" : "square.and.pencil")
                     TextEditor(text: Binding(get: { request }, set: { request = $0; editedPrompt = nil }))
                         .font(.system(size: 14)).lineSpacing(4)
@@ -1770,6 +1798,13 @@ struct Panel: View {
                 if isChatLayout { await loadImportedConversations() }
             }
             .task(id: isChatLayout) { if isChatLayout { await refreshUnifiedModels() } }
+            .task(id: imageMode && engine == .gemini) {
+                guard imageMode && engine == .gemini else { return }
+                let secret = (keys[.gemini] ?? Engine.inherited[Engine.gemini.keyName] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let models = try? await ImageGeneration.googleCatalog(key: secret), !Task.isCancelled {
+                    discoveredGoogleImages = models
+                }
+            }
             .sheet(isPresented: $showFallbackSettings) { fallbackSettings }
             .sheet(isPresented: $showUnifiedModels) { unifiedModelPicker }
             .sheet(isPresented: $showConnectionSettings) { connectionSettings }

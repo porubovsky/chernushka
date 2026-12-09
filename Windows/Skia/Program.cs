@@ -91,6 +91,15 @@ sealed partial class WorkspaceWindow : Window
     private readonly TextBox request = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 58, MaxHeight = 110 };
     private readonly TextBox scope = new();
     private readonly ComboBox provider = new() { ItemsSource = Engine.All, SelectedIndex = 0 };
+    private readonly ComboBox googleImageModel = new() { IsEditable = true };
+    private readonly (string Name, string Id)[] imageModels = [
+        ("Nano Banana 3", ImageGeneration.GoogleModel),
+        ("Nano Banana 2.1", "gemini-nano-banana-2.1"),
+        ("Nano Banana 2", "gemini-3.1-flash-image")
+    ];
+    private (string Name, string Id)[] discoveredImageModels = [];
+    private string GoogleImageSelection => imageModels.Concat(discoveredImageModels).FirstOrDefault(item =>
+        item.Name == googleImageModel.Text).Id ?? googleImageModel.Text?.Trim() ?? "";
     private readonly ComboBox model = new() { IsEditable = true };
     private readonly Dictionary<(string, string), string> modelCatalog = new();
     private readonly ComboBox effort = new() { ItemsSource = new[] { "", "minimal", "low", "medium", "high", "xhigh", "max" }, SelectedIndex = 0 };
@@ -189,6 +198,14 @@ sealed partial class WorkspaceWindow : Window
         outsideSandbox.IsChecked = settings.OutsideSandbox;
         account.IsChecked = settings.UseCliAccount;
 
+        googleImageModel.ItemsSource = imageModels.Select(item => item.Name).ToArray();
+        var savedImageModel = settings.GoogleImageModelId ?? ImageGeneration.GoogleModel;
+        var savedImageIndex = Array.FindIndex(imageModels, item => item.Id == savedImageModel);
+        googleImageModel.SelectedIndex = savedImageIndex;
+        googleImageModel.Text = savedImageIndex < 0 ? savedImageModel : imageModels[savedImageIndex].Name;
+        googleImageModel.MinWidth = 220;
+        googleImageModel.PlaceholderText = T("Модель или ID Gemini API", "Model or Gemini API ID");
+        googleImageModel.IsVisible = false;
         var composition = new StackPanel { Spacing = 8 };
         var referenceRow = Row(Action(T("Добавить образец…", "Add reference…"), async () =>
         {
@@ -213,7 +230,7 @@ sealed partial class WorkspaceWindow : Window
             resetOverride, repeat, stop, send]);
         foreach (var action in runActions.Children) action.Margin = new Thickness(5, 2, 0, 2);
         activeOverride.IsVisible = false;
-        composition.Children.AddRange([Heading(T("Задача", "Task")), request, scope, referenceRow, activeOverride, runActions]);
+        composition.Children.AddRange([Heading(T("Задача", "Task")), googleImageModel, request, scope, referenceRow, activeOverride, runActions]);
         composition.Children[^1].HorizontalAlignment = HorizontalAlignment.Right;
         scroll.Content = transcript;
         canvas.Children.AddRange([toolbar, scroll, composition]);
@@ -239,6 +256,7 @@ sealed partial class WorkspaceWindow : Window
             toolbar.Children[5].IsVisible = !image && ProfileKey.Length > 0;
             scope.IsVisible = !image && profile.SelectedIndex > 0;
             referenceRow.IsVisible = image;
+            googleImageModel.IsVisible = image && Engine.Gemini;
             transcript.MaxWidth = ide && !image ? 940 : double.PositiveInfinity;
             Grid.SetRow(composition, ide && !image ? 2 : 1);
             Grid.SetRow(scroll, ide && !image ? 1 : 2);
@@ -292,6 +310,7 @@ sealed partial class WorkspaceWindow : Window
             repeat.IsEnabled = lastPrompt is not null;
             changingMode = false;
             UpdatePromptLabel();
+            if (image && Engine.Gemini) _ = RefreshImageCatalog();
             RefreshHistory();
             RefreshLayout();
             ShowConversation();
@@ -488,6 +507,7 @@ sealed partial class WorkspaceWindow : Window
         changingProvider = false;
         if (lastEngine is { } previous) keys[previous] = key.Text ?? "";
         lastEngine = selected;
+        googleImageModel.IsVisible = image && selected.Gemini;
         model.ItemsSource = selected.Gemini && modelCatalog.Count > 0
             ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
         model.SelectedIndex = 0;
@@ -498,6 +518,7 @@ sealed partial class WorkspaceWindow : Window
             (OperatingSystem.IsWindows() ? Settings.ReadKey(selected) : null) ?? Environment.GetEnvironmentVariable(selected.Key); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
         { key.Text = ""; }
+        if (image && selected.Gemini && !changingMode) _ = RefreshImageCatalog();
         account.IsVisible = !image && selected.SupportsAccount;
         key.IsVisible = !UsesAccount;
         session = routes.TryGetValue(chatId, out var route) && route.Provider == selected.Name ? route.Session : null;
@@ -505,6 +526,24 @@ sealed partial class WorkspaceWindow : Window
         repeat.IsEnabled = false;
         RefreshHistory();
         ShowConversation();
+    }
+
+    private async Task RefreshImageCatalog()
+    {
+        if (string.IsNullOrWhiteSpace(key.Text)) return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            var models = await ImageGeneration.GoogleCatalog(key.Text.Trim(), timeout.Token);
+            if (!image || !Engine.Gemini || models.Count == 0 || running is not null) return;
+            var current = googleImageModel.Text;
+            discoveredImageModels = models.Where(entry => !imageModels.Any(preset => preset.Id == entry.Id))
+                .DistinctBy(entry => entry.Id).Select(entry => (Name: $"{entry.Name} · {entry.Id}", entry.Id)).ToArray();
+            googleImageModel.ItemsSource = imageModels.Concat(discoveredImageModels).Select(entry => entry.Name).ToArray();
+            googleImageModel.Text = current;
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or
+            KeyNotFoundException or InvalidOperationException) { }
     }
 
     private async Task LoadModels()
@@ -581,6 +620,7 @@ sealed partial class WorkspaceWindow : Window
         try
         {
             Settings.SaveKey(Engine, key.Text.Trim());
+            if (image && Engine.Gemini) _ = RefreshImageCatalog();
             status.Text = T("Ключ сохранён", "Key saved");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
@@ -731,6 +771,13 @@ sealed partial class WorkspaceWindow : Window
         { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
 
         var selected = Engine;
+        string? imageModelId = image && selected.Gemini ? GoogleImageSelection : null;
+        if (imageModelId is not null)
+        {
+            if (imageModelId.Length == 0) imageModelId = ImageGeneration.GoogleModel;
+            settings = settings with { GoogleImageModelId = imageModelId };
+            Save();
+        }
         var secret = UsesAccount ? "" : key.Text!.Trim();
         var source = chatId;
         var modelName = (!string.IsNullOrWhiteSpace(model.Text) ? model.Text : model.SelectedItem as string ?? "").Trim();
@@ -759,6 +806,7 @@ sealed partial class WorkspaceWindow : Window
         lastPrompt = text;
         send.IsVisible = false;
         stop.IsVisible = true;
+        googleImageModel.IsEnabled = false;
         repeat.IsEnabled = sidebar.IsEnabled = automatic.IsEnabled = false;
         var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
@@ -797,7 +845,7 @@ sealed partial class WorkspaceWindow : Window
         {
             if (image)
             {
-                var path = await ImageGeneration.Generate(selected, text, secret, settings.Folder, cancellation.Token, reference);
+                var path = await ImageGeneration.Generate(selected, text, secret, settings.Folder, cancellation.Token, reference, googleModel: imageModelId);
                 message.Text = path;
                 try
                 {
@@ -896,6 +944,7 @@ sealed partial class WorkspaceWindow : Window
             UpdateElapsed();
             send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = automatic.IsEnabled = true;
             stop.IsVisible = false;
+            googleImageModel.IsEnabled = true;
             scroll.ScrollToEnd();
         }
         string Redact(string value) => secret.Length == 0 ? value : value.Replace(secret, "[•••]");
