@@ -157,6 +157,17 @@ struct SavedSession: Codable, Equatable {
     }
 }
 
+func isServiceTitle(_ value: String) -> Bool {
+    value.hasPrefix("Previous conversation for context") || value.hasPrefix("Previous conversation (reference context)")
+}
+
+func lineCountLabel(_ count: Int) -> String {
+    let last = count % 10
+    let tens = count % 100
+    let russian = (11...14).contains(tens) ? "строк" : last == 1 ? "строка" : (2...4).contains(last) ? "строки" : "строк"
+    return tr("\(count) \(russian)", count == 1 ? "1 line" : "\(count) lines")
+}
+
 struct FileChange: Identifiable {
     enum State { case proposed, applied, rejected }
     let id: String
@@ -198,6 +209,7 @@ final class Runner: ObservableObject {
     }
     @Published var response = ""
     @Published private(set) var fileChanges: [FileChange] = []
+    @Published private(set) var deniedCommands: [String] = []
     @Published private(set) var thinking = ""
     @Published var diagnostics = ""
     @Published var usage: Usage?
@@ -215,6 +227,7 @@ final class Runner: ObservableObject {
 
     func clearResult(preserveModels: Bool = false) {
         fileChanges = []
+        deniedCommands = []
         pricingJob?.cancel()
         status = tr("Готово к запуску", "Ready")
         response = ""
@@ -365,7 +378,7 @@ final class Runner: ObservableObject {
 
     private func run(_ task: Process, engine: Engine, key: String, prompt: String?, timeout: Int?,
                      model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil, historyPrompt: String? = nil) {
-        if prompt != nil { fileChanges = [] }
+        if prompt != nil { fileChanges = []; deniedCommands = [] }
         let installing = installerCompletion != nil
         let output = Pipe()
         let input = Pipe()
@@ -441,6 +454,8 @@ final class Runner: ObservableObject {
             var codexError: String?
             var sawTool = false
             var edits: [FileChange] = []
+            var deniedCommands: [String] = []
+            var requestedCommands: [String: String] = [:]
 
             func publishEdits() {
                 let snapshot = edits
@@ -451,6 +466,10 @@ final class Runner: ObservableObject {
             }
 
             func trackEdit(id: String, tool: String, input: [String: Any]) {
+                if ["Bash", "PowerShell"].contains(tool), let command = input["command"] as? String,
+                   requestedCommands.count < 100 {
+                    requestedCommands[id] = String(redact(command).prefix(2000))
+                }
                 guard ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(tool),
                       let path = input["file_path"] as? String ?? input["notebook_path"] as? String,
                       !path.isEmpty, edits.count < 100, !edits.contains(where: { $0.id == id }) else { return }
@@ -473,6 +492,9 @@ final class Runner: ObservableObject {
             }
 
             func finishEdit(id: String, rejected: Bool, reason: String?) {
+                if rejected, let command = requestedCommands[id], !deniedCommands.contains(command) {
+                    deniedCommands.append(command)
+                }
                 guard let offset = edits.firstIndex(where: { $0.id == id }) else { return }
                 edits[offset].state = rejected ? .rejected : .applied
                 edits[offset].reason = reason.map { String(redact($0).prefix(500)) }
@@ -646,6 +668,7 @@ final class Runner: ObservableObject {
             let collected = catalog
             let hadToolActivity = sawTool
             let confirmedEdits = edits
+            let blockedVerification = deniedCommands
             let completedID = sessionID
             let completedModel = model.isEmpty ? (reportedModel ?? "") : model
             let finalThinking = reasoning
@@ -678,6 +701,7 @@ final class Runner: ObservableObject {
                     }
                 } else {
                     self.fileChanges = confirmedEdits
+                    self.deniedCommands = blockedVerification
                     self.response = answer
                     self.thinking = finalThinking
                     self.lastDuration = max(0, Int(Date().timeIntervalSince(start)))
@@ -708,7 +732,7 @@ final class Runner: ObservableObject {
                         } else {
                             if code == 0 && valid, let id = completedID, UUID(uuidString: id) != nil,
                                let directory = task.currentDirectoryURL, let prompt {
-                                let firstLine = prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? tr("Разговор", "Conversation")
+                                let firstLine = (historyPrompt ?? prompt).split(whereSeparator: \.isNewline).first.map(String.init) ?? tr("Разговор", "Conversation")
                                 self.finishedSession = SavedSession(id: id, engine: engine.rawValue,
                                     folder: SavedSession.workspace(directory.path), title: String(redact(firstLine).prefix(84)))
                             }

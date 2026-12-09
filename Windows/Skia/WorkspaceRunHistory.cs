@@ -1,0 +1,68 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using static L10n;
+
+sealed partial class WorkspaceWindow
+{
+    private async Task RunHistory()
+    {
+        if (running is not null) return;
+        var dialog = Dialog(T("История запусков", "Run history"), 620);
+        var list = new ListBox { Height = 220 };
+        var detail = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
+        var state = new TextBlock();
+        var remove = Action(T("Удалить запись…", "Delete entry…"), async () =>
+        {
+            var selected = list.SelectedIndex;
+            if (selected < 0 || !await Confirm(T("Удалить запись запуска?", "Delete this run entry?"))) return;
+            var old = settings.RunLog ?? [];
+            settings = settings with { RunLog = old.Where((_, index) => index != old.Length - 1 - selected).ToArray() };
+            Save();
+            Refresh(false);
+        });
+        var clear = Action(T("Очистить записи запусков…", "Clear run history…"), async () =>
+        {
+            if (!await Confirm(T("Удалить записи запусков? Переписки проектов сохранятся.",
+                "Delete run history entries? Project conversations are kept."))) return;
+            settings = settings with { RunLog = [] };
+            Save();
+            Refresh(true);
+        });
+        list.SelectionChanged += (_, _) =>
+        {
+            var old = settings.RunLog ?? [];
+            int index = old.Length - 1 - list.SelectedIndex;
+            remove.IsEnabled = list.SelectedIndex >= 0;
+            detail.Text = index >= 0 && index < old.Length ? old[index].Question + "\n\n" + old[index].Answer : "";
+        };
+        dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 8,
+            Children = { state, list, new ScrollViewer { Content = detail, MaxHeight = 210 },
+                Row(remove, clear, Action(T("Закрыть", "Close"), () => dialog.Close())) } };
+        Refresh(false);
+        await dialog.ShowDialog(this);
+
+        void Refresh(bool cleared)
+        {
+            var old = settings.RunLog ?? [];
+            list.ItemsSource = old.Reverse().Select(entry => $"{entry.Provider} · {entry.Question.Split('\n')[0]}").ToArray();
+            list.SelectedIndex = old.Length > 0 ? 0 : -1;
+            state.Text = cleared ? T("История запусков очищена.", "Run history cleared.") :
+                old.Length == 0 ? T("Записей запусков пока нет.", "No run history yet.") : "";
+            remove.IsEnabled = clear.IsEnabled = old.Length > 0;
+        }
+
+        async Task<bool> Confirm(string text)
+        {
+            var confirmation = Dialog(T("Подтверждение", "Confirmation"), 440);
+            var yes = new Button { Content = T("Удалить", "Delete") };
+            yes.Click += (_, _) => confirmation.Close(true);
+            var cancel = new Button { Content = T("Отмена", "Cancel") };
+            cancel.Click += (_, _) => confirmation.Close(false);
+            confirmation.Content = new StackPanel { Margin = new Thickness(18), Spacing = 10,
+                Children = { new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }, Row(yes, cancel) } };
+            return await confirmation.ShowDialog<bool>(dialog);
+        }
+    }
+}

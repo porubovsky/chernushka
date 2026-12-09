@@ -88,7 +88,7 @@ sealed partial class WorkspaceWindow : Window
     private readonly TextBlock project = new() { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock referenceLabel = new() { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBox key = new() { PasswordChar = '●' };
-    private readonly TextBox request = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 58, MaxHeight = 184 };
+    private readonly TextBox request = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 58, MaxHeight = 110 };
     private readonly TextBox scope = new();
     private readonly ComboBox provider = new() { ItemsSource = Engine.All, SelectedIndex = 0 };
     private readonly ComboBox model = new() { IsEditable = true };
@@ -116,6 +116,26 @@ sealed partial class WorkspaceWindow : Window
     private string? session;
     private string? reference;
     private string? promptOverride;
+    private string agentDraft = "", imageDraft = "";
+    private string? agentPromptOverride, imagePromptOverride, agentPrevious, imagePrevious;
+    private string? draftSession;
+    private Engine? draftAgentEngine;
+    private string? draftAgentModel;
+    private Guid agentChat;
+    private Guid imageChat = Guid.NewGuid();
+    private bool changingMode;
+    private readonly TextBlock activeOverride = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12 };
+    private Button? resetOverride;
+    private void UpdatePromptLabel()
+    {
+        activeOverride.Text = promptOverride is null ? "" : T(
+            "Следующий запуск отправит изменённый текст. «Повторить» отправит прежний запрос.",
+            "The next run will send the edited text. Repeat resends the previous request.");
+        activeOverride.IsVisible = promptOverride is not null;
+        if (resetOverride is not null) resetOverride.IsVisible = promptOverride is not null;
+    }
+    private void ClearPromptOverride() { promptOverride = null; UpdatePromptLabel(); }
+
     private string? lastPrompt;
     private CancellationTokenSource? running;
     private bool ide;
@@ -184,8 +204,14 @@ sealed partial class WorkspaceWindow : Window
             reference = null;
             referenceLabel.Text = "";
         }), referenceLabel);
-        composition.Children.AddRange([Heading(T("Задача", "Task")), request, scope, referenceRow,
-            Row(Action(T("Текст для отправки", "Text to send"), () => EditPrompt()), repeat, stop, send)]);
+        resetOverride = Action(T("Сбросить замену", "Reset override"), ClearPromptOverride);
+        resetOverride.IsVisible = false;
+        var runActions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+        runActions.Children.AddRange([Action(T("Текст для отправки", "Text to send"), () => EditPrompt()),
+            resetOverride, repeat, stop, send]);
+        foreach (var action in runActions.Children) action.Margin = new Thickness(5, 2, 0, 2);
+        activeOverride.IsVisible = false;
+        composition.Children.AddRange([Heading(T("Задача", "Task")), request, scope, referenceRow, activeOverride, runActions]);
         composition.Children[^1].HorizontalAlignment = HorizontalAlignment.Right;
         scroll.Content = transcript;
         canvas.Children.AddRange([toolbar, scroll, composition]);
@@ -227,11 +253,41 @@ sealed partial class WorkspaceWindow : Window
         void ChangeMode(bool value)
         {
             if (running is not null || image == value) return;
+            changingMode = true;
+            if (value)
+            {
+                agentDraft = request.Text ?? "";
+                agentPromptOverride = promptOverride;
+                agentPrevious = lastPrompt;
+                agentChat = chatId;
+                draftSession = session;
+                draftAgentEngine = Engine;
+                draftAgentModel = model.Text ?? model.SelectedItem as string;
+            }
+            else
+            {
+                imageDraft = request.Text ?? "";
+                imagePromptOverride = promptOverride;
+                imagePrevious = lastPrompt;
+                imageChat = chatId;
+            }
             image = value;
-            chatId = Guid.NewGuid();
             provider.ItemsSource = value ? Engine.All.Where(item => item.Gemini || item.Codex).ToArray() : Engine.All;
-            provider.SelectedIndex = 0;
-            promptOverride = null;
+            provider.SelectedItem = value ? Engine.All.First(item => item.Gemini) : draftAgentEngine ?? Engine.All[0];
+            chatId = value ? imageChat : agentChat;
+            session = value ? null : draftSession;
+            if (!value && draftAgentModel is { } previousModel)
+            {
+                model.SelectedIndex = -1;
+                model.Text = previousModel;
+            }
+            request.Text = value ? imageDraft : agentDraft;
+            promptOverride = value ? imagePromptOverride : agentPromptOverride;
+            lastPrompt = value ? imagePrevious : agentPrevious;
+            repeat.IsEnabled = lastPrompt is not null;
+            changingMode = false;
+            UpdatePromptLabel();
+            RefreshHistory();
             RefreshLayout();
             ShowConversation();
         }
@@ -269,8 +325,11 @@ sealed partial class WorkspaceWindow : Window
         using (var iconStream = typeof(WorkspaceWindow).Assembly.GetManifestResourceStream("WorkspaceIcon.png"))
             if (iconStream is not null && appTitle.Children[0] is Image mark)
                 mark.Source = Avalonia.Media.Imaging.Bitmap.DecodeToWidth(iconStream, 64);
+        var historyButton = Action("↶", RunHistory);
+        ToolTip.SetTip(historyButton, T("История запусков", "Run history"));
+        Avalonia.Automation.AutomationProperties.SetName(historyButton, T("История запусков", "Run history"));
         var header = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 14 };
-        header.Children.AddRange([appTitle, Row(classic, chat, appearanceButton, language)]);
+        header.Children.AddRange([appTitle, Row(classic, chat, appearanceButton, language, historyButton)]);
         Grid.SetColumn(header.Children[1], 2);
         var statusRow = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 12 };
         statusRow.Children.AddRange([status, elapsed]);
@@ -301,15 +360,16 @@ sealed partial class WorkspaceWindow : Window
             { args.Handled = true; _ = Run(); }
         };
         provider.SelectionChanged += (_, _) => ChangeProvider();
-        profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; promptOverride = null; };
-        request.TextChanged += (_, _) => promptOverride = null;
-        scope.TextChanged += (_, _) => promptOverride = null;
+        profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
+        request.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
+        scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
         history.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<object>((item, _) =>
             new TextBlock { Text = item is SavedSession saved ? $"{saved.Title} · {saved.Engine}" : item?.ToString(),
                 TextTrimming = TextTrimming.CharacterEllipsis });
         history.SelectionChanged += async (_, _) =>
         {
             if (updatingHistory || running is not null) return;
+            ClearPromptOverride();
             var picked = history.SelectedItem as SavedSession;
             if (picked is not null && Engine.All.FirstOrDefault(item => item.Name == picked.Engine) is { } savedProvider)
                 provider.SelectedItem = savedProvider;
@@ -526,6 +586,7 @@ sealed partial class WorkspaceWindow : Window
     private void SetFolder(string path)
     {
         scopedRetry = false;
+        ClearPromptOverride();
         settings = settings with { Folder = path };
         chatId = Guid.NewGuid();
         session = null;
@@ -630,6 +691,7 @@ sealed partial class WorkspaceWindow : Window
                 Save();
             }
             else promptOverride = editor.Text;
+            UpdatePromptLabel();
             dialog.Close();
         });
         Grid.SetRow(save, 1);
@@ -766,7 +828,8 @@ sealed partial class WorkspaceWindow : Window
                 }
                 succeeded = reply.Success;
                 var edits = ReadEdits(output.Stdout, requestData.Folder, editSecret);
-                rejectedEdit = edits.Any(edit => edit.State == "rejected");
+                rejectedEdit = edits.Any(edit => !edit.IsCommand && edit.State == "rejected");
+                ShowBlockedCommands(editList, edits, text, requestData.Folder);
                 ShowEdits(editList, edits, text, requestData.Folder);
                 message.Text = ReadableResponse(reply.Answer);
                 usage.Text = reply.Usage;
@@ -808,6 +871,10 @@ sealed partial class WorkspaceWindow : Window
         finally
         {
             running = null;
+            settings = settings with { RunLog = (settings.RunLog ?? []).Append(new LocalTurn(
+                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? ""))
+                .TakeLast(120).ToArray() };
+            Save();
             stopwatch.Stop();
             clock.Stop();
             UpdateElapsed();

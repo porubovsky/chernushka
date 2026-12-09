@@ -46,7 +46,18 @@ sealed partial class WorkspaceWindow
                 FontFamily = FontFamily.Parse("Consolas, monospace") };
             var info = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .8 };
             var save = new Button { Content = T("Сохранить", "Save"), IsEnabled = false };
-            editor.TextChanged += (_, _) => save.IsEnabled = editor.Text != contents;
+            bool saved = false;
+            dialog.Closing += (_, args) =>
+            {
+                if (saved || editor.Text == contents) return;
+                args.Cancel = true;
+                info.Text = T("Сохраните или сбросьте изменения перед закрытием.", "Save or discard this file before closing.");
+            };
+            editor.TextChanged += (_, _) =>
+            {
+                save.IsEnabled = editor.Text != contents;
+                info.Text = save.IsEnabled ? T("Несохранённые изменения", "Unsaved changes") + $" · {relative}" : "";
+            };
             save.Click += async (_, _) =>
             {
                 save.IsEnabled = false;
@@ -67,6 +78,7 @@ sealed partial class WorkspaceWindow
                     {
                         if (File.Exists(temporary)) File.Delete(temporary);
                     }
+                    saved = true;
                     dialog.Close();
                     status.Text = T("Файл сохранён", "File saved");
                 }
@@ -77,9 +89,10 @@ sealed partial class WorkspaceWindow
                 }
             };
             var layout = new Grid { RowDefinitions = new("*,Auto"), RowSpacing = 10, Margin = new Thickness(14) };
-            var actions = Row(save, Action(T("Закрыть", "Close"), () => dialog.Close()), info);
-            Grid.SetRow(actions, 1);
-            layout.Children.AddRange([editor, actions]);
+            var actions = Row(save, Action(T("Сбросить", "Reset"), () => editor.Text = contents), Action(T("Закрыть", "Close"), () => dialog.Close()));
+            var footer = new StackPanel { Spacing = 5, Children = { info, actions } };
+            Grid.SetRow(footer, 1);
+            layout.Children.AddRange([editor, footer]);
             dialog.Content = layout;
             await dialog.ShowDialog(this);
         }

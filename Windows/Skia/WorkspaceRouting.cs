@@ -117,12 +117,20 @@ sealed partial class WorkspaceWindow
             dialog.Close();
         }
         list.DoubleTapped += (_, _) => Choose();
+        dialog.AddHandler(KeyDownEvent, (_, args) =>
+        {
+            if (args.Key == Avalonia.Input.Key.Escape) { args.Handled = true; dialog.Close(); }
+            if (args.Key == Avalonia.Input.Key.Enter && (search.IsFocused || list.IsFocused))
+            { args.Handled = true; Choose(); }
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        var focused = FocusManager?.GetFocusedElement() as Control;
         dialog.Content = new StackPanel
         {
             Margin = new Thickness(18), Spacing = 8,
-            Children = { search, list, Action(T("Выбрать", "Choose"), Choose) }
+            Children = { search, list, Row(Action(T("Выбрать", "Choose"), Choose), Action(T("Закрыть", "Close"), () => dialog.Close())) }
         };
         await dialog.ShowDialog(this);
+        focused?.Focus();
     }
 
     private async Task RefreshCodex(Engine engine, string executable)

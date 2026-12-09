@@ -10,6 +10,8 @@ struct RunHistoryView: View {
     @State private var query = ""
     @State private var selection: UUID?
     @State private var confirmClear = false
+    @State private var pendingDelete: UUID?
+    @State private var didClear = false
 
     private var matches: [HistoryEntry] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -36,7 +38,7 @@ struct RunHistoryView: View {
                 Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
             }
             if entries.isEmpty {
-                Text(store.entries.isEmpty ? tr("Здесь появятся завершённые запуски.", "Completed runs will appear here.")
+                Text(store.entries.isEmpty ? (didClear ? tr("История запусков очищена.", "Run history cleared.") : tr("Здесь появятся завершённые запуски.", "Completed runs will appear here."))
                      : tr("Ничего не найдено.", "No matches found."))
                     .foregroundStyle(.secondary).frame(maxHeight: .infinity)
             } else {
@@ -60,11 +62,15 @@ struct RunHistoryView: View {
             }
         }
         .padding(18).frame(width: 810, height: 560)
-        .confirmationDialog(tr("Удалить все записи Chernushka?", "Delete all Chernushka history?"), isPresented: $confirmClear) {
-            Button(tr("Очистить историю", "Clear history"), role: .destructive) { store.clear() }
+        .confirmationDialog(tr("Удалить все записи запусков?", "Delete all run history entries?"), isPresented: $confirmClear) {
+            Button(tr("Очистить историю", "Clear history"), role: .destructive) { store.clear(); didClear = store.entries.isEmpty }
         } message: {
-            Text(tr("Это удалит записи из локальной истории Chernushka.", "This removes entries from Chernushka's local history."))
+            Text(tr("Удаляются записи запусков. Переписки проектов сохранятся.", "Run history entries are removed. Project conversations are kept."))
         }
+    }
+
+    private var deleting: Binding<Bool> {
+        Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
     }
 
     private func detail(_ entry: HistoryEntry) -> some View {
@@ -79,7 +85,7 @@ struct RunHistoryView: View {
                         .disabled(entry.response.isEmpty)
                         .help(tr("Копировать ответ", "Copy response"))
                     Spacer()
-                    Button(role: .destructive) { store.delete(entry.id) } label: { Image(systemName: "trash") }
+                    Button(role: .destructive) { pendingDelete = entry.id } label: { Image(systemName: "trash") }
                         .help(tr("Удалить запись", "Delete entry"))
                 }
                 HStack {
@@ -100,5 +106,12 @@ struct RunHistoryView: View {
                 }
             }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(minWidth: 420)
+            .confirmationDialog(tr("Удалить запись запуска?", "Delete this run entry?"), isPresented: deleting) {
+                Button(tr("Удалить", "Delete"), role: .destructive) {
+                    if let id = pendingDelete { store.delete(id) }
+                    pendingDelete = nil
+                }
+                Button(tr("Отмена", "Cancel"), role: .cancel) { pendingDelete = nil }
+            }
     }
 }

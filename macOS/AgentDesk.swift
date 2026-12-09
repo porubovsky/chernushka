@@ -191,7 +191,16 @@ struct Panel: View {
     @State private var typedSessionID = ""
     @State private var keySaveDebounce: Task<Void, Never>?
     private var savedSessions: [SavedSession] {
-        (try? JSONDecoder().decode([SavedSession].self, from: recentAgentSessions)) ?? []
+        let entries = (try? JSONDecoder().decode([SavedSession].self, from: recentAgentSessions)) ?? []
+        return entries.map { session in
+            guard isServiceTitle(session.title) else { return session }
+            let title = history.entries.first {
+                $0.sessionID == session.id && $0.engine == session.engine &&
+                SavedSession.workspace($0.folder) == session.folder && !isServiceTitle($0.prompt)
+            }?.prompt.split(whereSeparator: \.isNewline).first.map(String.init)
+            return SavedSession(id: session.id, engine: session.engine, folder: session.folder,
+                                title: title.map { String($0.prefix(84)) } ?? tr("Разговор", "Conversation"))
+        }
     }
     private var matchingSessions: [SavedSession] {
         guard !folder.isEmpty else { return [] }
@@ -274,7 +283,8 @@ struct Panel: View {
         all.removeAll { $0.id == session.id && $0.engine == session.engine && $0.folder == session.folder }
         let selectedTitle = selectedSessionID == session.id ? selectedSession?.title : nil
         let saved = SavedSession(id: session.id, engine: session.engine, folder: session.folder,
-                                 title: selectedTitle ?? existing?.title ?? session.title)
+                                 title: [selectedTitle, existing?.title, session.title].compactMap { $0 }
+                                    .first { !isServiceTitle($0) } ?? tr("Разговор", "Conversation"))
         all.insert(saved, at: 0)
         if let stored = try? JSONEncoder().encode(Array(all.prefix(200))) { recentAgentSessions = stored }
         if engine.rawValue == session.engine && SavedSession.workspace(folder) == session.folder {
@@ -383,7 +393,13 @@ struct Panel: View {
     @State private var limitTime = false
     @State private var timeout = UserDefaults.standard.object(forKey: "agentTimeoutSeconds") as? Int
         ?? UserDefaults.standard.object(forKey: "runTimeout") as? Int ?? 180
-    @State private var request = ""
+    @State private var agentDraft = ""
+    @State private var imageDraft = ""
+    @State private var observedImageMode = false
+    private var request: String {
+        get { imageMode ? imageDraft : agentDraft }
+        nonmutating set { if imageMode { imageDraft = newValue } else { agentDraft = newValue } }
+    }
     @State private var requestWidth: CGFloat = 460
     @State private var scope = ""
     private struct PromptPreview: Identifiable {
@@ -394,7 +410,12 @@ struct Panel: View {
     @State private var promptDraft = ""
     @State private var editingTemplate = false
     @AppStorage("taskPromptTemplates") private var savedPromptTemplates = Data()
-    @State private var editedPrompt: String?
+    @State private var agentOverride: String?
+    @State private var imageOverride: String?
+    private var editedPrompt: String? {
+        get { imageMode ? imageOverride : agentOverride }
+        nonmutating set { if imageMode { imageOverride = newValue } else { agentOverride = newValue } }
+    }
     @State private var showDiagnostics = false
     @State private var commandText = UserDefaults.standard.string(forKey: "antigravityCommandText") ?? ""
     @State private var showCommands = false
@@ -524,7 +545,7 @@ struct Panel: View {
         ])
         let size = NSSize(width: max(60, requestWidth - 26), height: 10_000)
         let height = text.boundingRect(with: size, options: [.usesLineFragmentOrigin, .usesFontLeading]).height
-        return min(210, max(62, ceil(height) + 18))
+        return min(isChatLayout ? 94 : 210, max(62, ceil(height) + 18))
     }
 
     private var text: String { editedPrompt ?? generatedPrompt }
@@ -1100,8 +1121,9 @@ struct Panel: View {
                     }.buttonStyle(.plain)
                 }
             }
-            Button(tr("Закрыть", "Close")) { showUnifiedModels = false }
+            Button(tr("Закрыть", "Close")) { showUnifiedModels = false }.keyboardShortcut(.cancelAction)
         }.padding(16).frame(width: 520, height: 440)
+            .onExitCommand { showUnifiedModels = false }
     }
 
     private var connectionSettings: some View {
@@ -1194,19 +1216,22 @@ struct Panel: View {
                 VStack(alignment: .leading, spacing: 4) {
                     let status = change.state == .applied ? tr("Применено", "Applied")
                         : change.state == .rejected ? tr("Не применено", "Not applied") : tr("Предложено", "Proposed")
-                    Text(status + (change.changedLines.map { " · " + tr("\($0) строк", "\($0) lines") } ?? ""))
+                    Text(status + (change.changedLines.map { " · " + lineCountLabel($0) } ?? ""))
                         .fontWeight(.semibold)
                     Text(change.path).font(.caption.monospaced()).textSelection(.enabled)
                     if let reason = change.reason { Text(reason).foregroundStyle(.secondary) }
                     if let diff = change.diff {
                         DisclosureGroup(tr("Показать diff", "Show diff")) {
-                            Text(diff).font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            ScrollView {
+                                Text(diff).font(.system(.caption, design: .monospaced))
+                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }.frame(maxHeight: 120)
                         }
                     }
                     if change.state == .rejected, change.path.hasPrefix("/"),
                        !change.path.contains("[ключ скрыт]"), !change.path.contains("[key redacted]"),
-                       !SavedSession.workspace(change.path).hasPrefix(SavedSession.workspace(folder) + "/") {
+                       folder != "/", !SavedSession.workspace(change.path).hasPrefix(SavedSession.workspace(folder) + "/"),
+                       FileManager.default.fileExists(atPath: URL(fileURLWithPath: change.path).deletingLastPathComponent().path) {
                         Button(tr("Открыть папку как проект", "Open folder as project")) {
                             retryableEdit = runner.completedEntry
                             folder = URL(fileURLWithPath: change.path).deletingLastPathComponent().path
@@ -1226,10 +1251,28 @@ struct Panel: View {
         if isChatLayout && runner.working { currentPrompt = entry.prompt }
     }
 
+    @ViewBuilder
+    private var blockedVerificationView: some View {
+        if !runner.deniedCommands.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(tr("Проверка не выполнена", "Verification did not run")).fontWeight(.semibold)
+                ForEach(runner.deniedCommands, id: \.self) { command in
+                    Text(command).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                }
+                Text(tr("CLI отклонил команды. Для повторного запуска проверь правила движка.",
+                        "The CLI denied these commands. Check the engine rules before retrying."))
+                Button(tr("Повторить исходный запрос", "Retry original request")) { repeatLast?() }
+                    .disabled(runner.working || repeatLast == nil)
+            }.font(.caption)
+        }
+    }
+
     private var chatCanvas: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    fileChangesView
+                    blockedVerificationView
                     if let fallbackNotice { Text(fallbackNotice).font(.caption).foregroundStyle(.secondary) }
                     ForEach(chatTurns) { entry in
                         chatTurn(prompt: entry.prompt, thinking: entry.thinking, response: entry.response)
@@ -1254,7 +1297,7 @@ struct Panel: View {
                     Color.clear.frame(height: 1).id("chat-bottom")
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
             }
-            .frame(minHeight: 240, maxHeight: .infinity)
+            .frame(minHeight: 65, maxHeight: .infinity)
             .onChange(of: runner.response) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
             .onChange(of: runner.thinking) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
             .onChange(of: selectedSessionID) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
@@ -1352,7 +1395,10 @@ struct Panel: View {
             }.font(.caption).foregroundStyle(.secondary)
             workspaceContent {
             HStack(alignment: .top, spacing: 16) {
-                if !isChatLayout || showIDEProjects || showIDESettings {
+                if isChatLayout && showProjectEditor {
+                    ProjectEditor(root: folder, dirty: $editorDirty).id(folder).frame(width: 290)
+                }
+                if !isChatLayout || (!showProjectEditor && (showIDEProjects || showIDESettings)) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                     if isChatLayout && showIDEProjects {
@@ -1496,9 +1542,10 @@ struct Panel: View {
                             Text(tr("Картинка", "Image")).tag(true)
                         }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working)
                         if ideMode && !imageMode {
-                            Button { showIDEProjects.toggle() } label: { Image(systemName: "sidebar.left") }
+                            Button { showProjectEditor = false; showIDEProjects.toggle() } label: { Image(systemName: "sidebar.left") }
                                 .accessibilityLabel(tr("Проекты и переписки", "Projects and conversations"))
                             Button {
+                                showProjectEditor = false
                                 showIDESettings.toggle()
                                 if showIDESettings { showIDEProjects = false }
                             } label: { Image(systemName: "slider.horizontal.3") }
@@ -1538,14 +1585,14 @@ struct Panel: View {
                         }
                     }
                     if !imageMode && engine.supportsSessions && !isChatLayout { sessionMenu }
-                    if isChatLayout { chatCanvas; fileChangesView }
+                    if isChatLayout { chatCanvas.layoutPriority(-1) }
                     if !imageMode { projectAccessSummary }
                     if let entry = retryableEdit {
                         Button(tr("Повторить правку в этой папке", "Retry edit in this folder")) { retryScopedEdit(entry) }
                             .disabled(runner.working || !canUseConnection || entry.engine != engine.rawValue)
                     }
                     section(imageMode ? tr("Описание картинки", "Image prompt") : tr("Задача", "Task"), icon: imageMode ? "photo" : "square.and.pencil")
-                    TextEditor(text: $request)
+                    TextEditor(text: Binding(get: { request }, set: { request = $0; editedPrompt = nil }))
                         .font(.system(size: 14)).lineSpacing(4)
                         .scrollContentBackground(.hidden)
                         .padding(8).frame(height: requestHeight)
@@ -1584,14 +1631,21 @@ struct Panel: View {
                         }
                         .disabled(runner.working)
                     }
+                    if editedPrompt != nil {
+                        Text(tr("Будет отправлен изменённый текст. «Повторить» использует предыдущую отправку.",
+                                "The edited text will be sent. Repeat uses the previous submission."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button { editingTemplate = false; preview = PromptPreview(content: text) } label: {
                             Label(tr("Текст для отправки", "Text to send"), systemImage: "pencil")
                         }.disabled(runner.working)
-                        Text(editedPrompt == nil
-                             ? tr("\(text.utf8.count) байт промпта", "\(text.utf8.count) prompt bytes")
-                             : tr("Промпт изменён", "Prompt edited"))
-                            .font(.caption).foregroundStyle(.secondary)
+                        if editedPrompt != nil {
+                            Button(tr("Сбросить замену", "Reset override")) { editedPrompt = nil }
+                                .help(tr("Сейчас будет отправлен текст из редактора. Повтор использует предыдущую отправку.",
+                                         "The editor override is active. Repeat uses the previous submission."))
+                                .font(.caption)
+                        }
                         Spacer()
                         if runner.working {
                             Button { runner.stop() } label: { Label(tr("Остановить", "Stop"), systemImage: "stop.fill") }
@@ -1676,6 +1730,7 @@ struct Panel: View {
                     }
                     if let label = agentCostLabel { Text(label).font(.caption) }
                     fileChangesView
+                    blockedVerificationView
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
                             if let url = runner.generatedImage {
@@ -1700,11 +1755,6 @@ struct Panel: View {
                         .background(surface, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.20)))
                     }
-                }
-                if ideMode && !imageMode && showProjectEditor {
-                    ProjectEditor(root: folder, dirty: $editorDirty)
-                        .id(folder)
-                        .frame(minWidth: 260, idealWidth: 360, maxWidth: 440)
                 }
             }
             }
@@ -1803,6 +1853,20 @@ struct Panel: View {
                 }.padding(20).frame(width: 440)
             }
             .onChange(of: engineContext) { _ in
+                if observedImageMode != imageMode {
+                    observedImageMode = imageMode
+                    repeatLast = nil
+                    if pendingRestore == nil {
+                        runner.clearResult(preserveModels: true)
+                        if !imageMode, let entry = chatTurns.last { runner.restore(entry) }
+                        return
+                    }
+                }
+                if imageMode && pendingRestore == nil {
+                    runner.clearResult(preserveModels: true)
+                    if !accountMode { loadKeychain(for: engine) }
+                    return
+                }
                 if pendingImported == nil && pendingCodexSession == nil && pendingAutoRun == nil { preserveConversation() }
                 conversationLoad?.cancel()
                 repeatLast = nil
@@ -1892,12 +1956,12 @@ struct Panel: View {
                         .disabled(activeCommands == nil)
                 }.padding(20).frame(width: 500, height: 270)
             }
-            .onChange(of: generatedPrompt) { _ in editedPrompt = nil }
+            .onChange(of: scope) { _ in agentOverride = nil }
             .onChange(of: profile) {
                 UserDefaults.standard.set($0.rawValue, forKey: "selectedProfile")
                 editedPrompt = nil
             }
-            .onChange(of: imageMode) { _ in editedPrompt = nil }
+
             .sheet(item: $preview) { snapshot in
                 VStack(alignment: .leading, spacing: 12) {
                     Text(editingTemplate ? tr("Шаблон режима", "Mode template") : tr("Текст для отправки", "Text to send")).font(.headline)
@@ -2049,9 +2113,12 @@ private struct ProjectEditor: View {
                 }
             }.frame(minHeight: 130)
             VStack(alignment: .leading, spacing: 6) {
+                Text(file?.lastPathComponent ?? tr("Выбери текстовый файл", "Select a text file")).lineLimit(1)
+                if dirty {
+                    Text(tr("Сохраните или сбросьте изменения, чтобы сменить вкладку.",
+                            "Save or discard this file to switch tabs.")).font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
-                    Text(file?.lastPathComponent ?? tr("Выбери текстовый файл", "Select a text file")).lineLimit(1)
-                    Spacer()
                     Button(tr("Сбросить", "Discard")) { content = original }.disabled(!dirty)
                     Button(tr("Сохранить", "Save"), action: save).disabled(!dirty)
                 }

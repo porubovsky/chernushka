@@ -5,7 +5,7 @@ using static L10n;
 
 sealed partial class WorkspaceWindow
 {
-    internal sealed record EditOutcome(string Path, string? Diff, int? Lines, string State = "proposed", string? Reason = null);
+    internal sealed record EditOutcome(string Path, string? Diff, int? Lines, string State = "proposed", string? Reason = null, bool IsCommand = false);
 
     internal static IReadOnlyList<EditOutcome> ReadEdits(string output, string folder, string secret)
     {
@@ -45,7 +45,14 @@ sealed partial class WorkspaceWindow
 
         void Propose(string id, string tool, JsonElement input)
         {
-            if (id.Length == 0 || tool is not ("Edit" or "Write" or "MultiEdit" or "NotebookEdit") || edits.Count >= 100) return;
+            if (id.Length == 0 || edits.Count >= 100) return;
+            if (tool is "Bash" or "PowerShell")
+            {
+                var command = Text(input, "command");
+                if (command.Length > 0) edits.TryAdd(id, new EditOutcome(Clean(command, 2000), null, null, IsCommand: true));
+                return;
+            }
+            if (tool is not ("Edit" or "Write" or "MultiEdit" or "NotebookEdit")) return;
             var path = Text(input, "file_path");
             if (path.Length == 0) path = Text(input, "notebook_path");
             if (path.Length == 0) return;
@@ -83,7 +90,7 @@ sealed partial class WorkspaceWindow
 
     private void ShowEdits(StackPanel result, IReadOnlyList<EditOutcome> edits, string original, string sourceFolder)
     {
-        foreach (var edit in edits)
+        foreach (var edit in edits.Where(edit => !edit.IsCommand))
         {
             var label = edit.State switch
             {
@@ -92,7 +99,7 @@ sealed partial class WorkspaceWindow
                 _ => T("Предложено", "Proposed")
             };
             var panel = new StackPanel { Spacing = 5 };
-            panel.Children.Add(Heading(label + (edit.Lines is { } lines ? $" · {lines} {T("стр.", "lines")}" : "")));
+            panel.Children.Add(Heading(label + (edit.Lines is { } lines ? " · " + LineCountLabel(lines) : "")));
             panel.Children.Add(new SelectableTextBlock { Text = edit.Path, TextWrapping = TextWrapping.Wrap });
             if (!string.IsNullOrEmpty(edit.Reason))
                 panel.Children.Add(new TextBlock { Text = edit.Reason, TextWrapping = TextWrapping.Wrap });
@@ -101,8 +108,8 @@ sealed partial class WorkspaceWindow
                     Content = new SelectableTextBlock { Text = edit.Diff, FontFamily = FontFamily.Parse("Consolas"),
                         TextWrapping = TextWrapping.Wrap } });
 
-            var directory = Path.GetDirectoryName(edit.Path);
-            var relative = Path.GetRelativePath(sourceFolder, edit.Path);
+            var directory = edit.Path.Contains("[•••]") ? null : Path.GetDirectoryName(edit.Path);
+            var relative = directory is null ? "" : Path.GetRelativePath(sourceFolder, edit.Path);
             if (edit.State == "rejected" && !edit.Path.Contains("[•••]") && directory is not null &&
                 Directory.Exists(directory) && (Path.IsPathRooted(relative) || relative.StartsWith(".." + Path.DirectorySeparatorChar)))
             {
@@ -112,11 +119,38 @@ sealed partial class WorkspaceWindow
                     SetFolder(directory);
                     request.Text = original;
                     promptOverride = original;
+                    UpdatePromptLabel();
                     scopedRetry = true;
                     status.Text = T("Проект открыт. Исходный запрос готов к запуску.",
                         "Project opened. The original request is ready to run.");
                 }));
             }
+            result.Children.Add(Card(panel));
+        }
+    }
+
+    internal static string LineCountLabel(int count)
+    {
+        string noun = (count % 100) is >= 11 and <= 14 ? "строк" : (count % 10) switch
+        { 1 => "строка", 2 or 3 or 4 => "строки", _ => "строк" };
+        return T($"{count} {noun}", count == 1 ? "1 line" : $"{count} lines");
+    }
+
+    private void ShowBlockedCommands(StackPanel result, IReadOnlyList<EditOutcome> edits, string original, string folder)
+    {
+        foreach (var edit in edits.Where(edit => edit.IsCommand && edit.State == "rejected"))
+        {
+            var panel = new StackPanel { Spacing = 5, Children =
+            {
+                Heading(T("Проверка не выполнена", "Verification did not run")),
+                new SelectableTextBlock { Text = edit.Path, TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = T("CLI отклонил команду. Проверьте правила движка перед повтором.",
+                    "The CLI denied this command. Check the engine rules before retrying."), TextWrapping = TextWrapping.Wrap },
+                Action(T("Повторить исходный запрос", "Retry original request"), async () =>
+                {
+                    if (settings.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase)) await Run(original);
+                })
+            }};
             result.Children.Add(Card(panel));
         }
     }

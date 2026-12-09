@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 
@@ -23,6 +24,14 @@ sealed partial class WorkspaceWindow
             ReadEdits(proposal + "\n" + denial, Path.GetFullPath(directory), "").Single() is not { State: "rejected", Reason: "permission not granted" })
             throw new InvalidOperationException("The edit outcome fixtures did not match.");
 
+        var labels = new[] { 0, 1, 2, 5, 11, 21, 22 }.Select(LineCountLabel);
+        string[] expected = L10n.IsEnglish
+            ? ["0 lines", "1 line", "2 lines", "5 lines", "11 lines", "21 lines", "22 lines"]
+            : ["0 строк", "1 строка", "2 строки", "5 строк", "11 строк", "21 строка", "22 строки"];
+        if (!labels.SequenceEqual(expected))
+            throw new InvalidOperationException("The line count labels did not match.");
+        request.Text = string.Join("\n", Enumerable.Repeat("Многострочный запрос для проверки компактного окна", 8));
+        Height = 722;
         directory = Path.GetFullPath(directory);
         Directory.CreateDirectory(directory);
         await Capture("classic-light", "light", "blue", false, "settings", 900);
@@ -39,6 +48,10 @@ sealed partial class WorkspaceWindow
             ide = chatView;
             updateViewControls?.Invoke(ide);
             sidebarPage = panel;
+            send.IsVisible = name != "ide-dark-green";
+            stop.IsVisible = !send.IsVisible;
+            var diff = new Expander { IsExpanded = true, Header = "Diff", Content = new TextBlock { Text = "- old\n+ new" } };
+            transcript.Children.Add(Card(diff));
             updateLayout?.Invoke();
             ApplyTheme();
             await Task.Delay(150);
@@ -48,6 +61,10 @@ sealed partial class WorkspaceWindow
                 if (size.Width < 700 || size.Height < 400 || canvas.Bounds.Width <= 0 ||
                     (panel.Length > 0) != sidebarScroll.IsVisible || request.Bounds.Width <= 0)
                     throw new InvalidOperationException($"Unexpected layout in {name}.");
+                var action = send.IsVisible ? send : stop;
+                var position = action.TranslatePoint(new Point(0, 0), shell);
+                if (position is null || position.Value.Y + action.Bounds.Height > size.Height + 1)
+                    throw new InvalidOperationException($"Run controls are outside the window in {name}.");
                 using var bitmap = new RenderTargetBitmap(size);
                 bitmap.Render(shell);
                 bitmap.Save(Path.Combine(directory, name + ".png"));
