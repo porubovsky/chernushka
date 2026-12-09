@@ -136,16 +136,25 @@ sealed partial class WorkspaceWindow
         return T($"{count} {noun}", count == 1 ? "1 line" : $"{count} lines");
     }
 
+    internal static string BlockedCommandLabel(string command)
+    {
+        var normalized = string.Join(' ', command.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        bool verification = normalized is "pytest" or "python -m pytest" or "python3 -m pytest" or
+            "python -m unittest" or "python3 -m unittest" or "dotnet test" or "npm test" or "swift test" or "cargo test";
+        return verification ? T("Проверка не выполнена", "Verification did not run")
+            : T("Команда не выполнена", "Command did not run");
+    }
+
     private void ShowBlockedCommands(StackPanel result, IReadOnlyList<EditOutcome> edits, string original, string folder)
     {
         foreach (var edit in edits.Where(edit => edit.IsCommand && edit.State == "rejected"))
         {
             var panel = new StackPanel { Spacing = 5, Children =
             {
-                Heading(T("Проверка не выполнена", "Verification did not run")),
+                Heading(BlockedCommandLabel(edit.Path)),
                 new SelectableTextBlock { Text = edit.Path, TextWrapping = TextWrapping.Wrap },
-                new TextBlock { Text = T("CLI отклонил команду. Проверьте правила движка перед повтором.",
-                    "The CLI denied this command. Check the engine rules before retrying."), TextWrapping = TextWrapping.Wrap },
+                new TextBlock { Text = T("В этом режиме Chernushka запускает Claude Code с отключёнными Bash и PowerShell. Если команда нужна, проверьте её и выполните в терминале в папке проекта.",
+                    "In this mode Chernushka launches Claude Code with Bash and PowerShell disabled. Review the command and run it in a terminal in the project folder if needed."), TextWrapping = TextWrapping.Wrap },
                 Action(T("Повторить исходный запрос", "Retry original request"), async () =>
                 {
                     if (settings.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase)) await Run(original);

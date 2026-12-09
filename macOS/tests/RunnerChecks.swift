@@ -6,6 +6,8 @@ struct RunnerChecks {
 
     @MainActor
     static func main() async throws {
+        precondition(blockedCommandLabel("python3 -c \"p.write_text('text')\"") == tr("Команда не выполнена", "Command did not run"))
+        precondition(blockedCommandLabel("python3 -m pytest") == tr("Проверка не выполнена", "Verification did not run"))
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent("porubot-tests-\(UUID().uuidString)")
         try files.createDirectory(at: folder, withIntermediateDirectories: false)

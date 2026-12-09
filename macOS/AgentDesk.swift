@@ -985,6 +985,7 @@ struct Panel: View {
     @State private var fallbackNotice: String?
     @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String)?
     @State private var showUnifiedModels = false
+    @FocusState private var modelButtonFocused: Bool
     @State private var modelSearch = ""
 
     private func isConnected(_ provider: Engine) -> Bool {
@@ -1144,7 +1145,7 @@ struct Panel: View {
             }
             Button(tr("Закрыть", "Close")) { showUnifiedModels = false }.keyboardShortcut(.cancelAction)
         }.padding(16).frame(width: 520, height: 440)
-            .onExitCommand { showUnifiedModels = false }
+            .background(ModelPickerEscape { showUnifiedModels = false })
     }
 
     private var connectionSettings: some View {
@@ -1276,12 +1277,12 @@ struct Panel: View {
     private var blockedVerificationView: some View {
         if !runner.deniedCommands.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
-                Text(tr("Проверка не выполнена", "Verification did not run")).fontWeight(.semibold)
                 ForEach(runner.deniedCommands, id: \.self) { command in
+                    Text(blockedCommandLabel(command)).fontWeight(.semibold)
                     Text(command).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 }
-                Text(tr("CLI отклонил команды. Для повторного запуска проверь правила движка.",
-                        "The CLI denied these commands. Check the engine rules before retrying."))
+                Text(tr("CLI отказал в запуске. Проверь правила Bash или PowerShell и песочницу в настройках Claude Code для проекта, затем повтори запрос.",
+                        "The CLI denied execution. Check the Bash or PowerShell permissions and sandbox in the project's Claude Code settings, then retry."))
                 Button(tr("Повторить исходный запрос", "Retry original request")) { repeatLast?() }
                     .disabled(runner.working || repeatLast == nil)
             }.font(.caption)
@@ -1579,7 +1580,7 @@ struct Panel: View {
                         HStack {
                             Button(automaticModel ? tr("Модель: Авто", "Model: Auto") : (model.isEmpty ? tr("Модель: по умолчанию", "Model: default") : model)) {
                                 showUnifiedModels = true
-                            }.disabled(runner.working)
+                            }.disabled(runner.working).focusable().focused($modelButtonFocused)
                             Button { showFallbackSettings = true } label: { Image(systemName: "arrow.triangle.branch") }
                                 .accessibilityLabel(tr("Резервные провайдеры", "Fallback providers"))
                                 .help(tr("Резервные провайдеры", "Fallback providers")).disabled(runner.working)
@@ -1813,7 +1814,12 @@ struct Panel: View {
                 await refreshGoogleImageCatalog()
             }
             .sheet(isPresented: $showFallbackSettings) { fallbackSettings }
-            .sheet(isPresented: $showUnifiedModels) { unifiedModelPicker }
+            .sheet(isPresented: $showUnifiedModels, onDismiss: {
+                Task { @MainActor in
+                    await Task.yield()
+                    modelButtonFocused = true
+                }
+            }) { unifiedModelPicker }
             .sheet(isPresented: $showConnectionSettings) { connectionSettings }
             .background { windowPreferences }
             .task(id: engine) { @MainActor in
@@ -2116,6 +2122,38 @@ private struct WindowCloseObserver: NSViewRepresentable {
 struct AgentDesk: App {
     var body: some Scene {
         WindowGroup("Chernushka", id: "agent") { Panel() }
+    }
+}
+
+private struct ModelPickerEscape: NSViewRepresentable {
+    let dismiss: () -> Void
+
+    final class Coordinator {
+        var monitor: Any?
+        var dismiss: () -> Void
+
+        init(dismiss: @escaping () -> Void) { self.dismiss = dismiss }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(dismiss: dismiss) }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        let coordinator = context.coordinator
+        coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak view, weak coordinator] event in
+            guard event.keyCode == 53, let window = view?.window,
+                  (event.window ?? NSApp.keyWindow) === window, let coordinator else { return event }
+            coordinator.dismiss()
+            return nil
+        }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) { context.coordinator.dismiss = dismiss }
+
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor) }
+        coordinator.monitor = nil
     }
 }
 

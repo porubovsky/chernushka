@@ -161,6 +161,15 @@ func isServiceTitle(_ value: String) -> Bool {
     value.hasPrefix("Previous conversation for context") || value.hasPrefix("Previous conversation (reference context)")
 }
 
+func blockedCommandLabel(_ command: String) -> String {
+    let words = command.split(whereSeparator: \.isWhitespace).map(String.init)
+    let verification = [["pytest"], ["python", "-m", "pytest"], ["python3", "-m", "pytest"],
+                        ["python", "-m", "unittest"], ["python3", "-m", "unittest"],
+                        ["dotnet", "test"], ["npm", "test"], ["swift", "test"], ["cargo", "test"]].contains(words)
+    return verification ? tr("Проверка не выполнена", "Verification did not run")
+        : tr("Команда не выполнена", "Command did not run")
+}
+
 func lineCountLabel(_ count: Int) -> String {
     let last = count % 10
     let tens = count % 100

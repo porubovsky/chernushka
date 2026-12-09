@@ -24,6 +24,10 @@ sealed partial class WorkspaceWindow
             ReadEdits(proposal + "\n" + denial, Path.GetFullPath(directory), "").Single() is not { State: "rejected", Reason: "permission not granted" })
             throw new InvalidOperationException("The edit outcome fixtures did not match.");
 
+        if (BlockedCommandLabel("python3 -c \"p.write_text('text')\"") != L10n.T("Команда не выполнена", "Command did not run") ||
+            BlockedCommandLabel("python3 -m pytest") != L10n.T("Проверка не выполнена", "Verification did not run"))
+            throw new InvalidOperationException("Command denials were mislabeled.");
+
         var labels = new[] { 0, 1, 2, 5, 11, 21, 22 }.Select(LineCountLabel);
         string[] expected = L10n.IsEnglish
             ? ["0 lines", "1 line", "2 lines", "5 lines", "11 lines", "21 lines", "22 lines"]
