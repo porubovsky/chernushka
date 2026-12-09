@@ -651,6 +651,11 @@ struct Panel: View {
         editedPrompt = nil
     }
 
+    private func routingPrice(_ provider: Engine, model: String) -> Double? {
+        if provider == .router { return unifiedRouterModels.first { $0.id == model }?.indicativeCost }
+        return LocalRouting.referenceCost(provider: provider, id: model)
+    }
+
     private func confirmAutoRoute(_ provider: Engine, model: String, simple: Bool, canShare: Bool) -> Bool? {
         let alert = NSAlert()
         alert.messageText = tr("Авто · подбор модели", "Auto · model selection")
@@ -658,7 +663,12 @@ struct Panel: View {
             ? tr("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
                  "An economy model is unavailable. A higher-tier model was selected.\n\n") : ""
         let label = model.isEmpty ? tr("По умолчанию", "Default") : model
-        alert.informativeText = provider.rawValue + " · " + label + "\n\n" + upgrade +
+        let estimate = routingPrice(provider, model: model).map {
+            let dollars = String(format: "$%.6f", $0)
+            return tr("Ориентир за 1 000 входных и 300 выходных токенов: \(dollars).\n",
+                      "Reference for 1,000 input and 300 output tokens: \(dollars).\n")
+        } ?? ""
+        alert.informativeText = provider.rawValue + " · " + label + "\n\n" + upgrade + estimate +
             tr("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
                "The task cost is unknown. The CLI may call the model more than once during a task.") +
             (canShare ? "\n" + tr("Выбери, приложить ли контекст разговора.",
@@ -679,7 +689,7 @@ struct Panel: View {
         if !imageMode, prompt != nil, loadingConversation { return }
         if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
             let task = [prompt, scope].joined(separator: "\n")
-            let kind = LocalRouting.classify(task, historyCharacters: chatTurns.isEmpty ? 0 : 1)
+            let kind = LocalRouting.classifyTurn(task, previous: chatTurns.map(\.prompt))
             guard kind != .unclear else {
                 runner.status = tr("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?")
                 return
@@ -1174,7 +1184,9 @@ struct Panel: View {
         }
         return choices.min { lhs, rhs in
             LocalRouting.prefers((lhs.0.provider, lhs.0.id, lhs.1), over: (rhs.0.provider, rhs.0.id, rhs.1),
-                                 for: kind, current: engine)
+                                 for: kind, current: engine,
+                                 candidatePrice: routingPrice(lhs.0.provider, model: lhs.0.id),
+                                 otherPrice: routingPrice(rhs.0.provider, model: rhs.0.id))
         }?.0
     }
 

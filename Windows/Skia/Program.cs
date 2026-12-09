@@ -838,7 +838,7 @@ sealed partial class WorkspaceWindow : Window
             return;
         }
         context.TryGetValue(source, out var historyTurns);
-        var kind = ClassifyTask(task, historyTurns?.Count ?? 0);
+        var kind = ClassifyTurn(task, historyTurns?.Select(turn => turn.Question) ?? []);
         ModelChoice? proposed = null;
         if (protectedAuto && !scopedRetry && previous is null)
         {

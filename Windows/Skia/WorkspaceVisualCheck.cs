@@ -37,11 +37,14 @@ sealed partial class WorkspaceWindow
             Agent.ResolveGeminiModel("Gemini Test", "xhigh", geminiCatalog) != "Gemini Test (XHigh)")
             throw new InvalidOperationException("Antigravity model variants selected an unsupported level.");
 
-        if (RoutePreference(TaskClass.Simple, 0, "DeepSeek", "Antigravity") >=
-            RoutePreference(TaskClass.Simple, 0, "Antigravity", "Antigravity") ||
-            RoutePreference(TaskClass.Working, 0, "Antigravity", "Antigravity") >=
-            RoutePreference(TaskClass.Working, 0, "DeepSeek", "Antigravity"))
-            throw new InvalidOperationException("Simple work did not prefer DeepSeek Flash.");
+        if (!(ReferenceCost("Claude Code", "haiku") < ReferenceCost("DeepSeek", "deepseek-flash")) ||
+            !(ReferenceCost("DeepSeek", "deepseek-flash") < ReferenceCost("Antigravity", "gemini-3.8-flash")) ||
+            !(ReferenceCost("DeepSeek", "deepseek-v4-pro") < ReferenceCost("Codex", "gpt-5.4")) ||
+            RouteTier(TaskClass.Working, 1) >= RouteTier(TaskClass.Working, 0) ||
+            RouteTier(TaskClass.Complex, 1) != RouteTier(TaskClass.Complex, 2) ||
+            ClassifyTurn("Продолжай!", ["Проверь безопасность авторизации", "Продолжай"]) != TaskClass.Complex ||
+            ClassifyTurn("Переведи слово security", ["Проверь безопасность авторизации"]) != TaskClass.Simple)
+            throw new InvalidOperationException("Cost-aware model selection or follow-up classification is incorrect.");
         if (NativeSession("session", true, "gemini-flash-low", "gemini-flash-low") != "session" ||
             NativeSession("session", true, "gemini-flash-low", "gemini-flash-high") is not null ||
             NativeSession("session", false, "shared-model", "shared-model") is not null)

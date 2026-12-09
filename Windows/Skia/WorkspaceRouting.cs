@@ -102,10 +102,34 @@ sealed partial class WorkspaceWindow
 
     private static readonly string[] EconomyProviderOrder = ["DeepSeek", "Antigravity", "Codex", "Claude Code", "OpenRouter"];
 
-    internal static int RoutePreference(TaskClass kind, int? quality, string provider, string current) =>
-        kind == TaskClass.Simple && quality == 0
-            ? Array.IndexOf(EconomyProviderOrder, provider)
-            : provider == current ? 0 : 1;
+    // Standard public USD per million tokens. See AUTO-ROUTING.md for the tariff sources.
+    internal static double? ReferenceCost(string provider, string model, DateTimeOffset? date = null)
+    {
+        (double Input, double Output)? rates = (provider, model.ToLowerInvariant()) switch
+        {
+            ("DeepSeek", "deepseek-flash") => (0.30, 1.20),
+            ("DeepSeek", "deepseek-v4-pro") => (1.32, 3.96),
+            ("Codex", "gpt-5.4-mini") => (0.75, 4.50),
+            ("Codex", "gpt-5.4") => (2.50, 15.00),
+            ("Claude Code", "haiku" or "claude-haiku-5-5") => (0.10, 0.50),
+            ("Claude Code", "sonnet" or "claude-sonnet-5-5") => (2.00, 10.00),
+            ("Claude Code", "opus" or "claude-opus-5-5") => (4.00, 20.00),
+            ("Antigravity", "gemini 3.8 flash" or "gemini-3.8-flash" or "gemini-3.8-flash-low" or "gemini 3.8 flash (low)") =>
+                (date ?? DateTimeOffset.UtcNow).UtcDateTime.Year < 2027 ? (0.75, 3.75) : (1.50, 7.50),
+            _ => null
+        };
+        return rates is { } value ? (1000 * value.Input + 300 * value.Output) / 1_000_000 : null;
+    }
+
+    internal static int RouteTier(TaskClass kind, int quality) => kind switch
+    {
+        TaskClass.Working => quality == 1 ? 0 : quality == 0 ? 1 : 2,
+        TaskClass.Complex => quality == 0 ? 1 : 0,
+        _ => quality
+    };
+
+    private double? RoutingPrice(Engine provider, string id) => provider.Router
+        ? routerCatalog.FirstOrDefault(item => item.Id == id)?.Price : ReferenceCost(provider.Name, id);
 
     internal static string? NativeSession(string? session, bool sameProvider, string priorModel, string model) =>
         sameProvider && priorModel.Equals(model, StringComparison.OrdinalIgnoreCase) ? session : null;
@@ -146,6 +170,14 @@ sealed partial class WorkspaceWindow
         return TaskClass.Simple;
     }
 
+    internal static TaskClass ClassifyTurn(string text, IEnumerable<string> previous)
+    {
+        string[] followUps = ["продолжай", "продолжи", "давай дальше", "доделай", "continue", "go on", "keep going"];
+        if (!followUps.Contains(string.Join(' ', Words(text)))) return ClassifyTask(text, previous.Any() ? 1 : 0);
+        var prior = previous.LastOrDefault(prompt => !followUps.Contains(string.Join(' ', Words(prompt))) && !IsGreeting(prompt));
+        return prior is null ? TaskClass.Unclear : ClassifyTask(prior, 1);
+    }
+
     private static string[] Words(string text) =>
         Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}]+").Select(match => match.Value).ToArray();
 
@@ -156,10 +188,10 @@ sealed partial class WorkspaceWindow
     private static int? Quality(ModelChoice choice) => (choice.Provider.Name, choice.Id.ToLowerInvariant()) switch
     {
         ("Antigravity", "gemini 3.8 flash" or "gemini-3.8-flash" or "gemini-3.8-flash-low" or "gemini 3.8 flash (low)") or
-        ("DeepSeek", "deepseek-flash") or ("Codex", "gpt-5.4-mini") or ("Claude Code", "haiku") or
-        ("OpenRouter", "~anthropic/claude-haiku-latest") => 0,
-        ("Claude Code", "sonnet") or ("Codex", "gpt-5.4") or ("OpenRouter", "~anthropic/claude-sonnet-latest") => 1,
-        ("Claude Code", "opus") or ("DeepSeek", "deepseek-v4-pro") or ("OpenRouter", "~anthropic/claude-opus-latest") => 2,
+        ("DeepSeek", "deepseek-flash") or ("Codex", "gpt-5.4-mini") or ("Claude Code", "haiku" or "claude-haiku-5-5") or
+        ("OpenRouter", "~anthropic/claude-haiku-latest" or "openai/gpt-5.4-mini" or "anthropic/claude-haiku-4.5") => 0,
+        ("Claude Code", "sonnet" or "claude-sonnet-5-5") or ("Codex", "gpt-5.4") or ("OpenRouter", "~anthropic/claude-sonnet-latest" or "openai/gpt-5.4" or "anthropic/claude-sonnet-4.6") => 1,
+        ("Claude Code", "opus" or "claude-opus-5-5") or ("DeepSeek", "deepseek-v4-pro") or ("OpenRouter", "~anthropic/claude-opus-latest" or "anthropic/claude-opus-4.6") => 2,
         _ => null
     };
 
@@ -171,8 +203,9 @@ sealed partial class WorkspaceWindow
             .Select(option => (Option: option, Quality: Quality(option)))
             .Where(candidate => candidate.Quality is not null &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
-            .OrderBy(candidate => candidate.Quality)
-            .ThenBy(candidate => RoutePreference(kind, candidate.Quality, candidate.Option.Provider.Name, Engine.Name))
+            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value))
+            .ThenBy(candidate => RoutingPrice(candidate.Option.Provider, candidate.Option.Id) ?? double.PositiveInfinity)
+            .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
             .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
             .FirstOrDefault().Option;
     }
@@ -194,11 +227,14 @@ sealed partial class WorkspaceWindow
             share.Click += (_, _) => dialog.Close(true);
             actions.Children.Insert(1, share);
         }
+        var estimate = RoutingPrice(provider, modelId) is { } price
+            ? T($"Ориентир за 1 000 входных и 300 выходных токенов: ${price:0.000000}.\n",
+                $"Reference for 1,000 input and 300 output tokens: ${price:0.000000}.\n") : "";
         dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 9,
             Children = { Heading(provider.Name + " · " + (modelId.Length == 0 ? T("По умолчанию", "Default") : modelId)),
                 new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Text =
                     (upgrade ? T("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
-                                 "An economy model is unavailable. A higher-tier model was selected.\n\n") : "") +
+                                 "An economy model is unavailable. A higher-tier model was selected.\n\n") : "") + estimate +
                     T("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
                       "The task cost is unknown. The CLI may call the model more than once during a task.") +
                     (canShare ? "\n" + T("Выберите, приложить ли контекст разговора.",

@@ -45,6 +45,17 @@ enum LocalRouting {
         return .simple
     }
 
+    static func classifyTurn(_ text: String, previous: [String]) -> TaskClass {
+        let followUps = ["продолжай", "продолжи", "давай дальше", "доделай", "continue", "go on", "keep going"]
+        if followUps.contains(words(text).joined(separator: " ")) {
+            guard let prior = previous.last(where: {
+                !followUps.contains(words($0).joined(separator: " ")) && !isGreeting($0)
+            }) else { return .unclear }
+            return classify(prior, historyCharacters: 1)
+        }
+        return classify(text, historyCharacters: previous.isEmpty ? 0 : 1)
+    }
+
     private static func words(_ text: String) -> [String] {
         text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
@@ -60,23 +71,53 @@ enum LocalRouting {
         switch (provider, id.lowercased()) {
         case (.gemini, "gemini 3.8 flash"), (.gemini, "gemini-3.8-flash"), (.gemini, "gemini-3.8-flash-low"),
              (.gemini, "gemini 3.8 flash (low)"),
-             (.deepseek, "deepseek-flash"), (.codex, "gpt-5.4-mini"), (.claude, "haiku"),
-             (.router, "~anthropic/claude-haiku-latest"): return .economical
-        case (.claude, "sonnet"), (.codex, "gpt-5.4"), (.router, "~anthropic/claude-sonnet-latest"): return .standard
-        case (.claude, "opus"), (.deepseek, "deepseek-v4-pro"), (.router, "~anthropic/claude-opus-latest"): return .premium
+             (.deepseek, "deepseek-flash"), (.codex, "gpt-5.4-mini"), (.claude, "haiku"), (.claude, "claude-haiku-5-5"),
+             (.router, "~anthropic/claude-haiku-latest"), (.router, "openai/gpt-5.4-mini"), (.router, "anthropic/claude-haiku-4.5"): return .economical
+        case (.claude, "sonnet"), (.claude, "claude-sonnet-5-5"), (.codex, "gpt-5.4"), (.router, "~anthropic/claude-sonnet-latest"), (.router, "openai/gpt-5.4"), (.router, "anthropic/claude-sonnet-4.6"): return .standard
+        case (.claude, "opus"), (.claude, "claude-opus-5-5"), (.deepseek, "deepseek-v4-pro"), (.router, "~anthropic/claude-opus-latest"), (.router, "anthropic/claude-opus-4.6"): return .premium
         default: return nil
         }
     }
 
-    static func prefers(_ candidate: (Engine, String, Quality), over other: (Engine, String, Quality),
-                        for kind: TaskClass, current: Engine) -> Bool {
-        if candidate.2 != other.2 { return candidate.2.rawValue < other.2.rawValue }
-        if kind == .simple && candidate.2 == .economical {
-            let order = providerOrder(economy: true, coding: false)
-            if let first = order.firstIndex(of: candidate.0), let second = order.firstIndex(of: other.0), first != second {
-                return first < second
-            }
+    // Standard public USD per million tokens. See AUTO-ROUTING.md for the tariff sources.
+    static func referenceCost(provider: Engine, id: String, date: Date = Date()) -> Double? {
+        let rates: (input: Double, output: Double)
+        switch (provider, id.lowercased()) {
+        case (.deepseek, "deepseek-flash"): rates = (0.30, 1.20)
+        case (.deepseek, "deepseek-v4-pro"): rates = (1.32, 3.96)
+        case (.codex, "gpt-5.4-mini"): rates = (0.75, 4.50)
+        case (.codex, "gpt-5.4"): rates = (2.50, 15.00)
+        case (.claude, "haiku"), (.claude, "claude-haiku-5-5"): rates = (0.10, 0.50)
+        case (.claude, "sonnet"), (.claude, "claude-sonnet-5-5"): rates = (2.00, 10.00)
+        case (.claude, "opus"), (.claude, "claude-opus-5-5"): rates = (4.00, 20.00)
+        case (.gemini, _) where quality(provider: provider, id: id) == .economical:
+            let newYear = Date(timeIntervalSince1970: 1_798_761_600) // 2027-01-01 UTC
+            rates = date < newYear ? (0.75, 3.75) : (1.50, 7.50)
+        default: return nil
         }
+        return (1000 * rates.input + 300 * rates.output) / 1_000_000
+    }
+
+    static func tier(for kind: TaskClass, quality: Quality) -> Int {
+        switch kind {
+        case .working:
+            return quality == .standard ? 0 : quality == .economical ? 1 : 2
+        case .complex:
+            return quality == .economical ? 1 : 0
+        case .simple, .unclear:
+            return quality.rawValue
+        }
+    }
+
+    static func prefers(_ candidate: (Engine, String, Quality), over other: (Engine, String, Quality),
+                        for kind: TaskClass, current: Engine, candidatePrice: Double? = nil,
+                        otherPrice: Double? = nil) -> Bool {
+        let firstTier = tier(for: kind, quality: candidate.2)
+        let secondTier = tier(for: kind, quality: other.2)
+        if firstTier != secondTier { return firstTier < secondTier }
+        let firstCost = candidatePrice ?? referenceCost(provider: candidate.0, id: candidate.1) ?? .infinity
+        let secondCost = otherPrice ?? referenceCost(provider: other.0, id: other.1) ?? .infinity
+        if firstCost != secondCost { return firstCost < secondCost }
         if (candidate.0 == current) != (other.0 == current) { return candidate.0 == current }
         return (candidate.0.rawValue, candidate.1) < (other.0.rawValue, other.1)
     }
