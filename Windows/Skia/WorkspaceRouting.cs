@@ -313,8 +313,19 @@ sealed partial class WorkspaceWindow
             InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 
+    private void RefreshRoutingCatalog()
+    {
+        if (automatic.IsChecked == true && routerCatalog.Length == 0 &&
+            Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
+            _ = RefreshOpenRouter();
+    }
+
+    private bool refreshingRouter;
+
     private async Task RefreshOpenRouter()
     {
+        if (refreshingRouter) return;
+        refreshingRouter = true;
         var router = Engine.All.First(engine => engine.Router);
         try
         {
@@ -335,6 +346,7 @@ sealed partial class WorkspaceWindow
         }
         catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException or
             InvalidOperationException or KeyNotFoundException or IOException) { }
+        finally { refreshingRouter = false; }
 
         static bool Price(JsonElement pricing, string field, out double amount)
         {

@@ -391,6 +391,7 @@ sealed partial class WorkspaceWindow : Window
             settings = settings with { AutomaticModel = automatic.IsChecked == true };
             SynchronizeEngineChoice();
             Save();
+            RefreshRoutingCatalog();
         };
         ConfigureEngineChoice();
         request.KeyDown += (_, args) =>
@@ -430,7 +431,7 @@ sealed partial class WorkspaceWindow : Window
         repeat.Click += async (_, _) => await Run(lastPrompt);
         Closing += (_, _) => { clock.Stop(); running?.Cancel(); };
         ActualThemeVariantChanged += (_, _) => RefreshPalette();
-        Opened += (_, _) => RefreshPalette();
+        Opened += (_, _) => { RefreshPalette(); RefreshRoutingCatalog(); };
         ApplyTheme();
         ChangeProvider();
         RefreshLayout();
