@@ -31,7 +31,9 @@ sealed partial class WorkspaceWindow
             }
             request.Text = entry.Question;
         });
-        var remove = Action(T("Удалить запись…", "Delete entry…"), async () =>
+        var remove = new Button { Content = T("Удалить запись…", "Delete entry…") };
+        var clear = new Button { Content = T("Очистить записи запусков…", "Clear run history…") };
+        remove.Click += async (_, _) =>
         {
             var selected = list.SelectedIndex;
             if (selected < 0 || !await Confirm(T("Удалить запись запуска?", "Delete this run entry?"))) return;
@@ -39,15 +41,15 @@ sealed partial class WorkspaceWindow
             settings = settings with { RunLog = old.Where((_, index) => index != old.Length - 1 - selected).ToArray() };
             Save();
             Refresh(false);
-        });
-        var clear = Action(T("Очистить записи запусков…", "Clear run history…"), async () =>
+        };
+        clear.Click += async (_, _) =>
         {
             if (!await Confirm(T("Удалить записи запусков? Переписки проектов сохранятся.",
                 "Delete run history entries? Project conversations are kept."))) return;
             settings = settings with { RunLog = [] };
             Save();
             Refresh(true);
-        });
+        };
         list.SelectionChanged += (_, _) =>
         {
             var old = settings.RunLog ?? [];
