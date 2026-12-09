@@ -16,8 +16,14 @@ enum CodexConnection {
     }
 
     struct Conversation {
+        struct Turn {
+            let prompt: String
+            let response: String
+            let thinking: String
+        }
         let response: String
         let thinking: String
+        var turns: [Turn] = []
     }
 
     struct Session: Decodable, Identifiable {
@@ -73,27 +79,32 @@ enum CodexConnection {
             let turns: [[String: Any]]
             do {
                 let response = try server.request("thread/turns/list", [
-                    "threadId": id, "limit": 4, "sortDirection": "desc", "itemsView": "summary"
+                    "threadId": id, "limit": 5, "sortDirection": "desc", "itemsView": "full"
                 ])
                 turns = response["data"] as? [[String: Any]] ?? []
             } catch is ImageGeneration.Failure {
                 let response = try server.request("thread/read", ["threadId": id, "includeTurns": true])
                 let thread = response["thread"] as? [String: Any]
-                turns = Array((thread?["turns"] as? [[String: Any]] ?? []).suffix(4).reversed())
+                turns = Array((thread?["turns"] as? [[String: Any]] ?? []).suffix(5).reversed())
             }
-            for turn in turns {
+            let exchanges: [Conversation.Turn] = turns.reversed().compactMap { turn in
                 let items = turn["items"] as? [[String: Any]] ?? []
+                let question = items.filter { $0["type"] as? String == "userMessage" }
+                    .flatMap { $0["content"] as? [[String: Any]] ?? [] }
+                    .filter { $0["type"] as? String == "text" }
+                    .compactMap { $0["text"] as? String }.joined(separator: "\n")
                 let answers = items.filter { $0["type"] as? String == "agentMessage" }
                 let final = answers.filter { $0["phase"] as? String == "final_answer" }
                 let answer = (final.isEmpty ? answers : final).compactMap { $0["text"] as? String }
                     .filter { !$0.isEmpty }.joined(separator: "\n\n")
                 let thinking = items.filter { $0["type"] as? String == "reasoning" }
                     .flatMap { $0["summary"] as? [String] ?? [] }.joined(separator: "\n\n")
-                if !answer.isEmpty || !thinking.isEmpty {
-                    return Conversation(response: String(answer.prefix(262_144)), thinking: String(thinking.prefix(65_536)))
-                }
+                guard !question.isEmpty || !answer.isEmpty || !thinking.isEmpty else { return nil }
+                return .init(prompt: String(question.prefix(2000)), response: String(answer.prefix(5000)),
+                             thinking: String(thinking.prefix(65_536)))
             }
-            return Conversation(response: "", thinking: "")
+            let last = exchanges.last { !$0.response.isEmpty || !$0.thinking.isEmpty }
+            return Conversation(response: last?.response ?? "", thinking: last?.thinking ?? "", turns: exchanges)
         }
     }
 
@@ -303,7 +314,7 @@ enum AntigravitySessionIndex {
         let rows = query("""
         SELECT substr(user_body,1,2000) AS user, substr(agent_body,1,5000) AS agent
         FROM conversations_fts WHERE conversation_id = '\(id)'
-        ORDER BY CAST(chunk_index AS INTEGER) DESC LIMIT 2
+        ORDER BY CAST(chunk_index AS INTEGER) DESC LIMIT 5
         """, as: [Chunk].self) ?? []
         let parts = rows.reversed().flatMap { row -> [String] in
             var lines: [String] = []
@@ -312,7 +323,10 @@ enum AntigravitySessionIndex {
             return lines
         }
         guard !parts.isEmpty else { return nil }
-        return .init(response: parts.joined(separator: "\n\n"), thinking: "")
+        let turns: [CodexConnection.Conversation.Turn] = rows.reversed().map {
+            .init(prompt: $0.user ?? "", response: $0.agent ?? "", thinking: "")
+        }
+        return .init(response: parts.joined(separator: "\n\n"), thinking: "", turns: turns)
     }
 
     private static func query<T: Decodable>(_ sql: String, as type: T.Type) -> T? {

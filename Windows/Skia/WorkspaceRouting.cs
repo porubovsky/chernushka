@@ -100,8 +100,31 @@ sealed partial class WorkspaceWindow
         return words.Length <= 18 || words[0] is "translate" or "summarize" or "explain" or "переведи" or "объясни" or "резюмируй";
     }
 
+    private static readonly string[] EconomyProviderOrder = ["DeepSeek", "Antigravity", "Codex", "Claude Code", "OpenRouter"];
+
+    internal static int RoutePreference(TaskClass kind, int? quality, string provider, string current) =>
+        kind == TaskClass.Simple && quality == 0
+            ? Array.IndexOf(EconomyProviderOrder, provider)
+            : provider == current ? 0 : 1;
+
+    internal static string? NativeSession(string? session, bool sameProvider, string priorModel, string model) =>
+        sameProvider && priorModel.Equals(model, StringComparison.OrdinalIgnoreCase) ? session : null;
+
+    internal static string HandoffPrompt(string text, IEnumerable<(string Question, string Answer)> history)
+    {
+        static string Clip(string value, int limit) => value.Length <= limit ? value : value[..limit] + "…";
+        var excerpt = string.Join("\n\n", history.Where(turn => turn.Question.Length > 0 || turn.Answer.Length > 0)
+            .TakeLast(5).Select(turn => string.Join("\n", new[]
+            {
+                turn.Question.Length == 0 ? "" : $"User: {Clip(turn.Question, 1500)}",
+                turn.Answer.Length == 0 ? "" : $"Assistant: {Clip(turn.Answer, 2000)}"
+            }.Where(line => line.Length > 0))));
+        return excerpt.Length == 0 ? text :
+            $"Previous conversation for context. Do not repeat completed actions.\n\n{excerpt}\n\nCurrent request:\n{text}";
+    }
+
     internal static string[] RoutingOrder(bool economy, bool coding) =>
-        economy ? ["Antigravity", "DeepSeek", "Codex", "Claude Code", "OpenRouter"]
+        economy ? EconomyProviderOrder
         : coding ? ["Codex", "Claude Code", "Antigravity", "DeepSeek", "OpenRouter"]
         : ["Antigravity", "Claude Code", "Codex", "DeepSeek", "OpenRouter"];
 
@@ -149,7 +172,7 @@ sealed partial class WorkspaceWindow
             .Where(candidate => candidate.Quality is not null &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
             .OrderBy(candidate => candidate.Quality)
-            .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
+            .ThenBy(candidate => RoutePreference(kind, candidate.Quality, candidate.Option.Provider.Name, Engine.Name))
             .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
             .FirstOrDefault().Option;
     }

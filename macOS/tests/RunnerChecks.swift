@@ -8,7 +8,7 @@ struct RunnerChecks {
     static func main() async throws {
         precondition(blockedCommandLabel("python3 -c \"p.write_text('text')\"") == tr("Команда не выполнена", "Command did not run"))
         precondition(blockedCommandLabel("python3 -m pytest") == tr("Проверка не выполнена", "Verification did not run"))
-        precondition(LocalRouting.providerOrder(economy: true, coding: false).first == .gemini)
+        precondition(LocalRouting.providerOrder(economy: true, coding: false).first == .deepseek)
         precondition(LocalRouting.providerOrder(economy: false, coding: true).first == .codex)
         precondition(LocalRouting.isCoding("Исправь тест в скрипте"))
         struct RoutingFixture: Decodable {
@@ -37,6 +37,23 @@ struct RunnerChecks {
             let args = Engine.gemini.arguments(model: flash, effort: effort, mode: "plan", catalog: false)
             precondition(!args.contains("--effort"))
         }
+        let deepSeekFlash: (Engine, String, LocalRouting.Quality) = (.deepseek, "deepseek-flash", .economical)
+        let geminiFlash: (Engine, String, LocalRouting.Quality) = (.gemini, "gemini-3.8-flash-low", .economical)
+        precondition(LocalRouting.prefers(deepSeekFlash, over: geminiFlash, for: .simple, current: .gemini))
+        precondition(LocalRouting.prefers(geminiFlash, over: deepSeekFlash, for: .working, current: .gemini))
+        precondition(ConversationHandoff.resumeID(id, previousModel: "gemini-3.8-flash-low", model: "gemini-3.8-flash-low", share: true) == id)
+        precondition(ConversationHandoff.resumeID(id, previousModel: "gemini-3.8-flash-low", model: "gemini-3.8-flash-high", share: true) == nil)
+        precondition(ConversationHandoff.resumeID(id, previousModel: "gemini-3.8-flash-low", model: "gemini-3.8-flash-low", share: false) == nil)
+        let exchanges = (1...6).map { index in
+            HistoryEntry(id: UUID(), timestamp: Date(), engine: Engine.gemini.rawValue, model: "gemini-3.8-flash-low",
+                         folder: "/tmp", sessionID: id, prompt: "Question \(index)", thinking: "Internal detail",
+                         response: "Answer \(index)", status: "Done", duration: nil)
+        }
+        let handoff = ConversationHandoff.prompt("New request", turns: exchanges)
+        precondition(!handoff.contains("Question 1") && handoff.contains("User: Question 2"))
+        precondition(handoff.contains("Assistant: Answer 6") && !handoff.contains("Internal detail"))
+        precondition(handoff.hasSuffix("Current request:\nNew request"))
+        precondition(ConversationHandoff.prompt("New request", turns: []) == "New request")
         print("PASS shared economy-routing fixtures")
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent("porubot-tests-\(UUID().uuidString)")

@@ -68,8 +68,21 @@ enum LocalRouting {
         }
     }
 
+    static func prefers(_ candidate: (Engine, String, Quality), over other: (Engine, String, Quality),
+                        for kind: TaskClass, current: Engine) -> Bool {
+        if candidate.2 != other.2 { return candidate.2.rawValue < other.2.rawValue }
+        if kind == .simple && candidate.2 == .economical {
+            let order = providerOrder(economy: true, coding: false)
+            if let first = order.firstIndex(of: candidate.0), let second = order.firstIndex(of: other.0), first != second {
+                return first < second
+            }
+        }
+        if (candidate.0 == current) != (other.0 == current) { return candidate.0 == current }
+        return (candidate.0.rawValue, candidate.1) < (other.0.rawValue, other.1)
+    }
+
     static func providerOrder(economy: Bool, coding: Bool) -> [Engine] {
-        if economy { return [.gemini, .deepseek, .codex, .claude, .router] }
+        if economy { return [.deepseek, .gemini, .codex, .claude, .router] }
         if coding { return [.codex, .claude, .gemini, .deepseek, .router] }
         return [.gemini, .claude, .codex, .deepseek, .router]
     }

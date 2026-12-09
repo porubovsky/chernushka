@@ -85,6 +85,7 @@ sealed partial class WorkspaceWindow
     private async Task LoadImportedTranscript(Engine engine, Guid conversation, string folder, string id)
     {
         LocalTurn[] entries;
+        loadingConversation = conversation;
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -95,8 +96,9 @@ sealed partial class WorkspaceWindow
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or System.Text.Json.JsonException or
             InvalidOperationException or System.ComponentModel.Win32Exception) { return; }
+        finally { if (loadingConversation == conversation) loadingConversation = null; }
         if (entries.Length == 0 || conversation != chatId || running is not null) return;
-        chats[SessionKey] = conversation;
+        chats[(engine.Name, folder.ToUpperInvariant(), id)] = conversation;
         turns[conversation] = entries.Select(turn => (Control)StoredTurn(turn)).ToList();
         context[conversation] = entries.Select(turn => (turn.Question, turn.Answer)).ToList();
         ShowConversation();

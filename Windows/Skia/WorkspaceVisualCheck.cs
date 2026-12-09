@@ -10,7 +10,7 @@ sealed partial class WorkspaceWindow
         if (!PrefersEconomy("Привет, как дела?", false) || PrefersEconomy("Исправь ошибку запуска", false))
             throw new InvalidOperationException("The routing examples selected the wrong complexity level.");
 
-        if (RoutingOrder(economy: true, coding: false)[0] != "Antigravity" ||
+        if (RoutingOrder(economy: true, coding: false)[0] != "DeepSeek" ||
             RoutingOrder(economy: false, coding: true)[0] != "Codex" ||
             RoutingOrder(economy: false, coding: false)[1] != "Claude Code")
             throw new InvalidOperationException("Auto routing did not distinguish task types.");
@@ -36,6 +36,22 @@ sealed partial class WorkspaceWindow
             Agent.ResolveGeminiModel(flash, "", new Dictionary<(string, string), string>()) != Agent.KnownFlashId ||
             Agent.ResolveGeminiModel("Gemini Test", "xhigh", geminiCatalog) != "Gemini Test (XHigh)")
             throw new InvalidOperationException("Antigravity model variants selected an unsupported level.");
+
+        if (RoutePreference(TaskClass.Simple, 0, "DeepSeek", "Antigravity") >=
+            RoutePreference(TaskClass.Simple, 0, "Antigravity", "Antigravity") ||
+            RoutePreference(TaskClass.Working, 0, "Antigravity", "Antigravity") >=
+            RoutePreference(TaskClass.Working, 0, "DeepSeek", "Antigravity"))
+            throw new InvalidOperationException("Simple work did not prefer DeepSeek Flash.");
+        if (NativeSession("session", true, "gemini-flash-low", "gemini-flash-low") != "session" ||
+            NativeSession("session", true, "gemini-flash-low", "gemini-flash-high") is not null ||
+            NativeSession("session", false, "shared-model", "shared-model") is not null)
+            throw new InvalidOperationException("The native session was reused for an incompatible model or provider.");
+        var exchanges = Enumerable.Range(1, 6).Select(index => ($"Question {index}", $"Answer {index}"));
+        var handoff = HandoffPrompt("New request", exchanges);
+        if (handoff.Contains("Question 1") || !handoff.Contains("User: Question 2") ||
+            !handoff.Contains("Assistant: Answer 6") || !handoff.EndsWith("Current request:\nNew request") ||
+            HandoffPrompt("New request", []) != "New request")
+            throw new InvalidOperationException("Handoff did not send the latest conversation excerpt.");
 
         const string proposal = """
             {"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"calculator.py","old_string":"return a - b","new_string":"return a + b"}}]}}

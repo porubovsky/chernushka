@@ -18,6 +18,24 @@ struct HistoryEntry: Codable, Equatable, Identifiable {
     var isImage: Bool { imagePath != nil }
 }
 
+enum ConversationHandoff {
+    static func resumeID(_ sessionID: String?, previousModel: String?, model: String, share: Bool) -> String? {
+        guard share, previousModel.map({ $0.caseInsensitiveCompare(model) == .orderedSame }) ?? model.isEmpty else { return nil }
+        return sessionID
+    }
+
+    static func prompt(_ text: String, turns: [HistoryEntry]) -> String {
+        let excerpt = turns.filter { !$0.isImage && (!$0.prompt.isEmpty || !$0.response.isEmpty) }.suffix(5).map { turn in
+            var lines: [String] = []
+            if !turn.prompt.isEmpty { lines.append("User: " + String(turn.prompt.prefix(1500))) }
+            if !turn.response.isEmpty { lines.append("Assistant: " + String(turn.response.prefix(2000))) }
+            return lines.joined(separator: "\n")
+        }.joined(separator: "\n\n")
+        guard !excerpt.isEmpty else { return text }
+        return "Previous conversation for context. Do not repeat completed actions.\n\n" + excerpt + "\n\nCurrent request:\n" + text
+    }
+}
+
 @MainActor
 final class HistoryStore: ObservableObject {
     static let shared = HistoryStore(fileURL: FileManager.default.homeDirectoryForCurrentUser

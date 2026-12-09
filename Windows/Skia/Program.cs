@@ -112,6 +112,7 @@ sealed partial class WorkspaceWindow : Window
     private readonly ToggleSwitch allFolders = new();
     private readonly ToggleSwitch outsideSandbox = new();
     private readonly ToggleSwitch web = new();
+    private Guid? loadingConversation;
     private readonly Dictionary<Guid, List<(string Question, string Answer)>> context = new();
     private readonly Dictionary<(string Provider, string Folder, string Session), Guid> chats = new();
     private readonly Dictionary<Guid, (string Provider, string Model, string? Session)> routes = new();
@@ -831,6 +832,11 @@ sealed partial class WorkspaceWindow : Window
         var protectedAuto = !image && settings.AutomaticModel;
         var task = string.Join("\n", text, scope.Text);
         var source = chatId;
+        if (!image && loadingConversation == source)
+        {
+            status.Text = T("Загружаю разговор…", "Loading conversation…");
+            return;
+        }
         context.TryGetValue(source, out var historyTurns);
         var kind = ClassifyTask(task, historyTurns?.Count ?? 0);
         ModelChoice? proposed = null;
@@ -850,17 +856,20 @@ sealed partial class WorkspaceWindow : Window
             }
         }
         var selected = proposed?.Provider ?? Engine;
+        var requestedEffort = proposed is null ? effort.SelectedItem as string ?? "" : "";
         var modelName = proposed?.Id ?? ModelId;
+        if (selected.Gemini)
+            modelName = Agent.ResolveGeminiModel(modelName, requestedEffort, modelCatalog);
         var secret = Credential(selected);
         if (secret is null)
         { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
 
         var hasRoute = routes.TryGetValue(source, out var previousRoute);
-        var nativeSession = !image && hasRoute && previousRoute.Provider == selected.Name &&
-            (previousRoute.Model.Length == 0 || previousRoute.Model == modelName) ? previousRoute.Session : null;
-        var crossProvider = hasRoute && previousRoute.Provider != selected.Name;
+        var nativeSession = !image && hasRoute
+            ? NativeSession(previousRoute.Session, previousRoute.Provider == selected.Name, previousRoute.Model, modelName)
+            : null;
         var quick = proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
-        bool share = !crossProvider;
+        bool share = !image;
         if (protectedAuto)
         {
             var consent = quick ? false : await ConfirmEconomyRun(selected, modelName,
@@ -881,17 +890,12 @@ sealed partial class WorkspaceWindow : Window
 
         var resume = share ? nativeSession : null;
         var payload = quick ? text + T("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.") : text;
-        if (!image && share && resume is null && historyTurns is { Count: > 0 })
-        {
-            string Clip(string value) => value.Length <= 2000 ? value : value[..2000] + "…";
-            var excerpt = string.Join("\n\n", historyTurns.TakeLast(5)
-                .Select(turn => $"User: {Clip(turn.Question)}\nAssistant: {Clip(turn.Answer)}"));
-            payload = $"Previous conversation for context. Do not repeat completed actions.\n\n{excerpt}\n\nCurrent request:\n{text}";
-        }
+        if (share && resume is null && historyTurns is not null)
+            payload = HandoffPrompt(text, historyTurns);
         var requestAccess = scopedRetry || protectedAuto
             ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = !quick && settings.AllowWeb }
             : settings;
-        var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""),
+        var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, requestedEffort,
             quick || (!scopedRetry && plan.IsChecked == true), requestAccess, payload, false,
             new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
         using var cancellation = new CancellationTokenSource();

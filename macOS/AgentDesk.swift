@@ -64,12 +64,17 @@ struct Panel: View {
     private var engineSelection: Binding<Engine> {
         Binding(get: { imageMode ? imageEngine : agentEngine }, set: { next in
             guard next != engine, !editorDirty else { return }
-            if imageMode { imageEngine = next } else { agentEngine = next }
-            folder = UserDefaults.standard.dictionary(forKey: "engineProjectFolders")?[next.rawValue] as? String ?? ""
+            if imageMode {
+                imageEngine = next
+                folder = UserDefaults.standard.dictionary(forKey: "engineProjectFolders")?[next.rawValue] as? String ?? ""
+            } else {
+                switchAgentProvider(to: next)
+            }
         })
     }
     private var routingEngineSelection: Binding<String> {
         Binding(get: { automaticModel ? "auto" : agentEngine.rawValue }, set: { value in
+            guard !loadingConversation else { return }
             if value == "auto" { automaticModel = true; return }
             automaticModel = false
             if let selected = Engine(rawValue: value) { engineSelection.wrappedValue = selected }
@@ -198,10 +203,13 @@ struct Panel: View {
         let id: String
         let workspace: String
         let title: String?
+        let provider: Engine
+        let model: String?
     }
     @State private var selectedSession: SessionSelection?
     private var selectedSessionID: String {
-        guard !folder.isEmpty, let selectedSession, selectedSession.workspace == SavedSession.workspace(folder) else { return "" }
+        guard !folder.isEmpty, let selectedSession, selectedSession.provider == engine,
+              selectedSession.workspace == SavedSession.workspace(folder) else { return "" }
         return selectedSession.id
     }
     @State private var showCodexHistory = false
@@ -226,11 +234,13 @@ struct Panel: View {
         return savedSessions.filter { $0.engine == engine.rawValue && $0.folder == workspace }
     }
 
-    private func selectSession(_ id: String?, title: String? = nil, loadConversation: Bool = true) {
-        conversationLoad?.cancel()
+    private func selectSession(_ id: String?, title: String? = nil, model: String? = nil, loadConversation: Bool = true) {
+        cancelConversationLoad()
         transferredTurns = []
+        importedTurns = []
         repeatLast = nil
-        selectedSession = id.map { SessionSelection(id: $0, workspace: SavedSession.workspace(folder), title: title) }
+        selectedSession = id.map { SessionSelection(id: $0, workspace: SavedSession.workspace(folder), title: title,
+                                                     provider: engine, model: model) }
         runner.clearResult(preserveModels: true)
         guard loadConversation, let id else { return }
         let provider = engine
@@ -239,6 +249,7 @@ struct Panel: View {
             runner.status = tr("Сессия выбрана. Можно продолжить разговор.", "Session selected. You can continue it.")
             return
         }
+        loadingConversation = true
         runner.status = tr("Загружаю разговор…", "Loading conversation…")
         conversationLoad = Task { @MainActor in
             let conversation = await Task.detached {
@@ -246,8 +257,16 @@ struct Panel: View {
                 guard let executable else { return nil }
                 return try? CodexConnection.conversation(executable: executable, id: id)
             }.value
-            guard !Task.isCancelled, selectedSessionID == id, engine == provider, !runner.working else { return }
-            if let conversation, !conversation.response.isEmpty || !conversation.thinking.isEmpty {
+            guard !Task.isCancelled, selectedSessionID == id, engine == provider else { return }
+            loadingConversation = false
+            conversationLoad = nil
+            if let conversation, !conversation.response.isEmpty || !conversation.thinking.isEmpty || !conversation.turns.isEmpty {
+                let workspace = folder
+                importedTurns = conversation.turns.enumerated().map { index, turn in
+                    HistoryEntry(id: UUID(), timestamp: Date.distantPast.addingTimeInterval(Double(index)),
+                                 engine: provider.rawValue, model: "", folder: workspace, sessionID: id,
+                                 prompt: turn.prompt, thinking: turn.thinking, response: turn.response, status: "", duration: nil)
+                }
                 runner.showConversation(conversation)
             } else {
                 runner.status = tr("В локальном индексе нет текста. Можно продолжить этот разговор.", "There is no transcript in the local index. You can continue this conversation.")
@@ -278,12 +297,14 @@ struct Panel: View {
     private func restorePendingHistory() {
         guard let entry = pendingRestore else { return }
         pendingRestore = nil
-        conversationLoad?.cancel()
+        cancelConversationLoad()
+        transferredTurns = []
+        importedTurns = []
         selectedSession = nil
         repeatLast = nil
         if !entry.isImage, engine.supportsSessions,
            let id = entry.sessionID, UUID(uuidString: id) != nil {
-            selectSession(id, loadConversation: false)
+            selectSession(id, model: entry.model, loadConversation: false)
         }
         // Keep the saved outgoing prompt as-is, including any template present at the time.
         profile = .free
@@ -306,7 +327,8 @@ struct Panel: View {
         all.insert(saved, at: 0)
         if let stored = try? JSONEncoder().encode(Array(all.prefix(200))) { recentAgentSessions = stored }
         if engine.rawValue == session.engine && SavedSession.workspace(folder) == session.folder {
-            selectedSession = SessionSelection(id: saved.id, workspace: saved.folder, title: saved.title)
+            selectedSession = SessionSelection(id: saved.id, workspace: saved.folder, title: saved.title,
+                                               provider: engine, model: sentModel)
         }
     }
 
@@ -654,6 +676,7 @@ struct Panel: View {
 
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
                         scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false) {
+        if !imageMode, prompt != nil, loadingConversation { return }
         if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
             let task = [prompt, scope].joined(separator: "\n")
             let kind = LocalRouting.classify(task, historyCharacters: chatTurns.isEmpty ? 0 : 1)
@@ -675,9 +698,8 @@ struct Panel: View {
             guard let consent = quick ? false : confirmAutoRoute(candidate.provider, model: candidate.id,
                                                                  simple: kind == .simple, canShare: canShare) else { return }
             if candidate.provider != engine {
-                preserveConversation()
                 pendingAutoRun = (prompt, candidate, mode, consent, quick)
-                agentEngine = candidate.provider
+                switchAgentProvider(to: candidate.provider)
                 return
             }
             launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick)
@@ -731,19 +753,20 @@ struct Panel: View {
             entry.isImage || entry.response.isEmpty || localTurns.contains(where: { $0.id == entry.id })
                 || SavedSession.workspace(entry.folder) != SavedSession.workspace(folder) ? nil : entry
         }
-        let recentTurns = Array((localTurns + (completed.map { [$0] } ?? [])).suffix(5))
+        let recentTurns = localTurns + (completed.map { [$0] } ?? [])
         let canShare = existingSession != nil || !recentTurns.isEmpty
         func confirm() -> Bool? {
-            guard protectedAuto else { return false }
+            guard protectedAuto else { return true }
             let simple = prompt.map { LocalRouting.classify($0) == .simple } ?? false
             return confirmAutoRoute(chosen, model: selectedModel, simple: simple, canShare: canShare && !quickGreeting)
         }
         guard let initialConsent = autoConsent ?? confirm() else { return }
-        if prompt != nil { conversationLoad?.cancel() }
-        if protectedAuto && existingSession != nil { preserveConversation() }
+        if prompt != nil { cancelConversationLoad() }
+        let previousModel = selectedSession?.model
         let run: (String) -> Void = { executable in
             let runTask = { (shareContext: Bool) in
-                let resumedID = !quickGreeting && (!protectedAuto || shareContext) ? existingSession : nil
+                let resumedID = ConversationHandoff.resumeID(existingSession, previousModel: previousModel,
+                                                              model: selectedModel, share: shareContext && !quickGreeting)
                 let priorTurns = resumedID == nil && shareContext ? recentTurns : []
                 guard (!allowAll || allowAllCommands), (!allFolders || allFoldersEnabled),
                       (!outsideSandbox || outsideSandboxEnabled),
@@ -755,12 +778,10 @@ struct Panel: View {
                     if quickGreeting {
                         return original + tr("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.")
                     }
-                    guard !priorTurns.isEmpty else { return original }
-                    let context = priorTurns.map {
-                        "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
-                    }.joined(separator: "\n\n")
-                    return "Previous conversation for context. Do not repeat completed actions.\n" + context + "\n\nCurrent request:\n" + original
+                    return ConversationHandoff.prompt(original, turns: priorTurns)
                 }
+                if prompt != nil, resumedID == nil { preserveConversation() }
+                sentModel = selectedModel
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
@@ -948,17 +969,27 @@ struct Panel: View {
     @State private var pendingImported: SavedSession?
     @State private var currentPrompt = ""
     @State private var transferredTurns: [HistoryEntry] = []
+    @State private var importedTurns: [HistoryEntry] = []
+    @State private var loadingConversation = false
+    @State private var sentModel: String?
     @AppStorage("allowAgentWeb") private var allowAgentWeb = false
 
+    private func cancelConversationLoad() {
+        conversationLoad?.cancel()
+        conversationLoad = nil
+        loadingConversation = false
+    }
+
     private func preserveConversation() {
-        let root = SavedSession.workspace(folder)
-        let candidates = history.entries.filter { entry in
-            !entry.response.isEmpty && !entry.isImage && SavedSession.workspace(entry.folder) == root
-                && ((entry.id == runner.completedEntry?.id && entry.response == runner.response) ||
-                    (entry.sessionID != nil && entry.sessionID == selectedSessionID))
-        }
-        let known = Set(transferredTurns.map(\.id))
-        transferredTurns = Array((transferredTurns + candidates.reversed().filter { !known.contains($0.id) }).suffix(5))
+        transferredTurns = Array(chatTurns.suffix(150))
+        importedTurns = []
+    }
+
+    private func switchAgentProvider(to provider: Engine) {
+        guard provider != agentEngine, !loadingConversation else { return }
+        preserveConversation()
+        selectedSession = nil
+        agentEngine = provider
     }
 
     private var isChatLayout: Bool { ideMode && !imageMode }
@@ -998,10 +1029,16 @@ struct Panel: View {
     }
 
     private var chatTurns: [HistoryEntry] {
-        guard !selectedSessionID.isEmpty else { return transferredTurns }
-        return transferredTurns + history.entries.filter {
-            $0.sessionID == selectedSessionID && $0.engine == engine.rawValue && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
-        }.reversed()
+        let workspace = SavedSession.workspace(folder)
+        var entries = transferredTurns + importedTurns
+        if let selection = selectedSession, selection.workspace == workspace {
+            entries += history.entries.filter {
+                $0.sessionID == selection.id && $0.engine == selection.provider.rawValue &&
+                    SavedSession.workspace($0.folder) == workspace
+            }
+        }
+        var seen = Set<UUID>()
+        return entries.filter { seen.insert($0.id).inserted }.sorted { $0.timestamp < $1.timestamp }
     }
 
     private func openProjectSession(_ session: SavedSession) {
@@ -1135,11 +1172,10 @@ struct Panel: View {
             if kind == .complex && quality == .economical { return nil }
             return (UnifiedModel(provider: choice.provider, name: choice.name, id: id), quality)
         }
-        return choices.sorted { lhs, rhs in
-            if lhs.1 != rhs.1 { return lhs.1.rawValue < rhs.1.rawValue }
-            if (lhs.0.provider == engine) != (rhs.0.provider == engine) { return lhs.0.provider == engine }
-            return lhs.0.key < rhs.0.key
-        }.first?.0
+        return choices.min { lhs, rhs in
+            LocalRouting.prefers((lhs.0.provider, lhs.0.id, lhs.1), over: (rhs.0.provider, rhs.0.id, rhs.1),
+                                 for: kind, current: engine)
+        }?.0
     }
 
     private var fallbackProviders: Set<String> {
@@ -1170,10 +1206,9 @@ struct Panel: View {
     }
 
     private func selectUnifiedModel(_ choice: UnifiedModel) {
+        guard !loadingConversation else { return }
         automaticModel = false
-        if engine != choice.provider {
-            agentEngine = choice.provider
-        }
+        if engine != choice.provider { switchAgentProvider(to: choice.provider) }
         model = choice.id
         effort = ""
         showUnifiedModels = false
@@ -1644,7 +1679,10 @@ struct Panel: View {
                         HStack {
                             Button(automaticModel ? tr("Модель: Авто", "Model: Auto") : (model.isEmpty ? tr("Модель: по умолчанию", "Model: default") : model)) {
                                 showUnifiedModels = true
-                            }.disabled(runner.working).focusable().focused($modelButtonFocused)
+                            }.disabled(runner.working || loadingConversation)
+                                .help(tr("При смене модели будут переданы последние реплики этого разговора.",
+                                         "Switching models carries over the latest messages in this conversation."))
+                                .focusable().focused($modelButtonFocused)
                             Button { showFallbackSettings = true } label: { Image(systemName: "arrow.triangle.branch") }
                                 .accessibilityLabel(tr("Резервные провайдеры", "Fallback providers"))
                                 .help(tr("Резервные провайдеры", "Fallback providers")).disabled(runner.working)
@@ -1776,7 +1814,7 @@ struct Panel: View {
                             } label: { Label(tr("Запустить ⌘↵", "Run ⌘↵"), systemImage: "play.fill") }
                                 .keyboardShortcut(.return, modifiers: .command)
                                 .buttonStyle(.borderedProminent)
-                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(!imageMode && automaticModel)) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(!imageMode && automaticModel)) || (!imageMode && loadingConversation) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                     if !isChatLayout {
@@ -1907,6 +1945,8 @@ struct Panel: View {
             .onChange(of: rememberAPIKeys) { if $0 { saveCurrentKey() } else { keySaveDebounce?.cancel() } }
             .onChange(of: folder) { value in
                 transferredTurns = []
+                importedTurns = []
+                cancelConversationLoad()
                 UserDefaults.standard.set(value, forKey: "folder")
                 var folders = UserDefaults.standard.dictionary(forKey: "engineProjectFolders") ?? [:]
                 folders[engine.rawValue] = value
@@ -1923,7 +1963,12 @@ struct Panel: View {
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
             .onChange(of: runner.completedEntry) { if let entry = $0 {
                 history.insert(entry)
-                if entry.sessionID != nil && pendingAutoRun == nil { currentPrompt = "" }
+                if !entry.isImage, !entry.response.isEmpty,
+                   SavedSession.workspace(entry.folder) == SavedSession.workspace(folder),
+                   entry.sessionID != selectedSession?.id || entry.sessionID == nil {
+                    transferredTurns = Array((transferredTurns + [entry]).suffix(150))
+                }
+                if pendingAutoRun == nil { currentPrompt = "" }
             } }
             .sheet(isPresented: $showRunHistory, onDismiss: {
                 if browseCodexAfterHistory {
@@ -1982,10 +2027,9 @@ struct Panel: View {
                     return
                 }
                 if pendingImported == nil && pendingCodexSession == nil && pendingAutoRun == nil { preserveConversation() }
-                conversationLoad?.cancel()
+                cancelConversationLoad()
                 repeatLast = nil
                 selectedSession = nil
-                editedPrompt = nil
                 codexCatalog = nil
                 codexCatalogFailed = false
                 codexSignInFailed = false
