@@ -702,7 +702,7 @@ struct Panel: View {
         automaticModel = false
         let choice = UnifiedModel(provider: route.0, name: route.1, id: route.1)
         if route.0 != engine {
-            pendingAutoRun = (prompt, choice, mode, true, false, routingID)
+            pendingAutoRun = (prompt, choice, mode, true, false, routingID, nil, false)
             switchAgentProvider(to: route.0)
             return
         }
@@ -712,14 +712,19 @@ struct Panel: View {
 
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
                         scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false,
-                        routingID: UUID? = nil) {
+                        routingID: UUID? = nil, taskState: LocalRouting.TaskState? = nil, escalation: Bool = false) {
         if !imageMode, prompt != nil, loadingConversation { return }
         if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
             let task = [prompt, scope].joined(separator: "\n")
-            let kind = LocalRouting.classifyTurn(task, previous: chatTurns.map(\.prompt))
+            let turns = chatTurns
+            let decision = LocalRouting.taskDecision(task, state: turns.reversed().compactMap(\.routingTask).first,
+                                                     previous: Array(turns.suffix(12)).map(\.prompt))
+            let kind = decision.kind
             let id = UUID()
             var classification: [String: Any] = ["taskClass": String(describing: kind),
-                                                 "inputBytes": task.utf8.count, "availableTurns": chatTurns.count]
+                                                 "inputBytes": task.utf8.count, "availableTurns": turns.count,
+                                                 "reason": decision.reason]
+            classification["taskID"] = decision.task?.id.uuidString
             classification.merge(RoutingLog.text(prompt, secrets: routingSecrets)) { first, _ in first }
             RoutingLog.write(id, "classified", classification)
             guard kind != .unclear else {
@@ -727,25 +732,54 @@ struct Panel: View {
                 runner.status = tr("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?")
                 return
             }
-            guard let candidate = localModel(for: kind, routingID: id) else {
+            let previous = lastConversationRoute
+            let current = previous.flatMap { route -> UnifiedModel? in
+                guard isConnected(route.0) else { return nil }
+                let id = route.0 == .codex && codexCLIAccount ? "" : route.1
+                return .init(provider: route.0, name: id, id: id)
+            }
+            let quality: LocalRouting.Quality? = previous.flatMap { route in
+                route.0 == .codex && codexCLIAccount ? .standard :
+                    LocalRouting.quality(provider: route.0, id: route.1)
+            }
+            let minimum = decision.keepsRoute && previous != nil
+                ? quality?.rawValue ?? (kind == .simple ? 0 : 1)
+                : LocalRouting.minimumQuality(decision, current: quality)
+            let ranked: UnifiedModel?
+            if decision.keepsRoute, current != nil {
+                ranked = current
+                RoutingLog.write(id, "ranking_skipped", ["reason": decision.reason])
+            } else if decision.escalates, current != nil, quality == nil {
+                ranked = decision.reason == "reported_failure" ? nil : current
+                RoutingLog.write(id, "ranking_skipped", ["reason": "unrated_current_model"])
+            } else {
+                ranked = localModel(for: kind, routingID: id, minimumQuality: minimum)
+            }
+            if ranked == nil && decision.reason == "reported_failure" {
+                RoutingLog.write(id, "escalation_unavailable")
+                runner.status = tr("Авто · нет доступной модели более высокого класса.", "Auto · no higher-tier model is available.")
+                return
+            }
+            guard let candidate = ranked ?? (decision.escalates ? current : nil) else {
                 RoutingLog.write(id, "no_candidate")
                 runner.status = tr("Авто · уточни задачу или подключи подходящую модель.",
                                    "Auto · clarify the task or connect a suitable model.")
                 return
             }
-            let quick = LocalRouting.isGreeting(task) &&
+            if ranked == nil { RoutingLog.write(id, "escalation_unavailable") }
+            let quick = !decision.keepsRoute && LocalRouting.isGreeting(task) &&
                 LocalRouting.quality(provider: candidate.provider, id: candidate.id) == .economical
             let nativeContext = candidate.provider == engine && !selectedSessionID.isEmpty
             let canShare = nativeContext || !chatTurns.isEmpty || runner.completedEntry.map {
                 !$0.isImage && !$0.response.isEmpty && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
             } == true
-            var consent = !quick
+            var consent = !quick && !decision.resetsContext
             RoutingLog.write(id, "proposed", ["provider": candidate.provider.rawValue, "model": RoutingLog.model(candidate.id),
                                              "quickGreeting": quick])
             if let current = lastConversationRoute,
                LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
                 guard let decision = confirmAutoRoute(candidate.provider, model: candidate.id,
-                                                      simple: kind == .simple, canShare: canShare && !quick,
+                                                      simple: kind == .simple, canShare: canShare && !quick && !decision.resetsContext,
                                                       current: current.0.rawValue + " · " + current.1) else {
                     RoutingLog.write(id, "cancelled")
                     return
@@ -756,11 +790,12 @@ struct Panel: View {
                 consent = decision == .withContext
             }
             if candidate.provider != engine {
-                pendingAutoRun = (prompt, candidate, mode, consent, quick, id)
+                pendingAutoRun = (prompt, candidate, mode, consent, quick, id, decision.task, decision.escalates)
                 switchAgentProvider(to: candidate.provider)
                 return
             }
-            launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick, routingID: id)
+            launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick, routingID: id,
+                   taskState: decision.task, escalation: decision.escalates)
             return
         }
         if prompt != nil, !accountMode, rememberAPIKeys, changedKeys.contains(engine) { saveCurrentKey() }
@@ -847,11 +882,13 @@ struct Panel: View {
                     if quickGreeting {
                         return original + tr("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.")
                     }
-                    return ConversationHandoff.prompt(original, turns: priorTurns)
+                    return ConversationHandoff.prompt(original, turns: priorTurns,
+                        originalTask: escalation && shareContext && resumedID == nil ? taskState?.anchor : nil)
                 }
                 if prompt != nil, resumedID == nil { preserveConversation() }
                 sentModel = selectedModel
                 runningRoutingID = id
+                runningTaskState = taskState
                 RoutingLog.write(id, "launch", ["provider": chosen.rawValue, "model": RoutingLog.model(selectedModel),
                                                "connection": account ? "account" : "api_key",
                                                "context": resumedID != nil ? "native_session" : priorTurns.isEmpty ? "none" : "excerpt",
@@ -1055,6 +1092,7 @@ struct Panel: View {
     @State private var loadingConversation = false
     @State private var sentModel: String?
     @State private var runningRoutingID: UUID?
+    @State private var runningTaskState: LocalRouting.TaskState?
     private var routingSecrets: [String] { Array(keys.values) + Engine.allCases.compactMap { Engine.inherited[$0.keyName] } }
     @AppStorage("allowAgentWeb") private var allowAgentWeb = false
 
@@ -1187,7 +1225,7 @@ struct Panel: View {
     @State private var showFallbackSettings = false
     @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
     @AppStorage("shareFallbackContext") private var shareFallbackContext = false
-    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool, routingID: UUID?)?
+    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool, routingID: UUID?, taskState: LocalRouting.TaskState?, escalation: Bool)?
     @State private var showUnifiedModels = false
     @FocusState private var modelButtonFocused: Bool
     @State private var modelSearch = ""
@@ -1251,13 +1289,13 @@ struct Panel: View {
         if !Task.isCancelled { unifiedRouterModels = ids }
     }
 
-    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID) -> UnifiedModel? {
+    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID, minimumQuality: Int) -> UnifiedModel? {
         var excluded: [String: Int] = [:]
         var rejected: [[String: Any]] = []
         let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality, Double?)? in
             if choice.provider == .codex && codexCLIAccount {
-                if choice.id.isEmpty { return (choice, .standard, nil) }
-                excluded["codex_account_uses_default", default: 0] += 1
+                if choice.id.isEmpty && minimumQuality <= LocalRouting.Quality.standard.rawValue { return (choice, .standard, nil) }
+                excluded[choice.id.isEmpty ? "below_escalation_tier" : "codex_account_uses_default", default: 0] += 1
                 return nil
             }
             let id = choice.provider == .gemini ? ModelChoice.resolve(choice.id, effort: "", in: geminiCatalog) : choice.id
@@ -1266,9 +1304,10 @@ struct Panel: View {
                 return nil
             }
             let price = routingPrice(choice.provider, model: id)
-            if kind == .complex && quality == .economical {
+            if quality.rawValue < minimumQuality || (kind == .complex && quality == .economical) {
+                let reason = quality.rawValue < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex"
                 rejected.append(["provider": choice.provider.rawValue, "model": RoutingLog.model(id),
-                                 "reason": "economical_excluded_for_complex", "referenceUSD": price as Any? ?? NSNull()])
+                                 "reason": reason, "referenceUSD": price as Any? ?? NSNull()])
                 return nil
             }
             return (UnifiedModel(provider: choice.provider, name: choice.name, id: id), quality, price)
@@ -2069,7 +2108,14 @@ struct Panel: View {
             }
             .onChange(of: path.wrappedValue) { _ in repeatLast = nil }
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
-            .onChange(of: runner.completedEntry) { if let entry = $0 {
+            .onChange(of: runner.completedEntry) { if var entry = $0 {
+                if !entry.response.isEmpty, runner.finishedSession != nil || entry.status == tr("Завершено", "Done") {
+                    if let task = runningTaskState {
+                        let anchor = routingSecrets.filter { !$0.isEmpty }.reduce(task.anchor) { $0.replacingOccurrences(of: $1, with: "[redacted]") }
+                        entry.routingTask = .init(id: task.id, kind: task.kind, anchor: anchor, active: task.active)
+                    }
+                }
+                runningTaskState = nil
                 history.insert(entry)
                 var result: [String: Any] = ["status": entry.status, "provider": entry.engine,
                                              "model": RoutingLog.model(entry.model), "durationSeconds": entry.duration as Any? ?? NSNull()]
@@ -2161,7 +2207,8 @@ struct Panel: View {
                     pendingAutoRun = nil
                     if !automaticModel { model = pending.model.id }
                     launch(pending.prompt, routed: pending.model, preservedMode: pending.mode, scopedRetry: !automaticModel,
-                           autoConsent: pending.consent, quickGreeting: pending.quick, routingID: pending.routingID)
+                           autoConsent: pending.consent, quickGreeting: pending.quick, routingID: pending.routingID,
+                           taskState: pending.taskState, escalation: pending.escalation)
                 }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {

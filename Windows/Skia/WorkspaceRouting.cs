@@ -145,17 +145,21 @@ sealed partial class WorkspaceWindow
     internal static string? NativeSession(string? session, bool sameProvider, string priorModel, string model) =>
         sameProvider && priorModel.Equals(model, StringComparison.OrdinalIgnoreCase) ? session : null;
 
-    internal static string HandoffPrompt(string text, IEnumerable<(string Question, string Answer)> history)
+    internal static string HandoffPrompt(string text, IEnumerable<(string Question, string Answer)> history, string? originalTask = null)
     {
         static string Clip(string value, int limit) => value.Length <= limit ? value : value[..limit] + "…";
         var excerpt = string.Join("\n\n", history.Where(turn => turn.Question.Length > 0 || turn.Answer.Length > 0)
-            .TakeLast(5).Select(turn => string.Join("\n", new[]
+            .TakeLast(originalTask is null ? 5 : 2).Select(turn => string.Join("\n", new[]
             {
-                turn.Question.Length == 0 ? "" : $"User: {Clip(turn.Question, 1500)}",
+                turn.Question.Length == 0 || turn.Question == originalTask ? "" : $"User: {Clip(turn.Question, 1500)}",
                 turn.Answer.Length == 0 ? "" : $"Assistant: {Clip(turn.Answer, 2000)}"
             }.Where(line => line.Length > 0))));
-        return excerpt.Length == 0 ? text :
-            $"Previous conversation for context. Do not repeat completed actions.\n\n{excerpt}\n\nCurrent request:\n{text}";
+        var sections = new List<string>();
+        if (!string.IsNullOrEmpty(originalTask)) sections.Add("Original task:\n" + originalTask);
+        if (excerpt.Length > 0) sections.Add("Previous conversation for context. Do not repeat completed actions.\n\n" + excerpt);
+        if (sections.Count == 0) return text;
+        sections.Add("Current request:\n" + text);
+        return string.Join("\n\n", sections);
     }
 
     internal static string[] RoutingOrder(bool economy, bool coding) =>
@@ -173,7 +177,7 @@ sealed partial class WorkspaceWindow
             (intent is "почини" or "исправь" or "fix it" or "сделай как раньше")) return TaskClass.Unclear;
         if (IsGreeting(text) || (words.Length <= 5 && (words[0] is "переведи" or "translate") &&
             !normalized.Contains('\n') && !normalized.Contains("```"))) return TaskClass.Simple;
-        string[] complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files"];
+        string[] complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files", "доказатель", "докажи", "взвешиван", "weighings"];
         if (complex.Any(normalized.Contains) || Encoding.UTF8.GetByteCount(normalized) > 8000) return TaskClass.Complex;
         string[] work = ["файл", "папк", "проект", "зависимост", "поиск", "источник", "file", "folder", "project", "search", "debug", "отлад", "исправ"];
         if (work.Any(prefix => words.Any(word => word.StartsWith(prefix, StringComparison.Ordinal))) ||
@@ -188,6 +192,55 @@ sealed partial class WorkspaceWindow
         var prior = previous.LastOrDefault(prompt => !followUps.Contains(string.Join(' ', Words(prompt))) && !IsGreeting(prompt));
         return prior is null ? TaskClass.Unclear : ClassifyTask(prior, 1);
     }
+
+    internal sealed record TurnDecision(RoutingTask? Task, TaskClass Kind, string Reason)
+    {
+        public bool ResetsContext => Reason == "new_task";
+        public bool Escalates => Reason is "reported_failure" or "increased_complexity";
+        public bool KeepsRoute => Reason is "active_task" or "explanation" or "task_closed";
+    }
+
+    internal static TurnDecision TaskDecision(string text, RoutingTask? existing, IEnumerable<string> previous)
+    {
+        var normalized = string.Join(' ', Words(text));
+        string[] boundaries = ["новая задача", "другая задача", "давай про другое", "сменим тему", "new task", "new topic"];
+        var boundary = boundaries.FirstOrDefault(StartsWith);
+        string[] explanations = ["ничего не понял", "не понял", "не поняла", "объясни проще", "поясни", "почему",
+            "а почему", "а если", "переформулируй", "explain again", "explain more simply", "i don t understand", "why", "what if"];
+        string[] failures = ["не работает", "решение неверное", "ответ неверный", "ошибка осталась", "снова ошибка",
+            "модель мощнее", "возьми модель мощнее", "это неверно", "попробуй сильнее", "still broken", "wrong answer",
+            "use a stronger model", "that did not work"];
+        string[] closing = ["задача решена", "задача закрыта", "задача выполнена", "task done", "task solved"];
+
+        bool StartsWith(string phrase) => normalized == phrase || normalized.StartsWith(phrase + " ", StringComparison.Ordinal);
+        static string Clip(string value) => value[..Math.Min(value.Length, 1500)];
+        var anchor = existing is null
+            ? previous.LastOrDefault(prompt => ClassifyTask(prompt) is TaskClass.Working or TaskClass.Complex)
+            : null;
+        var inherited = existing ?? (anchor is null ? null : new RoutingTask(Guid.NewGuid(), (int)ClassifyTask(anchor), Clip(anchor), true));
+        if (boundary is null && inherited is { } task && (task.Active || explanations.Any(StartsWith)))
+        {
+            var raw = ClassifyTask(text, 1);
+            var reason = closing.Contains(normalized) ? "task_closed"
+                : explanations.Any(StartsWith) || normalized is "во блин ничего не понял" or "блин ничего не понял" ? "explanation"
+                : failures.Any(StartsWith) ? "reported_failure"
+                : raw != TaskClass.Unclear && (int)raw > task.Kind ? "increased_complexity"
+                : "active_task";
+            var kind = reason == "increased_complexity" ? raw : (TaskClass)task.Kind;
+            return new(task with { Kind = (int)kind, Active = task.Active && reason != "task_closed" }, kind, reason);
+        }
+
+        var content = boundary is null ? text : normalized[boundary.Length..].Trim();
+        var classification = boundary is null ? ClassifyTurn(content, previous) : ClassifyTask(content);
+        var fresh = boundary is null && inherited is null ? "initial_task" : "new_task";
+        bool greeting = IsGreeting(content);
+        if (classification == TaskClass.Unclear || (greeting && fresh == "initial_task"))
+            return new(null, classification, fresh);
+        return new(new RoutingTask(Guid.NewGuid(), (int)classification, Clip(text), !greeting), classification, fresh);
+    }
+
+    internal static int MinimumQuality(TurnDecision decision, int? currentQuality) =>
+        decision.Escalates ? (currentQuality ?? 0) + 1 : 0;
 
     private static string[] Words(string text) =>
         Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}]+").Select(match => match.Value).ToArray();
@@ -206,7 +259,7 @@ sealed partial class WorkspaceWindow
         _ => null
     };
 
-    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId)
+    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality)
     {
         var excluded = new Dictionary<string, int>();
         void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
@@ -221,12 +274,12 @@ sealed partial class WorkspaceWindow
                 var price = quality is null ? null : option.Price ?? RoutingPrice(option.Provider, option.Id);
                 if (quality is null)
                     Exclude(codexAccount ? "codex_account_uses_default" : $"{option.Provider.Name}:unclassified");
-                if (kind == TaskClass.Complex && quality == 0)
+                if (quality < minimumQuality || (kind == TaskClass.Complex && quality == 0))
                     rejected.Add(new { provider = option.Provider.Name, model = RoutingLog.Model(option.Id),
-                        reason = "economical_excluded_for_complex", referenceUSD = price });
+                        reason = quality < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex", referenceUSD = price });
                 return (Option: option, Quality: quality, Price: price);
             })
-            .Where(candidate => candidate.Quality is not null &&
+            .Where(candidate => candidate.Quality >= minimumQuality &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
             .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value))
             .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)

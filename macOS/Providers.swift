@@ -23,7 +23,7 @@ func reasoningEffortLabel(_ value: String) -> String {
 }
 
 enum LocalRouting {
-    enum TaskClass { case simple, working, complex, unclear }
+    enum TaskClass: Int, Codable { case simple, working, complex, unclear }
     enum Quality: Int { case economical, standard, premium }
 
     static func classify(_ text: String, historyCharacters: Int = 0) -> TaskClass {
@@ -35,7 +35,7 @@ enum LocalRouting {
         if isGreeting(text) || (tokens.count <= 5 &&
             ["переведи", "translate"].contains(tokens[0]) &&
             !normalized.contains("\n") && !normalized.contains("```")) { return .simple }
-        let complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files"]
+        let complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files", "доказатель", "докажи", "взвешиван", "weighings"]
         if complex.contains(where: { normalized.contains($0) }) || normalized.utf8.count > 8_000 {
             return .complex
         }
@@ -54,6 +54,67 @@ enum LocalRouting {
             return classify(prior, historyCharacters: 1)
         }
         return classify(text, historyCharacters: previous.isEmpty ? 0 : 1)
+    }
+
+    struct TaskState: Codable, Equatable {
+        let id: UUID
+        let kind: TaskClass
+        let anchor: String
+        let active: Bool
+    }
+
+    struct TurnDecision {
+        let task: TaskState?
+        let kind: TaskClass
+        let reason: String
+        var resetsContext: Bool { reason == "new_task" }
+        var escalates: Bool { reason == "reported_failure" || reason == "increased_complexity" }
+        var keepsRoute: Bool { reason == "active_task" || reason == "explanation" || reason == "task_closed" }
+    }
+
+    static func taskDecision(_ text: String, state: TaskState?, previous: [String]) -> TurnDecision {
+        let normalized = words(text).joined(separator: " ")
+        let boundaries = ["новая задача", "другая задача", "давай про другое", "сменим тему", "new task", "new topic"]
+        let boundary = boundaries.first { normalized == $0 || normalized.hasPrefix($0 + " ") }
+        let explanations = ["ничего не понял", "не понял", "не поняла", "объясни проще", "поясни", "почему",
+                            "а почему", "а если", "переформулируй", "explain again", "explain more simply", "i don t understand", "why", "what if"]
+        let failures = ["не работает", "решение неверное", "ответ неверный", "ошибка осталась", "снова ошибка",
+                        "модель мощнее", "возьми модель мощнее", "это неверно", "попробуй сильнее", "still broken", "wrong answer",
+                        "use a stronger model", "that did not work"]
+        let closing = ["задача решена", "задача закрыта", "задача выполнена", "task done", "task solved"]
+        func matches(_ phrases: [String]) -> Bool {
+            phrases.contains { normalized == $0 || normalized.hasPrefix($0 + " ") }
+        }
+        let inherited = state ?? previous.last(where: {
+            let kind = classify($0)
+            return kind == .working || kind == .complex
+        }).map { TaskState(id: UUID(), kind: classify($0), anchor: String($0.prefix(1500)), active: true) }
+        if boundary == nil, let task = inherited, task.active || matches(explanations) {
+            let raw = classify(text, historyCharacters: 1)
+            let reason: String
+            if closing.contains(normalized) { reason = "task_closed" }
+            else if matches(explanations) || ["во блин ничего не понял", "блин ничего не понял"].contains(normalized) { reason = "explanation" }
+            else if matches(failures) { reason = "reported_failure" }
+            else if raw != .unclear && raw.rawValue > task.kind.rawValue { reason = "increased_complexity" }
+            else { reason = "active_task" }
+            let kind = reason == "increased_complexity" ? raw : task.kind
+            let active = task.active && reason != "task_closed"
+            return TurnDecision(task: .init(id: task.id, kind: kind, anchor: task.anchor, active: active),
+                                kind: kind, reason: reason)
+        }
+
+        let content = boundary.map { String(normalized.dropFirst($0.count)).trimmingCharacters(in: .whitespaces) } ?? text
+        let kind = boundary == nil ? classifyTurn(content, previous: previous) : classify(content)
+        let reason = boundary == nil && inherited == nil ? "initial_task" : "new_task"
+        let greeting = isGreeting(content)
+        if kind == .unclear || (greeting && reason == "initial_task") { return .init(task: nil, kind: kind, reason: reason) }
+        return .init(task: .init(id: UUID(), kind: kind, anchor: String(text.prefix(1500)), active: !greeting),
+                     kind: kind, reason: reason)
+    }
+
+    static func minimumQuality(_ decision: TurnDecision, current: Quality?) -> Int {
+        guard decision.escalates, let current else { return decision.escalates ? Quality.standard.rawValue : 0 }
+        return current.rawValue + 1
     }
 
     private static func words(_ text: String) -> [String] {

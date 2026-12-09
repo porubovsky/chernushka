@@ -14,6 +14,7 @@ struct HistoryEntry: Codable, Equatable, Identifiable {
     let status: String
     let duration: Int?
     var imagePath: String? = nil
+    var routingTask: LocalRouting.TaskState? = nil
 
     var isImage: Bool { imagePath != nil }
 }
@@ -24,15 +25,18 @@ enum ConversationHandoff {
         return sessionID
     }
 
-    static func prompt(_ text: String, turns: [HistoryEntry]) -> String {
-        let excerpt = turns.filter { !$0.isImage && (!$0.prompt.isEmpty || !$0.response.isEmpty) }.suffix(5).map { turn in
+    static func prompt(_ text: String, turns: [HistoryEntry], originalTask: String? = nil) -> String {
+        let excerpt = turns.filter { !$0.isImage && (!$0.prompt.isEmpty || !$0.response.isEmpty) }.suffix(originalTask == nil ? 5 : 2).map { turn in
             var lines: [String] = []
-            if !turn.prompt.isEmpty { lines.append("User: " + String(turn.prompt.prefix(1500))) }
+            if !turn.prompt.isEmpty && turn.prompt != originalTask { lines.append("User: " + String(turn.prompt.prefix(1500))) }
             if !turn.response.isEmpty { lines.append("Assistant: " + String(turn.response.prefix(2000))) }
             return lines.joined(separator: "\n")
         }.joined(separator: "\n\n")
-        guard !excerpt.isEmpty else { return text }
-        return "Previous conversation for context. Do not repeat completed actions.\n\n" + excerpt + "\n\nCurrent request:\n" + text
+        var sections: [String] = []
+        if let originalTask, !originalTask.isEmpty { sections.append("Original task:\n" + originalTask) }
+        if !excerpt.isEmpty { sections.append("Previous conversation for context. Do not repeat completed actions.\n\n" + excerpt) }
+        guard !sections.isEmpty else { return text }
+        return (sections + ["Current request:\n" + text]).joined(separator: "\n\n")
     }
 }
 

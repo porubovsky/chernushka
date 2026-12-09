@@ -115,6 +115,7 @@ sealed partial class WorkspaceWindow : Window
     private Guid? loadingConversation;
     private readonly Dictionary<Guid, List<(string Question, string Answer)>> context = new();
     private readonly Dictionary<(string Provider, string Folder, string Session), Guid> chats = new();
+    private readonly Dictionary<Guid, RoutingTask> routingTasks = new();
     private readonly Dictionary<Guid, (string Provider, string Model, string? Session)> routes = new();
     private Guid chatId = Guid.NewGuid();
     private readonly ToggleSwitch account = new();
@@ -674,6 +675,8 @@ sealed partial class WorkspaceWindow : Window
             if (savedTurns.Length > 0)
             {
                 chats[SessionKey] = chatId;
+                if (savedTurns.LastOrDefault(turn => turn.Task is not null)?.Task is { } savedTask)
+                    routingTasks[chatId] = savedTask;
                 context[chatId] = savedTurns.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
                 turns[chatId] = savedTurns.Select(turn => (Control)StoredTurn(turn)).ToList();
             }
@@ -850,13 +853,16 @@ sealed partial class WorkspaceWindow : Window
             return;
         }
         context.TryGetValue(source, out var historyTurns);
-        var kind = ClassifyTurn(task, historyTurns?.Select(turn => turn.Question) ?? []);
+        var decision = TaskDecision(task, routingTasks.GetValueOrDefault(source),
+            historyTurns?.Select(turn => turn.Question) ?? []);
+        var kind = decision.Kind;
+        var hasRoute = routes.TryGetValue(source, out var previousRoute);
         if (protectedAuto)
         {
             routingId ??= Guid.NewGuid();
             RoutingLog.Write(routingId, previous is null && !scopedRetry ? "classified" : "repeat",
                 new { taskClass = kind.ToString().ToLowerInvariant(), inputBytes = System.Text.Encoding.UTF8.GetByteCount(task),
-                      availableTurns = historyTurns?.Count ?? 0 });
+                      availableTurns = historyTurns?.Count ?? 0, reason = decision.Reason, taskID = decision.Task?.Id });
         }
         ModelChoice? proposed = null;
         if (protectedAuto && !scopedRetry && previous is null)
@@ -867,7 +873,38 @@ sealed partial class WorkspaceWindow : Window
                 status.Text = T("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?");
                 return;
             }
-            proposed = AutomaticModel(kind, routingId);
+            var currentProvider = hasRoute ? Engine.All.FirstOrDefault(item => item.Name == previousRoute.Provider) : null;
+            ModelChoice? current = currentProvider is not null && Credential(currentProvider) is not null
+                ? new ModelChoice(currentProvider,
+                    currentProvider.Codex && UsesCliAccount(currentProvider) ? "" : previousRoute.Model, previousRoute.Model)
+                : null;
+            int? quality = currentProvider is null ? null :
+                currentProvider.Codex && UsesCliAccount(currentProvider) ? 1 :
+                Quality(new ModelChoice(currentProvider, previousRoute.Model, previousRoute.Model));
+            var minimum = decision.KeepsRoute && hasRoute ? quality ?? (kind == TaskClass.Simple ? 0 : 1)
+                : MinimumQuality(decision, quality);
+            if (decision.KeepsRoute && current is not null)
+            {
+                proposed = current;
+                RoutingLog.Write(routingId, "ranking_skipped", new { reason = decision.Reason });
+            }
+            else if (decision.Escalates && current is not null && quality is null)
+            {
+                RoutingLog.Write(routingId, "ranking_skipped", new { reason = "unrated_current_model" });
+                if (decision.Reason != "reported_failure") proposed = current;
+            }
+            else
+                proposed = AutomaticModel(kind, routingId, minimum);
+            if (decision.Escalates && proposed is null)
+            {
+                RoutingLog.Write(routingId, "escalation_unavailable");
+                if (decision.Reason == "reported_failure")
+                {
+                    status.Text = T("Авто · нет доступной модели более высокого класса.", "Auto · no higher-tier model is available.");
+                    return;
+                }
+                proposed = current;
+            }
             if (proposed is null)
             {
                 RoutingLog.Write(routingId, "no_candidate");
@@ -898,12 +935,12 @@ sealed partial class WorkspaceWindow : Window
             return;
         }
 
-        var hasRoute = routes.TryGetValue(source, out var previousRoute);
         var nativeSession = !image && hasRoute
             ? NativeSession(previousRoute.Session, previousRoute.Provider == selected.Name, previousRoute.Model, modelName)
             : null;
-        var quick = proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
-        bool share = !image && !quick;
+        var quick = !decision.KeepsRoute && proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
+        var resetsContext = proposed is not null && decision.ResetsContext;
+        bool share = !image && !quick && !resetsContext;
         if (proposed is not null)
             RoutingLog.Write(routingId, "proposed", new { provider = selected.Name, model = RoutingLog.Model(modelName),
                 quickGreeting = quick });
@@ -911,7 +948,7 @@ sealed partial class WorkspaceWindow : Window
         {
             var consent = await ConfirmEconomyRun(selected, modelName,
                 kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
-                !quick && (nativeSession is not null || historyTurns is { Count: > 0 }),
+                !quick && !resetsContext && (nativeSession is not null || historyTurns is { Count: > 0 }),
                 previousRoute.Provider + " · " + previousRoute.Model);
             if (consent is null) { RoutingLog.Write(routingId, "cancelled"); return; }
             RoutingLog.Write(routingId, "switch_decision", new { choice = consent.ToString(),
@@ -938,8 +975,11 @@ sealed partial class WorkspaceWindow : Window
 
         var resume = share ? nativeSession : null;
         var payload = quick ? text + T("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.") : text;
-        if (share && resume is null && historyTurns is not null)
-            payload = HandoffPrompt(text, historyTurns);
+        var originalTask = proposed is not null && decision.Escalates ? decision.Task?.Anchor : null;
+        if (share && resume is null)
+            payload = HandoffPrompt(text, historyTurns ?? [], originalTask);
+        var taskForSave = proposed is not null && decision.Task is { } chosenTask
+            ? chosenTask with { Anchor = Redact(chosenTask.Anchor) } : routingTasks.GetValueOrDefault(source);
         var requestAccess = scopedRetry || protectedAuto || keepAutoAccess
             ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = !quick && settings.AllowWeb }
             : settings;
@@ -1036,6 +1076,7 @@ sealed partial class WorkspaceWindow : Window
                 }
                 if (reply.Success)
                 {
+                    if (taskForSave is not null) routingTasks[source] = taskForSave;
                     if (!context.TryGetValue(source, out var priorTurns)) context[source] = priorTurns = [];
                     priorTurns.Add((Redact(text), Redact(reply.Answer)));
                     if (priorTurns.Count > 5) priorTurns.RemoveAt(0);
@@ -1050,7 +1091,7 @@ sealed partial class WorkspaceWindow : Window
                         new SavedSession(id, selected.Name, settings.Folder, title[..Math.Min(title.Length, 84)]))
                         .DistinctBy(item => (item.Engine, item.Id)).ToArray() };
                     settings = settings with { Transcript = (settings.Transcript ?? []).Append(new LocalTurn(
-                        settings.Folder, selected.Name, modelName, id, Redact(text), Redact(reply.Answer), thinking.Text ?? ""))
+                        settings.Folder, selected.Name, modelName, id, Redact(text), Redact(reply.Answer), thinking.Text ?? "", Task: taskForSave))
                         .TakeLast(120).ToArray() };
                     Save();
                     RefreshHistory();

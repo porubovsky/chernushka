@@ -63,6 +63,20 @@ sealed partial class WorkspaceWindow
             HandoffPrompt("New request", []) != "New request")
             throw new InvalidOperationException("Handoff did not send the latest conversation excerpt.");
 
+        var puzzle = TaskDecision("Докажи решение задачи о монетах", null, []);
+        var confused = TaskDecision("Во блин, ничего не понял", puzzle.Task, []);
+        var failedTask = TaskDecision("Решение неверное", puzzle.Task, []);
+        var freshTask = TaskDecision("Новая задача: переведи слово security", puzzle.Task, []);
+        var oldChat = TaskDecision("А почему?", null, ["Проверь безопасность авторизации"]);
+        var scopedHandoff = HandoffPrompt("Решение неверное", exchanges, "Original problem");
+        if (!confused.KeepsRoute || confused.Kind != TaskClass.Complex || confused.Reason != "explanation" ||
+            confused.Task?.Id != puzzle.Task?.Id || !failedTask.Escalates || MinimumQuality(failedTask, 1) != 2 ||
+            !freshTask.ResetsContext || freshTask.Kind != TaskClass.Simple || freshTask.Task?.Id == puzzle.Task?.Id ||
+            !oldChat.KeepsRoute || oldChat.Kind != TaskClass.Complex ||
+            !scopedHandoff.Contains("Original problem") || scopedHandoff.Contains("Question 4") ||
+            !scopedHandoff.Contains("Question 5") || !scopedHandoff.Contains("Answer 6"))
+            throw new InvalidOperationException("Active task routing or escalation handoff lost its context.");
+
         var routeId = Guid.NewGuid();
         var logPath = Path.Combine(Path.GetTempPath(), routeId + ".jsonl");
         try
