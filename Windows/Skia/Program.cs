@@ -119,7 +119,9 @@ sealed partial class WorkspaceWindow : Window
     private string agentDraft = "", imageDraft = "";
     private string? agentPromptOverride, imagePromptOverride, agentPrevious, imagePrevious;
     private string? draftSession;
-    private Engine? draftAgentEngine;
+    private Engine? draftAgentEngine, draftImageEngine;
+    private int draftAgentEffort;
+    private Action<bool>? changeMode;
     private string? draftAgentModel;
     private Guid agentChat;
     private Guid imageChat = Guid.NewGuid();
@@ -262,24 +264,27 @@ sealed partial class WorkspaceWindow : Window
                 agentChat = chatId;
                 draftSession = session;
                 draftAgentEngine = Engine;
+                draftAgentEffort = effort.SelectedIndex;
                 draftAgentModel = model.Text ?? model.SelectedItem as string;
             }
             else
             {
                 imageDraft = request.Text ?? "";
+                draftImageEngine = Engine;
                 imagePromptOverride = promptOverride;
                 imagePrevious = lastPrompt;
                 imageChat = chatId;
             }
             image = value;
             provider.ItemsSource = value ? Engine.All.Where(item => item.Gemini || item.Codex).ToArray() : Engine.All;
-            provider.SelectedItem = value ? Engine.All.First(item => item.Gemini) : draftAgentEngine ?? Engine.All[0];
+            provider.SelectedItem = value ? draftImageEngine ?? Engine.All.First(item => item.Gemini) : draftAgentEngine ?? Engine.All[0];
             chatId = value ? imageChat : agentChat;
             session = value ? null : draftSession;
             if (!value && draftAgentModel is { } previousModel)
             {
                 model.SelectedIndex = -1;
                 model.Text = previousModel;
+                effort.SelectedIndex = draftAgentEffort;
             }
             request.Text = value ? imageDraft : agentDraft;
             promptOverride = value ? imagePromptOverride : agentPromptOverride;
@@ -291,6 +296,7 @@ sealed partial class WorkspaceWindow : Window
             RefreshLayout();
             ShowConversation();
         }
+        changeMode = ChangeMode;
         var language = new ComboBox { ItemsSource = new[] { "Русский", "English" }, SelectedIndex = IsEnglish ? 1 : 0 };
         language.SelectionChanged += (_, _) =>
         {
@@ -361,43 +367,15 @@ sealed partial class WorkspaceWindow : Window
         };
         provider.SelectionChanged += (_, _) => ChangeProvider();
         profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
-        request.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
+        request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
         scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
         history.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<object>((item, _) =>
             new TextBlock { Text = item is SavedSession saved ? $"{saved.Title} · {saved.Engine}" : item?.ToString(),
                 TextTrimming = TextTrimming.CharacterEllipsis });
         history.SelectionChanged += async (_, _) =>
         {
-            if (updatingHistory || running is not null) return;
-            ClearPromptOverride();
-            var picked = history.SelectedItem as SavedSession;
-            if (picked is not null && Engine.All.FirstOrDefault(item => item.Name == picked.Engine) is { } savedProvider)
-                provider.SelectedItem = savedProvider;
-            session = picked?.Id;
-            chatId = session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid();
-            if (session is not null && !routes.ContainsKey(chatId))
-            {
-                var savedTurns = (settings.Transcript ?? []).Where(turn => turn.Provider == Engine.Name &&
-                    turn.Session == session && turn.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase)).ToArray();
-                routes[chatId] = (Engine.Name, savedTurns.LastOrDefault()?.Model ?? "", session);
-                if (savedTurns.Length > 0)
-                {
-                    chats[SessionKey] = chatId;
-                    context[chatId] = savedTurns.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
-                    turns[chatId] = savedTurns.Select(turn => (Control)StoredTurn(turn)).ToList();
-                }
-            }
-            if (routes.TryGetValue(chatId, out var savedRoute) && savedRoute.Model.Length > 0)
-            {
-                model.SelectedIndex = -1;
-                model.Text = savedRoute.Model;
-            }
-            RefreshHistory();
-            lastPrompt = null;
-            repeat.IsEnabled = false;
-            ShowConversation();
-            if (session is { } id && !turns.ContainsKey(chatId))
-                await LoadImportedTranscript(Engine, chatId, settings.Folder, id);
+            if (!updatingHistory && running is null)
+                await OpenSession(history.SelectedItem as SavedSession);
         };
         foreach (var item in new[] { allCommands, allFolders, outsideSandbox, account, web })
             item.IsCheckedChanged += (_, _) => SaveAccess();
@@ -565,6 +543,38 @@ sealed partial class WorkspaceWindow : Window
         }
     }
 
+    private async Task OpenSession(SavedSession? picked)
+    {
+        ClearPromptOverride();
+        if (picked is not null && Engine.All.FirstOrDefault(item => item.Name == picked.Engine) is { } savedProvider)
+            provider.SelectedItem = savedProvider;
+        session = picked?.Id;
+        chatId = session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid();
+        if (session is not null && !routes.ContainsKey(chatId))
+        {
+            var savedTurns = (settings.Transcript ?? []).Where(turn => turn.Provider == Engine.Name &&
+                turn.Session == session && turn.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase)).ToArray();
+            routes[chatId] = (Engine.Name, savedTurns.LastOrDefault()?.Model ?? "", session);
+            if (savedTurns.Length > 0)
+            {
+                chats[SessionKey] = chatId;
+                context[chatId] = savedTurns.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
+                turns[chatId] = savedTurns.Select(turn => (Control)StoredTurn(turn)).ToList();
+            }
+        }
+        if (routes.TryGetValue(chatId, out var savedRoute) && savedRoute.Model.Length > 0)
+        {
+            model.SelectedIndex = -1;
+            model.Text = savedRoute.Model;
+        }
+        RefreshHistory();
+        lastPrompt = null;
+        repeat.IsEnabled = false;
+        ShowConversation();
+        if (session is { } id && !turns.ContainsKey(chatId))
+            await LoadImportedTranscript(Engine, chatId, settings.Folder, id);
+    }
+
     private void SaveKey()
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(key.Text)) return;
@@ -586,6 +596,12 @@ sealed partial class WorkspaceWindow : Window
     private void SetFolder(string path)
     {
         scopedRetry = false;
+        if (image && !settings.Folder.Equals(path, StringComparison.OrdinalIgnoreCase))
+        {
+            agentChat = Guid.NewGuid();
+            draftSession = null;
+            agentPrevious = agentPromptOverride = null;
+        }
         ClearPromptOverride();
         settings = settings with { Folder = path };
         chatId = Guid.NewGuid();
@@ -872,7 +888,7 @@ sealed partial class WorkspaceWindow : Window
         {
             running = null;
             settings = settings with { RunLog = (settings.RunLog ?? []).Append(new LocalTurn(
-                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? ""))
+                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? "", image))
                 .TakeLast(120).ToArray() };
             Save();
             stopwatch.Stop();

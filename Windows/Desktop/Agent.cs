@@ -44,7 +44,7 @@ record SavedSession(string Id, string Engine, string Folder, string Title)
 {
     public override string ToString() => Title;
 }
-record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking);
+record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false);
 
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
     SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null)

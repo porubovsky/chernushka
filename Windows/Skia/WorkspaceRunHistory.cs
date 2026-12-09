@@ -13,6 +13,24 @@ sealed partial class WorkspaceWindow
         var list = new ListBox { Height = 220 };
         var detail = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var state = new TextBlock();
+        var open = Action(T("Открыть в окне", "Open in window"), async () =>
+        {
+            var entries = settings.RunLog ?? [];
+            int index = entries.Length - 1 - list.SelectedIndex;
+            if (list.SelectedIndex < 0 || index < 0 || index >= entries.Length) return;
+            var entry = entries[index];
+            dialog.Close();
+            changeMode?.Invoke(entry.IsImage);
+            if (!entry.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase)) SetFolder(entry.Folder);
+            if (!entry.IsImage)
+            {
+                var saved = (settings.Sessions ?? []).FirstOrDefault(session =>
+                    session.Id == entry.Session && session.Engine == entry.Provider &&
+                    session.Folder.Equals(entry.Folder, StringComparison.OrdinalIgnoreCase));
+                await OpenSession(saved);
+            }
+            request.Text = entry.Question;
+        });
         var remove = Action(T("Удалить запись…", "Delete entry…"), async () =>
         {
             var selected = list.SelectedIndex;
@@ -34,12 +52,12 @@ sealed partial class WorkspaceWindow
         {
             var old = settings.RunLog ?? [];
             int index = old.Length - 1 - list.SelectedIndex;
-            remove.IsEnabled = list.SelectedIndex >= 0;
+            open.IsEnabled = remove.IsEnabled = list.SelectedIndex >= 0;
             detail.Text = index >= 0 && index < old.Length ? old[index].Question + "\n\n" + old[index].Answer : "";
         };
         dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 8,
             Children = { state, list, new ScrollViewer { Content = detail, MaxHeight = 210 },
-                Row(remove, clear, Action(T("Закрыть", "Close"), () => dialog.Close())) } };
+                Row(open, remove, clear, Action(T("Закрыть", "Close"), () => dialog.Close())) } };
         Refresh(false);
         await dialog.ShowDialog(this);
 
@@ -50,7 +68,7 @@ sealed partial class WorkspaceWindow
             list.SelectedIndex = old.Length > 0 ? 0 : -1;
             state.Text = cleared ? T("История запусков очищена.", "Run history cleared.") :
                 old.Length == 0 ? T("Записей запусков пока нет.", "No run history yet.") : "";
-            remove.IsEnabled = clear.IsEnabled = old.Length > 0;
+            open.IsEnabled = remove.IsEnabled = clear.IsEnabled = old.Length > 0;
         }
 
         async Task<bool> Confirm(string text)
