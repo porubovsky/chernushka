@@ -842,7 +842,7 @@ sealed partial class WorkspaceWindow : Window
                 .Select(turn => $"User: {Clip(turn.Question)}\nAssistant: {Clip(turn.Answer)}"));
             payload = $"Previous conversation for context. Do not repeat completed actions.\n\n{excerpt}\n\nCurrent request:\n{text}";
         }
-        var requestAccess = scopedRetry ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false } : settings;
+        var requestAccess = scopedRetry || (!image && settings.AutomaticModel) ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false } : settings;
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, (effort.SelectedItem as string ?? ""),
             !scopedRetry && plan.IsChecked == true, requestAccess, payload, false, new Dictionary<(string, string), string>(modelCatalog), resume, UsesAccount);
         using var cancellation = new CancellationTokenSource();

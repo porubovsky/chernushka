@@ -663,17 +663,18 @@ struct Panel: View {
         let exactID = catalogID ?? (isExactGeminiID ? name : nil)
         let chosen = engine
         let resumedID = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
+        let protectedAuto = automaticModel && prompt != nil && !scopedRetry
         let selectedMode = preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
-        let allowAll = useCommands && allowAllCommands
+        let allowAll = useCommands && allowAllCommands && !protectedAuto
         guard !useCommands || allowAll || activeCommands != nil else {
             runner.status = tr("Проверь список команд Antigravity.", "Review the Antigravity command list.")
             showCommands = true
             return
         }
         let commands = allowAll ? ["*"] : (useCommands ? (activeCommands ?? []) : [])
-        let allFolders = !scopedRetry && prompt != nil && selectedMode != "plan" && allFoldersEnabled
-        let outsideSandbox = !scopedRetry && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
+        let allFolders = !scopedRetry && !protectedAuto && prompt != nil && selectedMode != "plan" && allFoldersEnabled
+        let outsideSandbox = !scopedRetry && !protectedAuto && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
         let preferred = (path.wrappedValue as NSString).expandingTildeInPath
         let workingFolder = folder
         let account = accountMode
@@ -683,7 +684,6 @@ struct Panel: View {
         let selectedModel = chosen == .gemini ? exactID ?? name
             : routed == nil && codexAccountMode && !codexModels.contains(where: { $0.id == name }) ? "" : name
         if prompt != nil { conversationLoad?.cancel() }
-        let protectedAuto = automaticModel && prompt != nil && !scopedRetry
         let priorTurns = resumedID == nil ? Array(transferredTurns.suffix(5)) : []
         var sendPriorTurns = false
         func confirm() -> Bool {
