@@ -11,6 +11,39 @@ using static L10n;
 sealed partial class WorkspaceWindow
 {
     private readonly ToggleSwitch automatic = new();
+    private readonly ComboBox engineChoice = new() { MinWidth = 125 };
+    private bool updatingEngineChoice;
+
+    private void ConfigureEngineChoice()
+    {
+        engineChoice.ItemsSource = new object[] { T("Авто", "Auto") }.Concat(Engine.All);
+        engineChoice.SelectionChanged += (_, _) =>
+        {
+            if (updatingEngineChoice || engineChoice.SelectedIndex < 0) return;
+            var selected = engineChoice.SelectedItem as Engine;
+            updatingEngineChoice = true;
+            try
+            {
+                automatic.IsChecked = selected is null;
+                if (selected is not null) provider.SelectedItem = selected;
+            }
+            finally { updatingEngineChoice = false; }
+            SynchronizeEngineChoice();
+        };
+        SynchronizeEngineChoice();
+    }
+
+    private void SynchronizeEngineChoice()
+    {
+        if (updatingEngineChoice) return;
+        updatingEngineChoice = true;
+        try
+        {
+            if (automatic.IsChecked == true) engineChoice.SelectedIndex = 0;
+            else engineChoice.SelectedItem = provider.SelectedItem;
+        }
+        finally { updatingEngineChoice = false; }
+    }
     private ModelChoice[] routerCatalog = [];
     private ModelChoice[] codexCatalog = [];
     private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
@@ -64,17 +97,25 @@ sealed partial class WorkspaceWindow
         return words.Length <= 18 || words[0] is "translate" or "summarize" or "explain" or "переведи" or "объясни" or "резюмируй";
     }
 
+    internal static string[] RoutingOrder(bool economy, bool coding) =>
+        economy ? ["Antigravity", "DeepSeek", "Codex", "Claude Code", "OpenRouter"]
+        : coding ? ["Codex", "Claude Code", "Antigravity", "DeepSeek", "OpenRouter"]
+        : ["Antigravity", "Claude Code", "Codex", "DeepSeek", "OpenRouter"];
+
     private ModelChoice? AutomaticModel(string prompt)
     {
-        bool easy = PrefersEconomy(prompt, profile.SelectedIndex == 1);
-        var candidates = AvailableModels().Where(option => option.Id.Length > 0 &&
-            (easy ? Economy(option) : !Economy(option))).ToArray();
-        if (easy)
-        {
-            var priced = candidates.Where(option => option.Price is not null).MinBy(option => option.Price);
-            if (priced is not null) return priced;
-        }
-        return candidates.FirstOrDefault(option => option.Provider == Engine) ?? candidates.FirstOrDefault();
+        bool coding = profile.SelectedIndex == 1 || Regex.IsMatch(prompt,
+            @"\b(код|рефактор|отлад|реализ|скрипт|тест|приложен|code|refactor|debug|implement|script|test|app)",
+            RegexOptions.IgnoreCase);
+        bool easy = PrefersEconomy(prompt, coding);
+        var choices = AvailableModels().Where(option => option.Id.Length > 0).ToArray();
+        if (easy && choices.FirstOrDefault(option => option.Provider.Router && option.Id.EndsWith(":free", StringComparison.Ordinal)) is { } free)
+            return free;
+        var preferred = choices.Where(option => easy ? Economy(option) : !Economy(option)).ToArray();
+        foreach (var candidates in new[] { preferred, choices })
+            foreach (var name in RoutingOrder(easy, coding))
+                if (candidates.FirstOrDefault(option => option.Provider.Name == name) is { } match) return match;
+        return null;
     }
 
     private void SelectModel(ModelChoice choice)

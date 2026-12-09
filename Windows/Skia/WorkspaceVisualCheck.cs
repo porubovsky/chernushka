@@ -10,6 +10,11 @@ sealed partial class WorkspaceWindow
         if (!PrefersEconomy("Привет, как дела?", false) || PrefersEconomy("Исправь ошибку запуска", false))
             throw new InvalidOperationException("The routing examples selected the wrong complexity level.");
 
+        if (RoutingOrder(economy: true, coding: false)[0] != "Antigravity" ||
+            RoutingOrder(economy: false, coding: true)[0] != "Codex" ||
+            RoutingOrder(economy: false, coding: false)[1] != "Claude Code")
+            throw new InvalidOperationException("Auto routing did not distinguish task types.");
+
         const string proposal = """
             {"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"calculator.py","old_string":"return a - b","new_string":"return a + b"}}]}}
             """;

@@ -258,7 +258,7 @@ sealed partial class WorkspaceWindow : Window
             ]);
             if (!image)
                 toolbar.Children.AddRange([Action(T("Модели…", "Models…"), PickModel),
-                    Action(T("Резерв…", "Fallback…"), ConfigureRouting), automatic,
+                    Action(T("Резерв…", "Fallback…"), ConfigureRouting), engineChoice,
                     Action(T("Файлы…", "Files…"), EditProjectFile)]);
             foreach (var control in toolbar.Children) control.Margin = new Thickness(0, 0, 6, 6);
             profile.IsVisible = !image;
@@ -387,14 +387,16 @@ sealed partial class WorkspaceWindow : Window
         automatic.IsCheckedChanged += (_, _) =>
         {
             settings = settings with { AutomaticModel = automatic.IsChecked == true };
+            SynchronizeEngineChoice();
             Save();
         };
+        ConfigureEngineChoice();
         request.KeyDown += (_, args) =>
         {
             if (args.Key == Avalonia.Input.Key.Enter && args.KeyModifiers == Avalonia.Input.KeyModifiers.Control)
             { args.Handled = true; _ = Run(); }
         };
-        provider.SelectionChanged += (_, _) => { ChangeProvider(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
+        provider.SelectionChanged += (_, _) => { ChangeProvider(); SynchronizeEngineChoice(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
         profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
         request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
         scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
@@ -794,8 +796,8 @@ sealed partial class WorkspaceWindow : Window
         var text = previous ?? promptOverride ?? Outgoing();
         if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
         { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
-        if (!image && !scopedRetry && settings.AutomaticModel && !routes.ContainsKey(chatId) &&
-            AutomaticModel(request.Text ?? text) is { } automaticChoice)
+        if (!image && !scopedRetry && settings.AutomaticModel && previous is null &&
+            AutomaticModel((promptOverride ?? request.Text ?? text) + "\n" + scope.Text) is { } automaticChoice)
             SelectModel(automaticChoice);
         if (!UsesAccount && string.IsNullOrWhiteSpace(key.Text))
         { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
@@ -837,7 +839,7 @@ sealed partial class WorkspaceWindow : Window
         send.IsVisible = false;
         stop.IsVisible = true;
         googleImageModel.IsEnabled = false;
-        repeat.IsEnabled = sidebar.IsEnabled = automatic.IsEnabled = false;
+        repeat.IsEnabled = sidebar.IsEnabled = engineChoice.IsEnabled = false;
         var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
         var thinking = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .8 };
@@ -976,7 +978,7 @@ sealed partial class WorkspaceWindow : Window
             stopwatch.Stop();
             clock.Stop();
             UpdateElapsed();
-            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = automatic.IsEnabled = true;
+            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = engineChoice.IsEnabled = true;
             stop.IsVisible = false;
             googleImageModel.IsEnabled = true;
             scroll.ScrollToEnd();

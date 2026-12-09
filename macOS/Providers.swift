@@ -23,6 +23,20 @@ func reasoningEffortLabel(_ value: String) -> String {
 }
 
 enum LocalRouting {
+    static func providerOrder(economy: Bool, coding: Bool) -> [Engine] {
+        if economy { return [.gemini, .deepseek, .codex, .claude, .router] }
+        if coding { return [.codex, .claude, .gemini, .deepseek, .router] }
+        return [.gemini, .claude, .codex, .deepseek, .router]
+    }
+
+    static func isCoding(_ prompt: String) -> Bool {
+        let prefixes = ["код", "рефактор", "отлад", "реализ", "скрипт", "тест", "приложен",
+                        "code", "refactor", "debug", "implement", "script", "test", "app"]
+        return prompt.lowercased().split { !$0.isLetter }.contains { word in
+            prefixes.contains { word.hasPrefix($0) }
+        }
+    }
+
     static func prefersEconomy(_ prompt: String, codingProfile: Bool) -> Bool {
         let words = prompt.lowercased().split { !$0.isLetter }
         guard !codingProfile, prompt.utf8.count <= 1600, words.count <= 110,

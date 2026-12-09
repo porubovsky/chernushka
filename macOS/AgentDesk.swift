@@ -68,6 +68,13 @@ struct Panel: View {
             folder = UserDefaults.standard.dictionary(forKey: "engineProjectFolders")?[next.rawValue] as? String ?? ""
         })
     }
+    private var routingEngineSelection: Binding<String> {
+        Binding(get: { automaticModel ? "auto" : agentEngine.rawValue }, set: { value in
+            if value == "auto" { automaticModel = true; return }
+            automaticModel = false
+            if let selected = Engine(rawValue: value) { engineSelection.wrappedValue = selected }
+        })
+    }
     @State private var keys: [Engine: String] = [:]
     @AppStorage("rememberAPIKeys") private var rememberAPIKeys = false
     @State private var changedKeys: Set<Engine> = []
@@ -613,9 +620,10 @@ struct Panel: View {
 
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil, scopedRetry: Bool = false) {
         if routed == nil && prompt != nil { usedFallback = false; fallbackNotice = nil }
-        if ideMode, !imageMode, automaticModel, routed == nil, let prompt,
-           selectedSessionID.isEmpty, let candidate = localModel(for: editedPrompt ?? request) {
+        if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt,
+           let candidate = localModel(for: editedPrompt ?? request) {
             if candidate.provider != engine {
+                preserveConversation()
                 pendingAutoRun = (prompt, candidate, mode)
                 agentEngine = candidate.provider
                 return
@@ -653,7 +661,7 @@ struct Panel: View {
         let chosen = engine
         let resumedID = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
         let carriedPrompt: String? = prompt.map { text in
-            guard resumedID == nil, !transferredTurns.isEmpty, preservedMode == nil else { return text }
+            guard resumedID == nil, !transferredTurns.isEmpty, !usedFallback, !scopedRetry else { return text }
             let context = transferredTurns.map {
                 "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
             }.joined(separator: "\n\n")
@@ -979,7 +987,7 @@ struct Panel: View {
         }
 
         var advanced: Bool {
-            !economy && ["pro", "opus", "astra", "sonnet"].contains { id.lowercased().contains($0) }
+            !economy && (provider == .codex || ["pro", "opus", "astra", "sonnet", "neon", "carbon", "hydrogen", "argon"].contains { id.lowercased().contains($0) })
         }
     }
 
@@ -1016,7 +1024,13 @@ struct Panel: View {
     private var unifiedModels: [UnifiedModel] {
         var seen = Set<String>()
         return Engine.allCases.filter { isConnected($0) }.flatMap { provider -> [UnifiedModel] in
-            var available = provider.presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
+            let presets: [String]
+            switch provider {
+            case .gemini: presets = ["Gemini 3.8 Flash"]
+            case .codex: presets = ["gpt-5.4-mini", "gpt-5.4"]
+            default: presets = provider.presets
+            }
+            var available = presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
             switch provider {
             case .gemini:
                 available += unifiedGeminiModels.map { UnifiedModel(provider: provider, name: $0.label, id: $0.id ?? $0.name) }
@@ -1049,23 +1063,21 @@ struct Panel: View {
     }
 
     private func localModel(for prompt: String) -> UnifiedModel? {
-        let easy = LocalRouting.prefersEconomy(prompt + "\n" + scope, codingProfile: profile == .code)
-        let candidates = unifiedModels.filter { easy ? $0.economy : $0.advanced }
-        if easy {
-            let routerPrices = Dictionary(unifiedRouterModels.compactMap { model in
-                model.indicativeCost.map { (model.id, $0) }
-            }, uniquingKeysWith: min)
-            let priced = candidates.compactMap { choice -> (UnifiedModel, Double)? in
-                if choice.provider == .deepseek && choice.id == "deepseek-flash" { return (choice, 0.00066) }
-                if choice.provider == .router, let price = routerPrices[choice.id] { return (choice, price) }
-                return nil
-            }
-            if let cheapest = priced.min(by: { $0.1 < $1.1 }) { return cheapest.0 }
-        } else {
-            if let strong = candidates.first(where: { $0.provider == engine && !$0.id.contains("sonnet") }) { return strong }
-            if let pro = candidates.first(where: { $0.provider == .deepseek }) { return pro }
+        let task = prompt + "\n" + scope
+        let coding = profile == .code || LocalRouting.isCoding(task)
+        let easy = LocalRouting.prefersEconomy(task, codingProfile: coding)
+        let choices = unifiedModels.filter { !$0.id.isEmpty }
+        if easy, let free = choices.first(where: { $0.provider == .router && $0.id.hasSuffix(":free") }) {
+            return free
         }
-        return candidates.first { $0.provider == engine } ?? candidates.first
+        let order = LocalRouting.providerOrder(economy: easy, coding: coding)
+        let preferred = choices.filter { easy ? $0.economy : $0.advanced }
+        for options in [preferred, choices] {
+            for provider in order {
+                if let match = options.first(where: { $0.provider == provider }) { return match }
+            }
+        }
+        return nil
     }
 
     private var fallbackProviders: Set<String> {
@@ -1099,7 +1111,7 @@ struct Panel: View {
     }
 
     private func tryFallback(after entry: HistoryEntry) {
-        guard isChatLayout, automaticModel, runner.canRetryWithAnotherProvider, !usedFallback,
+        guard !imageMode, automaticModel, runner.canRetryWithAnotherProvider, !usedFallback,
               let replacement = unifiedModels.first(where: {
                   $0.provider.rawValue != entry.engine && fallbackProviders.contains($0.provider.rawValue) && $0.economy
               }) ?? unifiedModels.first(where: {
@@ -1368,6 +1380,13 @@ struct Panel: View {
         }
     }
 
+    private var engineRoutingPicker: some View {
+        Picker(tr("Движок", "Engine"), selection: routingEngineSelection) {
+            Text(tr("Авто", "Auto")).tag("auto")
+            ForEach(Engine.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) }
+        }.pickerStyle(.menu).tint(.primary).disabled(editorDirty || runner.working)
+    }
+
     private var workspace: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
@@ -1483,14 +1502,14 @@ struct Panel: View {
                     if !isChatLayout || showIDESettings {
                     GroupBox {
                         VStack(alignment: .leading, spacing: 9) {
-                            Picker(imageMode ? tr("Генератор", "Generator") : tr("Движок", "Engine"), selection: engineSelection) {
-                                if imageMode {
+                            if imageMode {
+                                Picker(tr("Генератор", "Generator"), selection: engineSelection) {
                                     Text("Google").tag(Engine.gemini)
                                     Text("OpenAI").tag(Engine.codex)
-                                } else {
-                                    ForEach(Engine.allCases, id: \.self) { Text($0.rawValue) }
-                                }
-                            }.pickerStyle(.menu).tint(.primary)
+                                }.pickerStyle(.menu).tint(.primary)
+                            } else {
+                                engineRoutingPicker
+                            }
                             Button { showConnectionSettings = true } label: {
                                 Label(tr("Настройки подключения…", "Connection settings…"), systemImage: "gearshape")
                             }
@@ -1597,9 +1616,9 @@ struct Panel: View {
                             if engine == .deepseek || engine == .claude || engine == .router {
                                 Toggle(tr("Веб", "Web"), isOn: $allowAgentWeb).disabled(runner.working)
                             }
-                            Toggle(tr("Авто", "Auto"), isOn: $automaticModel)
-                                .help(tr("Выбирает модель локально для новых разговоров. Активную сессию не переносит между провайдерами.", "Selects a model locally for new conversations. Active sessions stay with their provider."))
-                                .disabled(runner.working)
+                            engineRoutingPicker
+                                .help(tr("Подбирает модель для каждого запроса из подключённых движков.",
+                                         "Chooses a model from connected engines for each request."))
                         }
                     }
                     HStack {
@@ -1722,7 +1741,7 @@ struct Panel: View {
                             } label: { Label(tr("Запустить ⌘↵", "Run ⌘↵"), systemImage: "play.fill") }
                                 .keyboardShortcut(.return, modifiers: .command)
                                 .buttonStyle(.borderedProminent)
-                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(isChatLayout && automaticModel && selectedSessionID.isEmpty && localModel(for: request) != nil)) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(!imageMode && automaticModel && localModel(for: editedPrompt ?? request) != nil)) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                     if !isChatLayout {
@@ -1827,7 +1846,7 @@ struct Panel: View {
             .task(id: isChatLayout ? "\(folder)|\(codexExecutable ?? "")" : "") {
                 if isChatLayout { await loadImportedConversations() }
             }
-            .task(id: isChatLayout) { if isChatLayout { await refreshUnifiedModels() } }
+            .task(id: isChatLayout || automaticModel) { if isChatLayout || automaticModel { await refreshUnifiedModels() } }
             .task(id: imageMode && engine == .gemini && !googleImageKey.isEmpty) {
                 await refreshGoogleImageCatalog()
             }
