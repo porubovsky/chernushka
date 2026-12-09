@@ -114,7 +114,9 @@ sealed partial class WorkspaceWindow
         var preferred = choices.Where(option => easy ? Economy(option) : !Economy(option)).ToArray();
         foreach (var candidates in new[] { preferred, choices })
             foreach (var name in RoutingOrder(easy, coding))
-                if (candidates.FirstOrDefault(option => option.Provider.Name == name) is { } match) return match;
+                if (candidates.FirstOrDefault(option => option.Provider.Name == name) is { } match)
+                    return match.Provider.Gemini && match.Provider.Models.Contains(match.Id)
+                        ? match with { Id = match.Id + "-low" } : match;
         return null;
     }
 
