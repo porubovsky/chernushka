@@ -15,6 +15,15 @@ sealed partial class WorkspaceWindow
             RoutingOrder(economy: false, coding: false)[1] != "Claude Code")
             throw new InvalidOperationException("Auto routing did not distinguish task types.");
 
+        using (var fixtures = System.Text.Json.JsonDocument.Parse(File.ReadAllText("tests/auto-routing.json")))
+        foreach (var fixture in fixtures.RootElement.EnumerateArray())
+        {
+            var actual = ClassifyTask(fixture.GetProperty("prompt").GetString() ?? "",
+                fixture.GetProperty("historyBytes").GetInt32());
+            if (!actual.ToString().Equals(fixture.GetProperty("classification").GetString(), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("An economy-routing fixture did not match.");
+        }
+
         const string proposal = """
             {"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"calculator.py","old_string":"return a - b","new_string":"return a + b"}}]}}
             """;

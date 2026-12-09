@@ -1,0 +1,9 @@
+[
+  {"prompt":"Объясни, что такое CSV","historyBytes":0,"classification":"simple"},
+  {"prompt":"Напиши функцию сложения","historyBytes":0,"classification":"simple"},
+  {"prompt":"Напиши скрипт, который сложит два числа","historyBytes":0,"classification":"simple"},
+  {"prompt":"Исправь формулу в одном файле проекта","historyBytes":0,"classification":"working"},
+  {"prompt":"Проверь безопасность авторизации","historyBytes":0,"classification":"complex"},
+  {"prompt":"Объясни CSV","historyBytes":9000,"classification":"complex"},
+  {"prompt":"Почини","historyBytes":0,"classification":"unclear"}
+]

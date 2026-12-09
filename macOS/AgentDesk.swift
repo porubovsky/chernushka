@@ -619,9 +619,12 @@ struct Panel: View {
     }
 
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil, scopedRetry: Bool = false) {
-        if routed == nil && prompt != nil { usedFallback = false; fallbackNotice = nil }
-        if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt,
-           let candidate = localModel(for: editedPrompt ?? request) {
+        if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
+            guard let candidate = localModel(for: prompt) else {
+                runner.status = tr("Авто · уточни задачу или подключи подходящую модель.",
+                                   "Auto · clarify the task or connect a suitable model.")
+                return
+            }
             if candidate.provider != engine {
                 preserveConversation()
                 pendingAutoRun = (prompt, candidate, mode)
@@ -660,14 +663,6 @@ struct Panel: View {
         let exactID = catalogID ?? (isExactGeminiID ? name : nil)
         let chosen = engine
         let resumedID = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
-        let carriedPrompt: String? = prompt.map { text in
-            guard resumedID == nil, !transferredTurns.isEmpty, !usedFallback, !scopedRetry else { return text }
-            let context = transferredTurns.map {
-                "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
-            }.joined(separator: "\n\n")
-            return "Previous conversation for context. Do not repeat completed actions.\n" + context
-                + "\n\nCurrent request:\n" + text
-        }
         let selectedMode = preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
         let allowAll = useCommands && allowAllCommands
@@ -677,8 +672,8 @@ struct Panel: View {
             return
         }
         let commands = allowAll ? ["*"] : (useCommands ? (activeCommands ?? []) : [])
-        let allFolders = !scopedRetry && !usedFallback && prompt != nil && selectedMode != "plan" && allFoldersEnabled
-        let outsideSandbox = !scopedRetry && !usedFallback && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
+        let allFolders = !scopedRetry && prompt != nil && selectedMode != "plan" && allFoldersEnabled
+        let outsideSandbox = !scopedRetry && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
         let preferred = (path.wrappedValue as NSString).expandingTildeInPath
         let workingFolder = folder
         let account = accountMode
@@ -688,6 +683,30 @@ struct Panel: View {
         let selectedModel = chosen == .gemini ? exactID ?? name
             : routed == nil && codexAccountMode && !codexModels.contains(where: { $0.id == name }) ? "" : name
         if prompt != nil { conversationLoad?.cancel() }
+        let protectedAuto = automaticModel && prompt != nil && !scopedRetry
+        let priorTurns = resumedID == nil ? Array(transferredTurns.suffix(5)) : []
+        var sendPriorTurns = false
+        func confirm() -> Bool {
+            sendPriorTurns = false
+            guard protectedAuto else { return true }
+            let alert = NSAlert()
+            alert.messageText = tr("Авто · С экономией", "Auto · Economy")
+            alert.informativeText = chosen.rawValue + " · " + selectedModel + "\n\n" +
+                tr("Цена неизвестна. CLI не гарантирует максимальную сумму списания за задачу. Продолжить один раз?",
+                   "Price unknown. The CLI cannot guarantee a maximum charge for this task. Continue once?")
+                + (priorTurns.isEmpty ? "" : "\n" +
+                    tr("Можно отправить только текущий запрос или приложить до пяти последних пар реплик.",
+                       "You can send only the current request or attach up to five recent exchanges."))
+            alert.addButton(withTitle: priorTurns.isEmpty ? tr("Продолжить один раз", "Continue once") : tr("Только текущий запрос", "Current request only"))
+            alert.addButton(withTitle: tr("Отмена", "Cancel"))
+            if !priorTurns.isEmpty {
+                alert.addButton(withTitle: tr("Один раз с контекстом", "Continue once with context"))
+            }
+            let choice = alert.runModal()
+            sendPriorTurns = !priorTurns.isEmpty && choice == .alertThirdButtonReturn
+            return choice == .alertFirstButtonReturn || sendPriorTurns
+        }
+        guard confirm() else { return }
         let run: (String) -> Void = { executable in
             let runTask = {
                 guard (!allowAll || allowAllCommands), (!allFolders || allFoldersEnabled),
@@ -696,14 +715,25 @@ struct Panel: View {
                     runner.status = tr("Доступ агента изменился. Запусти задачу с текущими настройками.", "Agent access has changed. Run the task with the current settings.")
                     return
                 }
-                if prompt != nil { lastDispatchedMode = selectedMode }
+                let outgoing = prompt.map { original in
+                    guard sendPriorTurns else { return original }
+                    let context = priorTurns.map {
+                        "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
+                    }.joined(separator: "\n\n")
+                    return "Previous conversation for context. Do not repeat completed actions.\n" + context + "\n\nCurrent request:\n" + original
+                }
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
-                             prompt: carriedPrompt, commands: commands, allFolders: allFolders,
+                             prompt: outgoing, commands: commands, allFolders: allFolders,
                              outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb, historyPrompt: prompt)
             }
-            if prompt != nil { repeatLast = runTask }
+            if prompt != nil {
+                repeatLast = {
+                    guard confirm() else { return }
+                    runTask()
+                }
+            }
             runTask()
         }
         if let executable = chosen.resolve(preferred) {
@@ -994,12 +1024,9 @@ struct Panel: View {
     @State private var unifiedCodexModels: [CodexConnection.Model] = []
     @State private var unifiedGeminiModels: [ModelChoice] = []
     @State private var unifiedRouterModels: [RouterModelIndex.Model] = []
-    @State private var usedFallback = false
-    @State private var lastDispatchedMode = "plan"
     @State private var showFallbackSettings = false
     @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
     @AppStorage("shareFallbackContext") private var shareFallbackContext = false
-    @State private var fallbackNotice: String?
     @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String)?
     @State private var showUnifiedModels = false
     @FocusState private var modelButtonFocused: Bool
@@ -1064,20 +1091,21 @@ struct Panel: View {
 
     private func localModel(for prompt: String) -> UnifiedModel? {
         let task = prompt + "\n" + scope
-        let coding = profile == .code || LocalRouting.isCoding(task)
-        let easy = LocalRouting.prefersEconomy(task, codingProfile: coding)
-        let choices = unifiedModels.filter { !$0.id.isEmpty }
-        if easy, let free = choices.first(where: { $0.provider == .router && $0.id.hasSuffix(":free") }) {
-            return free
+        let historySize = (transferredTurns + chatTurns).suffix(5).reduce(0) {
+            $0 + $1.prompt.utf8.count + $1.response.utf8.count
         }
-        let order = LocalRouting.providerOrder(economy: easy, coding: coding)
-        let preferred = choices.filter { easy ? $0.economy : $0.advanced }
-        for options in [preferred, choices] {
-            for provider in order {
-                if let match = options.first(where: { $0.provider == provider }) { return match }
-            }
+        let kind = LocalRouting.classify(task, historyCharacters: historySize)
+        guard kind != .unclear else { return nil }
+        let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality)? in
+            guard let quality = LocalRouting.quality(provider: choice.provider, id: choice.id) else { return nil }
+            if kind == .complex && quality == .economical { return nil }
+            return (choice, quality)
         }
-        return nil
+        return choices.sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1.rawValue < rhs.1.rawValue }
+            if (lhs.0.provider == engine) != (rhs.0.provider == engine) { return lhs.0.provider == engine }
+            return lhs.0.key < rhs.0.key
+        }.first?.0
     }
 
     private var fallbackProviders: Set<String> {
@@ -1087,8 +1115,8 @@ struct Panel: View {
     private var fallbackSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(tr("Резервные провайдеры", "Fallback providers")).font(.headline)
-            Text(tr("При отказе подключения «Авто» может один раз отправить запрос выбранному резервному провайдеру.",
-                    "If a connection fails, Auto may send the request once to an enabled fallback provider."))
+            Text(tr("Автоматический резерв выключен для CLI без гарантированного потолка расходов.",
+                    "Automatic fallback is disabled for CLI connections without a guaranteed spending cap."))
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(Engine.allCases, id: \.self) { provider in
                 Toggle(provider.rawValue, isOn: Binding(
@@ -1108,35 +1136,6 @@ struct Panel: View {
             Button(tr("Готово", "Done")) { showFallbackSettings = false }
                 .keyboardShortcut(.defaultAction)
         }.padding(20).frame(width: 420)
-    }
-
-    private func tryFallback(after entry: HistoryEntry) {
-        guard !imageMode, automaticModel, runner.canRetryWithAnotherProvider, !usedFallback,
-              let replacement = unifiedModels.first(where: {
-                  $0.provider.rawValue != entry.engine && fallbackProviders.contains($0.provider.rawValue) && $0.economy
-              }) ?? unifiedModels.first(where: {
-                  $0.provider.rawValue != entry.engine && fallbackProviders.contains($0.provider.rawValue)
-              }) else { return }
-        usedFallback = true
-        var outgoing = entry.prompt
-        if shareFallbackContext, let session = entry.sessionID {
-            let root = SavedSession.workspace(entry.folder)
-            let previous = history.entries.filter {
-                $0.sessionID == session && $0.engine == entry.engine
-                    && SavedSession.workspace($0.folder) == root && !$0.response.isEmpty
-            }.prefix(3).reversed()
-            let context = previous.map {
-                "User: " + String($0.prompt.prefix(1500)) + "\nAssistant: " + String($0.response.prefix(2000))
-            }.joined(separator: "\n\n")
-            if !context.isEmpty {
-                outgoing = "Previous conversation (reference context):\n" + context
-                    + "\n\nCurrent request:\n" + outgoing
-            }
-        }
-        fallbackNotice = tr("Резервный запуск", "Fallback run") + " · " + entry.engine + " → " + replacement.provider.rawValue
-        currentPrompt = entry.prompt
-        pendingAutoRun = (outgoing, replacement, lastDispatchedMode)
-        agentEngine = replacement.provider
     }
 
     private func selectUnifiedModel(_ choice: UnifiedModel) {
@@ -1316,7 +1315,6 @@ struct Panel: View {
                 VStack(alignment: .leading, spacing: 18) {
                     fileChangesView
                     blockedVerificationView
-                    if let fallbackNotice { Text(fallbackNotice).font(.caption).foregroundStyle(.secondary) }
                     ForEach(chatTurns) { entry in
                         chatTurn(prompt: entry.prompt, thinking: entry.thinking, response: entry.response)
                     }
@@ -1741,7 +1739,7 @@ struct Panel: View {
                             } label: { Label(tr("Запустить ⌘↵", "Run ⌘↵"), systemImage: "play.fill") }
                                 .keyboardShortcut(.return, modifiers: .command)
                                 .buttonStyle(.borderedProminent)
-                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(!imageMode && automaticModel && localModel(for: editedPrompt ?? request) != nil)) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(!imageMode && automaticModel)) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                     if !isChatLayout {
@@ -1892,7 +1890,6 @@ struct Panel: View {
             }
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
             .onChange(of: runner.completedEntry) { if let entry = $0 {
-                tryFallback(after: entry)
                 history.insert(entry)
                 if entry.sessionID != nil && pendingAutoRun == nil { currentPrompt = "" }
             } }

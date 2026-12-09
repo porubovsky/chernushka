@@ -102,22 +102,75 @@ sealed partial class WorkspaceWindow
         : coding ? ["Codex", "Claude Code", "Antigravity", "DeepSeek", "OpenRouter"]
         : ["Antigravity", "Claude Code", "Codex", "DeepSeek", "OpenRouter"];
 
+    internal enum TaskClass { Simple, Working, Complex, Unclear }
+    internal static TaskClass ClassifyTask(string text, int historyBytes = 0)
+    {
+        var normalized = text.Trim().ToLowerInvariant();
+        if (normalized.Length == 0 || historyBytes == 0 &&
+            (normalized is "почини" or "исправь" or "fix it" or "сделай как раньше")) return TaskClass.Unclear;
+        var words = Regex.Matches(normalized, @"\p{L}+").Select(match => match.Value).ToArray();
+        string[] complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files"];
+        if (complex.Any(normalized.Contains) || Encoding.UTF8.GetByteCount(normalized) + historyBytes > 8000) return TaskClass.Complex;
+        string[] work = ["файл", "папк", "проект", "зависимост", "поиск", "источник", "file", "folder", "project", "search", "debug", "отлад", "исправ"];
+        if (work.Any(prefix => words.Any(word => word.StartsWith(prefix, StringComparison.Ordinal))) ||
+            normalized.Contains("```") || Encoding.UTF8.GetByteCount(normalized) + historyBytes > 1600) return TaskClass.Working;
+        return TaskClass.Simple;
+    }
+
+    private static int? Quality(ModelChoice choice) => (choice.Provider.Name, choice.Id.ToLowerInvariant()) switch
+    {
+        ("Antigravity", "gemini 3.8 flash" or "gemini-3.8-flash" or "gemini-3.8-flash-low") or
+        ("DeepSeek", "deepseek-flash") or ("Codex", "gpt-5.4-mini") or ("Claude Code", "haiku") or
+        ("OpenRouter", "~anthropic/claude-haiku-latest") => 0,
+        ("Claude Code", "sonnet") or ("Codex", "gpt-5.4") or ("OpenRouter", "~anthropic/claude-sonnet-latest") => 1,
+        ("Claude Code", "opus") or ("DeepSeek", "deepseek-v4-pro") or ("OpenRouter", "~anthropic/claude-opus-latest") => 2,
+        _ => null
+    };
+
     private ModelChoice? AutomaticModel(string prompt)
     {
-        bool coding = profile.SelectedIndex == 1 || Regex.IsMatch(prompt,
-            @"\b(код|рефактор|отлад|реализ|скрипт|тест|приложен|code|refactor|debug|implement|script|test|app)",
-            RegexOptions.IgnoreCase);
-        bool easy = PrefersEconomy(prompt, coding);
-        var choices = AvailableModels().Where(option => option.Id.Length > 0).ToArray();
-        if (easy && choices.FirstOrDefault(option => option.Provider.Router && option.Id.EndsWith(":free", StringComparison.Ordinal)) is { } free)
-            return free;
-        var preferred = choices.Where(option => easy ? Economy(option) : !Economy(option)).ToArray();
-        foreach (var candidates in new[] { preferred, choices })
-            foreach (var name in RoutingOrder(easy, coding))
-                if (candidates.FirstOrDefault(option => option.Provider.Name == name) is { } match)
-                    return match.Provider.Gemini && match.Provider.Models.Contains(match.Id)
-                        ? match with { Id = match.Id + "-low" } : match;
-        return null;
+        int historyBytes = context.TryGetValue(chatId, out var historyTurns)
+            ? historyTurns.TakeLast(5).Sum(turn => Encoding.UTF8.GetByteCount(turn.Question) + Encoding.UTF8.GetByteCount(turn.Answer))
+            : 0;
+        var kind = ClassifyTask(prompt, historyBytes);
+        if (kind == TaskClass.Unclear) return null;
+        var match = AvailableModels().Select(option => (Option: option, Quality: Quality(option)))
+            .Where(candidate => candidate.Quality is not null &&
+                (kind != TaskClass.Complex || candidate.Quality > 0))
+            .OrderBy(candidate => candidate.Quality)
+            .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
+            .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
+            .FirstOrDefault().Option;
+        return match is { Provider.Gemini: true } && match.Provider.Models.Contains(match.Id)
+            ? match with { Id = match.Id + "-low" } : match;
+    }
+
+    private bool confirmingEconomyRun;
+
+    private async Task<bool?> ConfirmEconomyRun(Engine provider, string modelId, bool canShare)
+    {
+        confirmingEconomyRun = true;
+        var dialog = Dialog(T("Авто · С экономией", "Auto · Economy"), 475);
+        var start = new Button { Content = canShare ? T("Только запрос", "Current request only") : T("Продолжить один раз", "Continue once") };
+        start.Click += (_, _) => dialog.Close(false);
+        var cancel = new Button { Content = T("Отмена", "Cancel") };
+        cancel.Click += (_, _) => dialog.Close();
+        var actions = Row(start, cancel);
+        if (canShare)
+        {
+            var share = new Button { Content = T("Один раз с контекстом", "Continue once with context") };
+            share.Click += (_, _) => dialog.Close(true);
+            actions.Children.Insert(1, share);
+        }
+        dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 9,
+            Children = { Heading(provider.Name + " · " + modelId),
+                new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Text =
+                    T("Цена неизвестна. CLI не гарантирует максимальную сумму списания за задачу.",
+                      "Price unknown. The CLI cannot guarantee a maximum charge for this task.") +
+                    (canShare ? "\n" + T("Можно приложить до пяти последних пар реплик.", "You can attach up to five recent exchanges.") : ""),
+                }, actions } };
+        try { return await dialog.ShowDialog<bool?>(this); }
+        finally { confirmingEconomyRun = false; }
     }
 
     private void SelectModel(ModelChoice choice)
@@ -227,8 +280,8 @@ sealed partial class WorkspaceWindow
         var panel = new StackPanel { Margin = new Thickness(18), Spacing = 8 };
         panel.Children.Add(new TextBlock
         {
-            Text = T("В режиме «Авто» можно повторить запрос у другого провайдера при ошибке подключения.",
-                "Auto can retry a request with another provider after a connection failure."),
+            Text = T("Автоматический резерв выключен для CLI без гарантированного потолка расходов.",
+                "Automatic fallback is disabled for CLI connections without a guaranteed spending cap."),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap
         });
         var enabled = (settings.FallbackProviders ?? []).ToHashSet(StringComparer.Ordinal);
@@ -265,8 +318,4 @@ sealed partial class WorkspaceWindow
         RequestedThemeVariant = RequestedThemeVariant, WindowStartupLocation = WindowStartupLocation.CenterOwner
     };
 
-    private static bool FailedToConnect(AgentResult reply) =>
-        !reply.Success && string.IsNullOrWhiteSpace(reply.Answer) &&
-        Regex.IsMatch(reply.Diagnostics, @"\b(401|403|429|502|503|504)\b|rate.limit|quota|connection refused|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|network error",
-            RegexOptions.IgnoreCase);
 }

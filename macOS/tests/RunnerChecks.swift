@@ -11,6 +11,17 @@ struct RunnerChecks {
         precondition(LocalRouting.providerOrder(economy: true, coding: false).first == .gemini)
         precondition(LocalRouting.providerOrder(economy: false, coding: true).first == .codex)
         precondition(LocalRouting.isCoding("Исправь тест в скрипте"))
+        struct RoutingFixture: Decodable {
+            let prompt: String
+            let historyBytes: Int
+            let classification: String
+        }
+        let fixtureData = try Data(contentsOf: URL(fileURLWithPath: "tests/auto-routing.json"))
+        for item in try JSONDecoder().decode([RoutingFixture].self, from: fixtureData) {
+            let actual = LocalRouting.classify(item.prompt, historyCharacters: item.historyBytes)
+            precondition(String(describing: actual) == item.classification)
+        }
+        print("PASS shared economy-routing fixtures")
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent("porubot-tests-\(UUID().uuidString)")
         try files.createDirectory(at: folder, withIntermediateDirectories: false)

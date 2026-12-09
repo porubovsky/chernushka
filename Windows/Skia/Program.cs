@@ -792,13 +792,21 @@ sealed partial class WorkspaceWindow : Window
 
     private async Task Run(string? previous = null)
     {
-        if (running is not null) return;
+        if (running is not null || confirmingEconomyRun) return;
         var text = previous ?? promptOverride ?? Outgoing();
         if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
         { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
-        if (!image && !scopedRetry && settings.AutomaticModel && previous is null &&
-            AutomaticModel((promptOverride ?? request.Text ?? text) + "\n" + scope.Text) is { } automaticChoice)
+        if (!image && !scopedRetry && settings.AutomaticModel && previous is null)
+        {
+            var automaticChoice = AutomaticModel(text + "\n" + scope.Text);
+            if (automaticChoice is null)
+            {
+                status.Text = T("Авто · уточните задачу или подключите подходящую модель.",
+                    "Auto · clarify the task or connect a suitable model.");
+                return;
+            }
             SelectModel(automaticChoice);
+        }
         if (!UsesAccount && string.IsNullOrWhiteSpace(key.Text))
         { status.Text = T("Добавьте API-ключ в настройках", "Add an API key in settings"); return; }
 
@@ -817,7 +825,17 @@ sealed partial class WorkspaceWindow : Window
         var resume = !image && hasRoute && previousRoute.Provider == selected.Name &&
             (previousRoute.Model.Length == 0 || previousRoute.Model == modelName) ? previousRoute.Session : null;
         var payload = text;
-        if (!image && resume is null && context.TryGetValue(source, out var historyTurns) && historyTurns.Count > 0)
+        bool crossProvider = hasRoute && previousRoute.Provider != selected.Name;
+        bool attachCrossProvider = false;
+        if (!image && settings.AutomaticModel && !scopedRetry)
+        {
+            var consent = await ConfirmEconomyRun(selected, modelName, crossProvider &&
+                context.TryGetValue(source, out var availableHistory) && availableHistory.Count > 0);
+            if (consent is null) return;
+            attachCrossProvider = consent == true;
+        }
+        if (!image && (!crossProvider || attachCrossProvider) && resume is null &&
+            context.TryGetValue(source, out var historyTurns) && historyTurns.Count > 0)
         {
             string Clip(string value) => value.Length <= 2000 ? value : value[..2000] + "…";
             var excerpt = string.Join("\n\n", historyTurns.TakeLast(5)
@@ -893,37 +911,8 @@ sealed partial class WorkspaceWindow : Window
                 var output = await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
                 cancellation.Token.ThrowIfCancellationRequested();
                 var reply = Agent.Parse(selected, output, secret);
-                var editSecret = secret;
-                if (!scopedRetry && settings.AutomaticModel && FailedToConnect(reply) &&
-                    !System.Text.RegularExpressions.Regex.IsMatch(output.Stdout,
-                        "tool_use|tool_name|command_execution|file_change|function_call", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                {
-                    var fallback = AvailableModels().FirstOrDefault(option => option.Provider != selected && Economy(option) &&
-                        (settings.FallbackProviders ?? []).Contains(option.Provider.Name));
-                    if (fallback is not null && Credential(fallback.Provider) is { } fallbackKey)
-                    {
-                        var fallbackNote = T("Резервный запуск", "Fallback run") + $" · {selected.Name} → {fallback.Provider.Name}";
-                        progress.Text = fallbackNote;
-                        var fallbackAccess = settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = false };
-                        var replacement = requestData with { Engine = fallback.Provider, Key = fallbackKey, Account = fallbackKey.Length == 0,
-                            Model = fallback.Id, Effort = "", SessionId = null, Access = fallbackAccess,
-                            Prompt = settings.ShareFallbackContext ? payload : text };
-                        output = await Agent.Run(replacement, phase => ((IProgress<string>)reports).Report(fallbackNote + " · " + phase), cancellation.Token);
-                        cancellation.Token.ThrowIfCancellationRequested();
-                        reply = Agent.Parse(fallback.Provider, output, fallbackKey);
-                        editSecret = fallbackKey;
-                        if (reply.Success)
-                        {
-                            SelectModel(fallback);
-                            selected = fallback.Provider;
-                            modelName = fallback.Id;
-                            resume = null;
-                            agentHeading.Text = $"{selected.Name} · {modelName}";
-                        }
-                    }
-                }
                 succeeded = reply.Success;
-                var edits = ReadEdits(output.Stdout, requestData.Folder, editSecret);
+                var edits = ReadEdits(output.Stdout, requestData.Folder, secret);
                 appliedEdit = edits.Any(edit => !edit.IsCommand && edit.State == "applied");
                 blockedCommand = edits.Any(edit => edit.IsCommand && edit.State == "rejected");
                 rejectedEdit = edits.Any(edit => !edit.IsCommand && edit.State == "rejected");

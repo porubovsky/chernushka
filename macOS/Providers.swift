@@ -23,6 +23,36 @@ func reasoningEffortLabel(_ value: String) -> String {
 }
 
 enum LocalRouting {
+    enum TaskClass { case simple, working, complex, unclear }
+    enum Quality: Int { case economical, standard, premium }
+
+    static func classify(_ text: String, historyCharacters: Int = 0) -> TaskClass {
+        let normalized = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized.isEmpty || ["почини", "исправь", "fix it", "сделай как раньше"].contains(normalized) && historyCharacters == 0 {
+            return .unclear
+        }
+        let words = normalized.split { !$0.isLetter }.map(String.init)
+        let complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files"]
+        if complex.contains(where: { normalized.contains($0) }) || normalized.utf8.count + historyCharacters > 8_000 {
+            return .complex
+        }
+        let work = ["файл", "папк", "проект", "зависимост", "поиск", "источник", "file", "folder", "project", "search", "debug", "отлад", "исправ"]
+        if work.contains(where: { term in words.contains(where: { $0.hasPrefix(term) }) }) ||
+            normalized.contains("```") || normalized.utf8.count + historyCharacters > 1_600 { return .working }
+        return .simple
+    }
+
+    static func quality(provider: Engine, id: String) -> Quality? {
+        switch (provider, id.lowercased()) {
+        case (.gemini, "gemini 3.8 flash"), (.gemini, "gemini-3.8-flash"), (.gemini, "gemini-3.8-flash-low"),
+             (.deepseek, "deepseek-flash"), (.codex, "gpt-5.4-mini"), (.claude, "haiku"),
+             (.router, "~anthropic/claude-haiku-latest"): return .economical
+        case (.claude, "sonnet"), (.codex, "gpt-5.4"), (.router, "~anthropic/claude-sonnet-latest"): return .standard
+        case (.claude, "opus"), (.deepseek, "deepseek-v4-pro"), (.router, "~anthropic/claude-opus-latest"): return .premium
+        default: return nil
+        }
+    }
+
     static func providerOrder(economy: Bool, coding: Bool) -> [Engine] {
         if economy { return [.gemini, .deepseek, .codex, .claude, .router] }
         if coding { return [.codex, .claude, .gemini, .deepseek, .router] }
