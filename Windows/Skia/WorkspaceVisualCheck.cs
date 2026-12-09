@@ -28,6 +28,11 @@ sealed partial class WorkspaceWindow
             BlockedCommandLabel("python3 -m pytest") != L10n.T("Проверка не выполнена", "Verification did not run"))
             throw new InvalidOperationException("Command denials were mislabeled.");
 
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC");
+        ImageGeneration.Validate(png, "png");
+        MustRejectImage(png, "jpg");
+        MustRejectImage("invalid-image"u8.ToArray(), "png");
+
         var labels = new[] { 0, 1, 2, 5, 11, 21, 22 }.Select(LineCountLabel);
         string[] expected = L10n.IsEnglish
             ? ["0 lines", "1 line", "2 lines", "5 lines", "11 lines", "21 lines", "22 lines"]
@@ -44,6 +49,13 @@ sealed partial class WorkspaceWindow
         await Capture("ide-light-orange", "light", "orange", true, "", 850);
         await Capture("ide-light-gray", "light", "gray", true, "", 850);
         await Capture("ide-dark-indigo", "dark", "indigo", true, "", 850);
+
+        static void MustRejectImage(byte[] bytes, string extension)
+        {
+            try { ImageGeneration.Validate(bytes, extension); }
+            catch (InvalidOperationException) { return; }
+            throw new InvalidOperationException("Invalid or mislabeled image was accepted.");
+        }
 
         async Task Capture(string name, string theme, string accent, bool chatView, string panel, int width)
         {

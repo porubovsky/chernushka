@@ -303,6 +303,7 @@ struct Panel: View {
     }
     @AppStorage("googleImageModel") private var googleImageModel = "gemini-nano-banana-3"
     @AppStorage("customGoogleImageModel") private var customGoogleImageModel = ""
+    @State private var googleCatalogMessage: String?
     @State private var discoveredGoogleImages: [ImageGeneration.GoogleModel] = []
     private let googleImageModels: [ImageGeneration] = [.google, .google21, .google2]
 
@@ -312,8 +313,15 @@ struct Panel: View {
 
     private func refreshGoogleImageCatalog() async {
         guard imageMode && engine == .gemini && !googleImageKey.isEmpty else { return }
-        if let models = try? await ImageGeneration.googleCatalog(key: googleImageKey), !Task.isCancelled {
+        do {
+            let models = try await ImageGeneration.googleCatalog(key: googleImageKey)
+            guard !Task.isCancelled else { return }
             discoveredGoogleImages = models
+            googleCatalogMessage = models.isEmpty ? tr("В каталоге Google пока нет моделей изображений.", "Google returned no image models.") : nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            googleCatalogMessage = (error as? ImageGeneration.Failure)?.errorDescription ??
+                tr("Не удалось прочитать каталог Google. Повторите позже.", "Could not read the Google catalog. Retry later.")
         }
     }
 
@@ -728,6 +736,7 @@ struct Panel: View {
         }
     }
 
+    @Environment(\.colorScheme) private var systemColorScheme
     @AppStorage("workspaceAppearance") private var workspaceAppearance = "system"
     @AppStorage("workspaceAccent") private var workspaceAccent = "blue"
     private var accent: Color {
@@ -1382,13 +1391,14 @@ struct Panel: View {
                 Picker(tr("Вид", "View"), selection: $ideMode) {
                     Text(tr("Обычный", "Classic")).tag(false)
                     Text("IDE").tag(true)
-                }.pickerStyle(.segmented).fixedSize().disabled(editorDirty)
+                }.pickerStyle(.segmented).tint(.primary).fixedSize().disabled(editorDirty)
                 appearanceMenu
                 Picker(tr("Язык", "Language"), selection: $interfaceLanguage) {
                     Text("Русский").tag("ru")
                     Text("English").tag("en")
                 }
                 .labelsHidden()
+                .pickerStyle(.menu).tint(.primary)
                 .fixedSize()
                 .accessibilityLabel(tr("Язык", "Language"))
                 .onChange(of: interfaceLanguage) {
@@ -1480,7 +1490,7 @@ struct Panel: View {
                                 } else {
                                     ForEach(Engine.allCases, id: \.self) { Text($0.rawValue) }
                                 }
-                            }
+                            }.pickerStyle(.menu).tint(.primary)
                             Button { showConnectionSettings = true } label: {
                                 Label(tr("Настройки подключения…", "Connection settings…"), systemImage: "gearshape")
                             }
@@ -1562,7 +1572,7 @@ struct Panel: View {
                         Picker(tr("Режим", "Mode"), selection: $imageMode) {
                             Text(tr("Агент", "Agent")).tag(false)
                             Text(tr("Картинка", "Image")).tag(true)
-                        }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working)
+                        }.pickerStyle(.segmented).labelsHidden().tint(.primary).disabled(editorDirty || runner.working)
                         if ideMode && !imageMode {
                             Button { showProjectEditor = false; showIDEProjects.toggle() } label: { Image(systemName: "sidebar.left") }
                                 .accessibilityLabel(tr("Проекты и переписки", "Projects and conversations")).disabled(editorDirty)
@@ -1618,14 +1628,21 @@ struct Panel: View {
                             ForEach(googleImageModels, id: \.model) { item in Text(item.name).tag(item.model) }
                             ForEach(discoveredGoogleImages.filter { item in
                                 !googleImageModels.contains { $0.model == item.id }
-                            }, id: \.id) { item in Text(item.displayName ?? item.id).tag(item.id) }
+                            }, id: \.id) { item in Text(item.label).tag(item.id) }
                             if googleImageModel != "custom",
                                !googleImageModels.contains(where: { $0.model == googleImageModel }),
                                !discoveredGoogleImages.contains(where: { $0.id == googleImageModel }) {
                                 Text(googleImageModel).tag(googleImageModel)
                             }
                             Text(tr("Свой ID модели…", "Custom model ID…")).tag("custom")
-                        }.disabled(runner.working)
+                        }.tint(.primary).disabled(runner.working)
+                        Text(tr("ID модели: ", "Model ID: ") + (imageProvider?.model ?? "—"))
+                            .font(.caption).textSelection(.enabled)
+                        if let googleCatalogMessage {
+                            Text(googleCatalogMessage).font(.caption)
+                            Button(tr("Обновить каталог", "Refresh catalog")) { Task { await refreshGoogleImageCatalog() } }
+                                .disabled(runner.working)
+                        }
                         if googleImageModel == "custom" {
                             TextField(tr("ID модели Gemini API", "Gemini API model ID"), text: $customGoogleImageModel)
                                 .textFieldStyle(.roundedBorder).disabled(runner.working)
@@ -1805,6 +1822,7 @@ struct Panel: View {
 
     var body: some View {
         workspace
+            .environment(\.colorScheme, workspaceAppearance == "dark" ? .dark : workspaceAppearance == "light" ? .light : systemColorScheme)
             .preferredColorScheme(workspaceAppearance == "dark" ? .dark : workspaceAppearance == "light" ? .light : nil)
             .task(id: isChatLayout ? "\(folder)|\(codexExecutable ?? "")" : "") {
                 if isChatLayout { await loadImportedConversations() }

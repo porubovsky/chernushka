@@ -15,6 +15,8 @@ sealed partial class WorkspaceWindow
     private readonly SolidColorBrush activeText = new();
     private readonly SolidColorBrush buttonBackground = new();
     private readonly SolidColorBrush hintText = new();
+    private readonly SolidColorBrush selectorText = new();
+    private readonly SolidColorBrush selectorBackground = new();
 
     private void InstallWorkspaceStyles()
     {
@@ -36,6 +38,15 @@ sealed partial class WorkspaceWindow
         Styles.Add(new Style(selector => selector.OfType<TextBox>().Template().OfType<TextBlock>().Name("PART_Watermark"))
         {
             Setters = { new Setter(TextBlock.ForegroundProperty, hintText), new Setter(TextBlock.OpacityProperty, 1d) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<ComboBox>())
+        {
+            Setters = { new Setter(ComboBox.ForegroundProperty, selectorText),
+                new Setter(ComboBox.BackgroundProperty, selectorBackground) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<ComboBox>().Template().OfType<TextBox>())
+        {
+            Setters = { new Setter(TextBox.ForegroundProperty, selectorText) }
         });
         Styles.Add(new Style(selector => selector.OfType<ToggleSwitch>())
         {
@@ -79,6 +90,8 @@ sealed partial class WorkspaceWindow
         activeBackground.Color = accent;
         activeText.Color = Color.Parse(dark ? "#141922" : "#FFFFFF");
         buttonBackground.Color = Color.Parse(dark ? "#3A404D" : "#E3E9F1");
+        selectorText.Color = Color.Parse(dark ? "#EEF2F7" : "#202835");
+        selectorBackground.Color = Color.Parse(dark ? "#292E37" : "#F5F7FA");
         hintText.Color = Color.Parse(dark ? "#A4AEBD" : "#536278");
         Resources["TextControlPlaceholderForeground"] = hintText;
         cardBackground.Color = Color.FromArgb(dark ? (byte)31 : (byte)16, accent.R, accent.G, accent.B);

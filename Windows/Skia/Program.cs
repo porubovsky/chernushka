@@ -98,6 +98,8 @@ sealed partial class WorkspaceWindow : Window
         ("Nano Banana 2", "gemini-3.1-flash-image")
     ];
     private (string Name, string Id)[] discoveredImageModels = [];
+    private readonly TextBlock selectedImageId = new() { FontSize = 12 };
+    private readonly TextBlock imageCatalogStatus = new() { TextWrapping = TextWrapping.Wrap, IsVisible = false, FontSize = 12 };
     private string GoogleImageSelection => imageModels.Concat(discoveredImageModels).FirstOrDefault(item =>
         item.Name == googleImageModel.Text).Id ?? googleImageModel.Text?.Trim() ?? "";
     private readonly ComboBox model = new() { IsEditable = true };
@@ -206,6 +208,13 @@ sealed partial class WorkspaceWindow : Window
         googleImageModel.MinWidth = 220;
         googleImageModel.PlaceholderText = T("Модель или ID Gemini API", "Model or Gemini API ID");
         googleImageModel.IsVisible = false;
+        googleImageModel.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == ComboBox.TextProperty) UpdateGoogleImageModelId();
+        };
+        UpdateGoogleImageModelId();
+        var catalogPanel = new StackPanel { Spacing = 4, Children = { googleImageModel, selectedImageId, imageCatalogStatus,
+            Action(T("Обновить каталог", "Refresh catalog"), RefreshImageCatalog) } };
         var composition = new StackPanel { Spacing = 8 };
         var referenceRow = Row(Action(T("Добавить образец…", "Add reference…"), async () =>
         {
@@ -230,7 +239,7 @@ sealed partial class WorkspaceWindow : Window
             resetOverride, repeat, stop, send]);
         foreach (var action in runActions.Children) action.Margin = new Thickness(5, 2, 0, 2);
         activeOverride.IsVisible = false;
-        composition.Children.AddRange([Heading(T("Задача", "Task")), googleImageModel, request, scope, referenceRow, activeOverride, runActions]);
+        composition.Children.AddRange([Heading(T("Задача", "Task")), catalogPanel, request, scope, referenceRow, activeOverride, runActions]);
         composition.Children[^1].HorizontalAlignment = HorizontalAlignment.Right;
         scroll.Content = transcript;
         canvas.Children.AddRange([toolbar, scroll, composition]);
@@ -256,7 +265,8 @@ sealed partial class WorkspaceWindow : Window
             toolbar.Children[5].IsVisible = !image && ProfileKey.Length > 0;
             scope.IsVisible = !image && profile.SelectedIndex > 0;
             referenceRow.IsVisible = image;
-            googleImageModel.IsVisible = image && Engine.Gemini;
+            catalogPanel.IsVisible = googleImageModel.IsVisible = image && Engine.Gemini;
+            imageCatalogStatus.IsVisible = googleImageModel.IsVisible && !string.IsNullOrEmpty(imageCatalogStatus.Text);
             transcript.MaxWidth = ide && !image ? 940 : double.PositiveInfinity;
             Grid.SetRow(composition, ide && !image ? 2 : 1);
             Grid.SetRow(scroll, ide && !image ? 1 : 2);
@@ -384,7 +394,7 @@ sealed partial class WorkspaceWindow : Window
             if (args.Key == Avalonia.Input.Key.Enter && args.KeyModifiers == Avalonia.Input.KeyModifiers.Control)
             { args.Handled = true; _ = Run(); }
         };
-        provider.SelectionChanged += (_, _) => ChangeProvider();
+        provider.SelectionChanged += (_, _) => { ChangeProvider(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
         profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
         request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
         scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
@@ -508,6 +518,7 @@ sealed partial class WorkspaceWindow : Window
         if (lastEngine is { } previous) keys[previous] = key.Text ?? "";
         lastEngine = selected;
         googleImageModel.IsVisible = image && selected.Gemini;
+        imageCatalogStatus.IsVisible = googleImageModel.IsVisible && !string.IsNullOrEmpty(imageCatalogStatus.Text);
         model.ItemsSource = selected.Gemini && modelCatalog.Count > 0
             ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
         model.SelectedIndex = 0;
@@ -528,14 +539,23 @@ sealed partial class WorkspaceWindow : Window
         ShowConversation();
     }
 
+    private void UpdateGoogleImageModelId() => selectedImageId.Text =
+        T("ID модели: ", "Model ID: ") + (GoogleImageSelection.Length == 0 ? ImageGeneration.GoogleModel : GoogleImageSelection);
+
     private async Task RefreshImageCatalog()
     {
-        if (string.IsNullOrWhiteSpace(key.Text)) return;
+        if (running is not null) return;
+        if (string.IsNullOrWhiteSpace(key.Text))
+        {
+            ShowCatalogStatus(T("Добавьте API-ключ Google в настройках подключения.", "Add a Google API key in connection settings."));
+            return;
+        }
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         try
         {
             var models = await ImageGeneration.GoogleCatalog(key.Text.Trim(), timeout.Token);
-            if (!image || !Engine.Gemini || models.Count == 0 || running is not null) return;
+            if (!image || !Engine.Gemini || running is not null) return;
+            ShowCatalogStatus(models.Count == 0 ? T("В каталоге Google пока нет моделей изображений.", "Google returned no image models.") : "");
             var current = googleImageModel.Text;
             discoveredImageModels = models.Where(entry => !imageModels.Any(preset => preset.Id == entry.Id))
                 .DistinctBy(entry => entry.Id).Select(entry => (Name: $"{entry.Name} · {entry.Id}", entry.Id)).ToArray();
@@ -543,7 +563,17 @@ sealed partial class WorkspaceWindow : Window
             googleImageModel.Text = current;
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or
-            KeyNotFoundException or InvalidOperationException) { }
+            KeyNotFoundException or InvalidOperationException)
+        {
+            ShowCatalogStatus(error is ImageGeneration.CatalogFailure ? error.Message :
+                T("Не удалось загрузить каталог. Проверьте интернет и повторите.", "Could not load the catalog. Check your connection and retry."));
+        }
+    }
+
+    private void ShowCatalogStatus(string message)
+    {
+        imageCatalogStatus.Text = message;
+        imageCatalogStatus.IsVisible = googleImageModel.IsVisible && message.Length > 0;
     }
 
     private async Task LoadModels()
@@ -839,7 +869,7 @@ sealed partial class WorkspaceWindow : Window
             thoughts.IsVisible = true;
         });
         status.Text = T("Выполняю запрос…", "Working on the request…");
-        bool rejectedEdit = false;
+        bool rejectedEdit = false, appliedEdit = false, blockedCommand = false;
         bool succeeded = true;
         try
         {
@@ -892,6 +922,8 @@ sealed partial class WorkspaceWindow : Window
                 }
                 succeeded = reply.Success;
                 var edits = ReadEdits(output.Stdout, requestData.Folder, editSecret);
+                appliedEdit = edits.Any(edit => !edit.IsCommand && edit.State == "applied");
+                blockedCommand = edits.Any(edit => edit.IsCommand && edit.State == "rejected");
                 rejectedEdit = edits.Any(edit => !edit.IsCommand && edit.State == "rejected");
                 ShowBlockedCommands(editList, edits, text, requestData.Folder);
                 ShowEdits(editList, edits, text, requestData.Folder);
@@ -928,7 +960,9 @@ sealed partial class WorkspaceWindow : Window
                     RefreshHistory();
                 }
             }
-            if (!cancellation.IsCancellationRequested) status.Text = rejectedEdit ? T("Изменение не применено", "Change not applied") : succeeded ? T("Готово", "Done") : T("Запуск завершился с ошибкой", "Run failed");
+            if (!cancellation.IsCancellationRequested)
+                status.Text = appliedEdit && (rejectedEdit || blockedCommand) ? T("Выполнено частично", "Partially completed")
+                    : blockedCommand ? T("Задача заблокирована", "Task blocked") : rejectedEdit ? T("Изменение не применено", "Change not applied") : succeeded ? T("Готово", "Done") : T("Запуск завершился с ошибкой", "Run failed");
         }
         catch (OperationCanceledException) { status.Text = stopRequested ? T("Остановлено", "Stopped") : T("Время задачи истекло", "Task time limit reached"); }
         catch (Exception error) { status.Text = T("Ошибка", "Error"); message.Text = Redact(error.Message); }
@@ -936,7 +970,7 @@ sealed partial class WorkspaceWindow : Window
         {
             running = null;
             settings = settings with { RunLog = (settings.RunLog ?? []).Append(new LocalTurn(
-                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? "", image))
+                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? "", image, status.Text))
                 .TakeLast(120).ToArray() };
             Save();
             stopwatch.Stop();

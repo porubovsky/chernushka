@@ -13,6 +13,19 @@ struct RunnerChecks {
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: folder) }
 
+        let validPNG = folder.appendingPathComponent("valid.png")
+        try Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")!.write(to: validPNG)
+        let reference = try ImageGeneration.readReference(validPNG)
+        precondition(reference.mime == "image/png")
+        let mismatched = folder.appendingPathComponent("wrong.jpg")
+        try reference.bytes.write(to: mismatched)
+        let renamed = folder.appendingPathComponent("renamed.png")
+        try Data("invalid image".utf8).write(to: renamed)
+        precondition((try? ImageGeneration.readReference(mismatched)) == nil)
+        precondition((try? ImageGeneration.readReference(renamed)) == nil)
+        precondition((try? ImageGeneration.saveCodexImage(Data("invalid".utf8), in: folder)) == nil)
+        print("PASS image decoding and declared-format validation")
+
         func fixture(_ name: String, _ script: String) throws -> String {
             let file = folder.appendingPathComponent(name)
             try Data(("#!/bin/sh\n" + script).utf8).write(to: file)

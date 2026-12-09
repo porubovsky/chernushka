@@ -55,7 +55,7 @@ sealed partial class WorkspaceWindow
             var old = settings.RunLog ?? [];
             int index = old.Length - 1 - list.SelectedIndex;
             open.IsEnabled = remove.IsEnabled = list.SelectedIndex >= 0;
-            detail.Text = index >= 0 && index < old.Length ? old[index].Question + "\n\n" + old[index].Answer : "";
+            detail.Text = index >= 0 && index < old.Length ? string.Join("\n\n", new[] { old[index].Status, old[index].Question, old[index].Answer }.Where(value => !string.IsNullOrEmpty(value))) : "";
         };
         dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 8,
             Children = { state, list, new ScrollViewer { Content = detail, MaxHeight = 210 },

@@ -748,8 +748,16 @@ final class Runner: ObservableObject {
                             self.status = code == 0 && valid ? tr("Завершено", "Done") : tr("CLI завершился без успешного результата (код \(code)).", "CLI exited without a successful result (code \(code)).")
                         }
                     }
-                    if self.stopMessage == nil, confirmedEdits.contains(where: { $0.state == .rejected }) {
-                        self.status = tr("Изменение не применено", "Change not applied")
+                    if self.stopMessage == nil {
+                        let applied = confirmedEdits.contains { $0.state == .applied }
+                        let rejected = confirmedEdits.contains { $0.state == .rejected }
+                        if applied && (rejected || !blockedVerification.isEmpty) {
+                            self.status = tr("Выполнено частично", "Partially completed")
+                        } else if !blockedVerification.isEmpty {
+                            self.status = tr("Задача заблокирована", "Task blocked")
+                        } else if rejected {
+                            self.status = tr("Изменение не применено", "Change not applied")
+                        }
                     }
                     self.recordActivity(self.status, since: start)
                     if let prompt, let directory = task.currentDirectoryURL {
