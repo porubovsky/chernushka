@@ -80,4 +80,13 @@ Compress-Archive -Path 'artifacts/windows-x64/*' -DestinationPath 'artifacts/Che
 
 GitHub Actions собирает оба архива при обновлении [ветки `main`](https://github.com/porubovsky/chernushka/actions/workflows/windows-preview.yml?query=branch%3Amain).
 
+**Стабильный релиз.** Поставьте тег на нужный коммит в `main` и отправьте его на GitHub. Пример для версии 3.5.3:
+
+```bash
+git tag -a v3.5.3 -m "Chernushka 3.5.3"
+git push origin v3.5.3
+```
+
+GitHub Actions подставит версию из тега в обе сборки и опубликует стабильный релиз с ZIP, DMG и `SHA256SUMS.txt` после успешных проверок.
+
 </details>

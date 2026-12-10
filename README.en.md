@@ -80,4 +80,13 @@ Compress-Archive -Path 'artifacts/windows-x64/*' -DestinationPath 'artifacts/Che
 
 GitHub Actions builds both archives on updates to [the `main` branch](https://github.com/porubovsky/chernushka/actions/workflows/windows-preview.yml?query=branch%3Amain).
 
+**Stable release.** Tag the intended commit on `main` and push the tag to GitHub. For example, for version 3.5.3:
+
+```bash
+git tag -a v3.5.3 -m "Chernushka 3.5.3"
+git push origin v3.5.3
+```
+
+GitHub Actions stamps both builds with the tag version and publishes a stable release with the ZIP, DMG, and `SHA256SUMS.txt` after verification passes.
+
 </details>

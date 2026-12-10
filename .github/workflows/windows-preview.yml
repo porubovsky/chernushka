@@ -1,7 +1,8 @@
 name: Chernushka builds
 on:
   push:
-    branches: [main, preview/windows-avalonia, preview/windows-parity, release/v3.5.0, release/windows-v3.5.2, release/v3.5.2]
+    branches: [main, preview/windows-avalonia, preview/windows-parity]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
 
 concurrency:
@@ -12,8 +13,25 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.tag.outputs.release }}
+    steps:
+      - id: tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a stable version tag such as v3.5.3"
+            exit 1
+          fi
+          echo "release=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
   build:
-    if: github.ref != 'refs/heads/release/v3.5.2'
+    needs: version
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.release }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +41,14 @@ jobs:
       - name: Build Windows x64
         shell: pwsh
         run: |
-          dotnet publish Windows/Skia/Chernushka.csproj -c Release -r win-x64 --self-contained -o publish
+          $versionArgs = @()
+          if ($env:RELEASE_VERSION) { $versionArgs += "-p:Version=$env:RELEASE_VERSION" }
+          dotnet publish Windows/Skia/Chernushka.csproj -c Release -r win-x64 --self-contained -o publish @versionArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RELEASE_VERSION) {
+            $version = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $PWD 'publish/Chernushka.dll')).Version.ToString()
+            if ($version -ne "${env:RELEASE_VERSION}.0") { throw "Unexpected assembly version $version" }
+          }
       - name: Verify the window opens
         shell: pwsh
         run: |
@@ -42,14 +66,12 @@ jobs:
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
-          $name = if ($env:GITHUB_REF_NAME -eq 'main') {
+          $name = if ($env:RELEASE_VERSION) {
+            "Chernushka-$env:RELEASE_VERSION-Windows-x64.zip"
+          } elseif ($env:GITHUB_REF_NAME -eq 'main') {
             'Chernushka-main-Windows-x64.zip'
           } elseif ($env:GITHUB_REF_NAME -eq 'preview/windows-parity') {
             'Chernushka-Windows-x64-parity-test.zip'
-          } elseif ($env:GITHUB_REF_NAME -eq 'release/v3.5.0') {
-            'Chernushka-3.5.0-Windows-x64.zip'
-          } elseif ($env:GITHUB_REF_NAME -eq 'release/windows-v3.5.2') {
-            'Chernushka-3.5.2-Windows-x64.zip'
           } else { 'Chernushka-3.4.0-preview.2-Windows-x64.zip' }
           Compress-Archive -Path publish/* -DestinationPath $name
       - name: Capture layout and theme checks
@@ -112,45 +134,11 @@ jobs:
           История на экране пополняется в текущем окне. Сохранённые сессии продолжаются через CLI. The visible transcript contains turns from the current window. Saved sessions resume through the CLI.
           NOTES
 
-  release-windows-352:
-    if: github.ref == 'refs/heads/release/windows-v3.5.2'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: Chernushka-Windows-x64
-      - name: Publish Chernushka 3.5.2 for Windows
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          tag=v3.5.2-windows
-          asset=Chernushka-3.5.2-Windows-x64.zip
-          unzip -tq "$asset"
-          unzip -p "$asset" Assets/Fonts/Manrope-OFL.txt | grep -q 'SIL OPEN FONT LICENSE'
-          sha256sum "$asset" > SHA256SUMS.txt
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$asset"
-            exit
-          fi
-          gh release create "$tag" "$asset" SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease \
-            --title 'Chernushka 3.5.2 · Windows x64' --notes-file - <<'NOTES'
-          ### Windows x64
-
-          Встроен шрифт Manrope с кириллицей. Обновлены начертания заголовков, кнопок и списка диалогов. «Авто» повышает уровень модели поэтапно, ставит Gemini 4 Neon выше Carbon по справочной цене и исключает Argon из подбора.
-
-          Распакуйте ZIP целиком и запустите `Chernushka.exe`. .NET уже в комплекте.
-
-          Manrope with Cyrillic support is bundled. Headings, controls and conversation labels use distinct weights. Auto routing escalates one tier at a time, ranks Gemini 4 Neon above Carbon by reference price, and excludes Argon.
-
-          Extract the entire ZIP and run `Chernushka.exe`. The .NET runtime is included.
-          NOTES
-
   macos:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/v3.5.0' || github.ref == 'refs/heads/release/v3.5.2'
+    needs: version
+    if: github.ref == 'refs/heads/main' || needs.version.outputs.release != ''
+    env:
+      PORUBOT_RELEASE_VERSION: ${{ needs.version.outputs.release }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -165,7 +153,10 @@ jobs:
         run: bash macOS/package.sh
       - name: Verify the packaged macOS app
         run: |
-          version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' macOS/Info.plist)"
+          version="$PORUBOT_RELEASE_VERSION"
+          if [[ -z "$version" ]]; then
+            version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' macOS/Info.plist)"
+          fi
           mount="$(mktemp -d)"
           hdiutil attach "Chernushka-$version-macOS-universal.dmg" -readonly -nobrowse -mountpoint "$mount"
           trap 'hdiutil detach "$mount"' EXIT
@@ -179,59 +170,41 @@ jobs:
           name: Chernushka-macOS-universal
           path: Chernushka-*-macOS-universal.dmg
 
-  release-350:
-    if: github.ref == 'refs/heads/release/v3.5.0'
-    needs: [build, macos]
+  publish-stable:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.version.outputs.release != ''
+    needs: [version, build, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_VERSION: ${{ needs.version.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: Chernushka-Windows-x64
       - uses: actions/download-artifact@v4
         with:
           name: Chernushka-macOS-universal
-      - name: Publish Chernushka 3.5
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify and publish both archives
+        shell: bash
         run: |
-          unzip -tq Chernushka-3.5.0-Windows-x64.zip
-          sha256sum Chernushka-3.5.0-Windows-x64.zip Chernushka-3.5.0-macOS-universal.dmg > SHA256SUMS.txt
-          if gh release view v3.5.0 --json isDraft --jq .isDraft | grep -Fxq false; then exit 0; fi
-          gh release create v3.5.0 --target "$GITHUB_SHA" --latest --title 'Chernushka 3.5.0' --notes-file .github/release-3.5.md \
-            Chernushka-3.5.0-Windows-x64.zip Chernushka-3.5.0-macOS-universal.dmg SHA256SUMS.txt
-
-  release-352:
-    if: github.ref == 'refs/heads/release/v3.5.2'
-    needs: macos
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: Chernushka-macOS-universal
-      - name: Publish stable Chernushka 3.5.2
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          tag=v3.5.2
-          zip=Chernushka-3.5.2-Windows-x64.zip
-          dmg=Chernushka-3.5.2-macOS-universal.dmg
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/$GH_REPO/releases/download/v3.5.2-windows/$zip" --output "$zip"
-          printf '%s  %s\n' 4fa4d7fdd002a5cb1d7d6fb14082dae44f3dcd11b33ddad4d638ed10b6001e52 "$zip" | sha256sum --check
+          tag="$GITHUB_REF_NAME"
+          zip="Chernushka-$RELEASE_VERSION-Windows-x64.zip"
+          dmg="Chernushka-$RELEASE_VERSION-macOS-universal.dmg"
           unzip -tq "$zip"
+          unzip -p "$zip" Assets/Fonts/Manrope-OFL.txt | grep 'SIL OPEN FONT LICENSE'
+          test -s "$dmg"
           sha256sum "$zip" "$dmg" > SHA256SUMS.txt
-          if gh release view "$tag" --json isDraft --jq .isDraft > is-draft; then
-            if grep -Fxq false is-draft; then exit 0; fi
-            gh release upload "$tag" "$zip" "$dmg" SHA256SUMS.txt --clobber
+
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              echo "Release $tag is already published"
+              exit 0
+            fi
           else
-            gh release create "$tag" "$zip" "$dmg" SHA256SUMS.txt --target "$GITHUB_SHA" --draft \
-              --title 'Chernushka 3.5.2' --notes-file .github/release-3.5.2.md
+            gh release create "$tag" --verify-tag --draft --title "Chernushka $RELEASE_VERSION" --generate-notes
           fi
-          gh release edit "$tag" --draft=false --latest
+          gh release upload "$tag" "$zip" "$dmg" SHA256SUMS.txt --clobber
+          gh release edit "$tag" --draft=false --prerelease=false

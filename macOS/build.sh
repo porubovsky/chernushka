@@ -7,6 +7,13 @@ destination="$(cd "$destination" && pwd)"
 app="$destination/Chernushka.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
+if [[ -n "${PORUBOT_RELEASE_VERSION:-}" ]]; then
+  if [[ ! "$PORUBOT_RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "Expected a release version such as 3.5.3" >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $PORUBOT_RELEASE_VERSION" "$app/Contents/Info.plist"
+fi
 cp "$here/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 architecture="${PORUBOT_ARCH:-$(uname -m)}"
 case "$architecture" in

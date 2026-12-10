@@ -2,7 +2,10 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$here/Info.plist")"
+version="${PORUBOT_RELEASE_VERSION:-}"
+if [[ -z "$version" ]]; then
+  version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$here/Info.plist")"
+fi
 output="${1:-Chernushka-$version-macOS-universal.dmg}"
 mkdir -p "$(dirname "$output")"
 
