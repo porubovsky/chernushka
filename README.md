@@ -62,14 +62,22 @@
 <details>
 <summary>Сборка и тесты</summary>
 
-На macOS установите Xcode Command Line Tools и запустите `bash macOS/build.sh`. Скрипт соберёт приложение для архитектуры вашего Mac. Команда `bash macOS/tests/run.sh` проверяет обработку вывода и остановку CLI без API-ключей.
+Выполняйте команды из корня репозитория.
 
-Для Windows используйте .NET 10 SDK.
+**macOS.** Установите Xcode Command Line Tools. Скрипт упакует универсальное приложение для Apple Silicon и Intel, подпишет его ad hoc и проверит DMG. Команда `bash macOS/tests/run.sh` запускает тесты CLI без API-ключей.
 
-```sh
-dotnet publish Windows/Desktop/PoruBot.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+```bash
+bash macOS/package.sh artifacts/Chernushka-macOS-universal.dmg
 ```
 
-Исходник иконки и скрипт упаковки находятся в `Artwork`.
+**Windows x64.** Установите .NET 10 SDK и выполните в PowerShell. ZIP включает среду .NET и шрифты. Для запуска распакуйте весь архив и откройте `Chernushka.exe`.
+
+```powershell
+dotnet publish Windows/Skia/Chernushka.csproj -c Release -r win-x64 --self-contained -o artifacts/windows-x64
+if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+Compress-Archive -Path 'artifacts/windows-x64/*' -DestinationPath 'artifacts/Chernushka-Windows-x64.zip' -Force
+```
+
+GitHub Actions собирает оба архива при обновлении [ветки `main`](https://github.com/porubovsky/chernushka/actions/workflows/windows-preview.yml?query=branch%3Amain).
 
 </details>

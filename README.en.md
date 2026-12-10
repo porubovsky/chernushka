@@ -62,14 +62,22 @@ On Windows, Claude Code and OpenRouter can work with files. To run shell command
 <details>
 <summary>Build and test</summary>
 
-On macOS, install Xcode Command Line Tools and run `bash macOS/build.sh`. It builds for your Mac's architecture. Run `bash macOS/tests/run.sh` to check CLI output and cancellation without API keys.
+Run these commands from the repository root.
 
-For Windows, use the .NET 10 SDK.
+**macOS.** Install Xcode Command Line Tools. The script packages a universal app for Apple Silicon and Intel, signs it ad hoc, and verifies the DMG. Run `bash macOS/tests/run.sh` to test CLI behavior without API keys.
 
-```sh
-dotnet publish Windows/Desktop/PoruBot.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+```bash
+bash macOS/package.sh artifacts/Chernushka-macOS-universal.dmg
 ```
 
-The source icon and packaging script are in `Artwork`.
+**Windows x64.** Install the .NET 10 SDK and run these commands in PowerShell. The ZIP includes the .NET runtime and fonts. Extract the entire archive and open `Chernushka.exe`.
+
+```powershell
+dotnet publish Windows/Skia/Chernushka.csproj -c Release -r win-x64 --self-contained -o artifacts/windows-x64
+if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+Compress-Archive -Path 'artifacts/windows-x64/*' -DestinationPath 'artifacts/Chernushka-Windows-x64.zip' -Force
+```
+
+GitHub Actions builds both archives on updates to [the `main` branch](https://github.com/porubovsky/chernushka/actions/workflows/windows-preview.yml?query=branch%3Amain).
 
 </details>

@@ -1,7 +1,7 @@
 name: Chernushka builds
 on:
   push:
-    branches: [preview/windows-avalonia, preview/windows-parity, release/v3.5.0, release/windows-v3.5.2, release/v3.5.2]
+    branches: [main, preview/windows-avalonia, preview/windows-parity, release/v3.5.0, release/windows-v3.5.2, release/v3.5.2]
   workflow_dispatch:
 
 concurrency:
@@ -42,7 +42,9 @@ jobs:
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
-          $name = if ($env:GITHUB_REF_NAME -eq 'preview/windows-parity') {
+          $name = if ($env:GITHUB_REF_NAME -eq 'main') {
+            'Chernushka-main-Windows-x64.zip'
+          } elseif ($env:GITHUB_REF_NAME -eq 'preview/windows-parity') {
             'Chernushka-Windows-x64-parity-test.zip'
           } elseif ($env:GITHUB_REF_NAME -eq 'release/v3.5.0') {
             'Chernushka-3.5.0-Windows-x64.zip'
@@ -148,10 +150,8 @@ jobs:
           NOTES
 
   macos:
-    if: github.ref == 'refs/heads/release/v3.5.0' || github.ref == 'refs/heads/release/v3.5.2'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/v3.5.0' || github.ref == 'refs/heads/release/v3.5.2'
     runs-on: macos-15
-    env:
-      RELEASE_VERSION: ${{ github.ref == 'refs/heads/release/v3.5.2' && '3.5.2' || '3.5.0' }}
     steps:
       - uses: actions/checkout@v4
       - name: Test agent runner
@@ -162,35 +162,22 @@ jobs:
             macOS/tests/RunnerChecks.swift -o runner-checks
           ./runner-checks
       - name: Build universal macOS DMG
-        run: |
-          PORUBOT_ARCH=arm64 bash macOS/build.sh output-arm64
-          PORUBOT_ARCH=x86_64 bash macOS/build.sh output-x64
-          mkdir -p package
-          ditto output-arm64/Chernushka.app package/Chernushka.app
-          lipo -create output-arm64/Chernushka.app/Contents/MacOS/Chernushka \
-            output-x64/Chernushka.app/Contents/MacOS/Chernushka -output package/Chernushka.app/Contents/MacOS/Chernushka
-          lipo package/Chernushka.app/Contents/MacOS/Chernushka -verify_arch arm64 x86_64
-          codesign --force --sign - package/Chernushka.app
-          codesign --verify --strict package/Chernushka.app
-          ln -s /Applications package/Applications
-          dmg="Chernushka-$RELEASE_VERSION-macOS-universal.dmg"
-          hdiutil create -volname Chernushka -srcfolder package -format UDZO "$dmg"
-          hdiutil verify "$dmg"
+        run: bash macOS/package.sh
       - name: Verify the packaged macOS app
-        if: github.ref == 'refs/heads/release/v3.5.2'
         run: |
+          version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' macOS/Info.plist)"
           mount="$(mktemp -d)"
-          hdiutil attach "Chernushka-$RELEASE_VERSION-macOS-universal.dmg" -readonly -nobrowse -mountpoint "$mount"
+          hdiutil attach "Chernushka-$version-macOS-universal.dmg" -readonly -nobrowse -mountpoint "$mount"
           trap 'hdiutil detach "$mount"' EXIT
           app="$mount/Chernushka.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$RELEASE_VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
           test "$(readlink "$mount/Applications")" = /Applications
           lipo "$app/Contents/MacOS/Chernushka" -verify_arch arm64 x86_64
           codesign --verify --strict "$app"
       - uses: actions/upload-artifact@v4
         with:
           name: Chernushka-macOS-universal
-          path: Chernushka-${{ env.RELEASE_VERSION }}-macOS-universal.dmg
+          path: Chernushka-*-macOS-universal.dmg
 
   release-350:
     if: github.ref == 'refs/heads/release/v3.5.0'
