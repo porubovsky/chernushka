@@ -282,15 +282,47 @@ sealed partial class WorkspaceWindow
         (string.Join(' ', Words(text)) is "привет" or "привет как дела" or "здравствуй" or "здравствуйте" or "добрый день"
             or "hi" or "hello" or "hey" or "hi how are you" or "hello how are you" or "hey how are you");
 
-    private static int? Quality(ModelChoice choice) => (choice.Provider.Name, choice.Id.ToLowerInvariant()) switch
+    private int? Quality(ModelChoice choice)
     {
-        ("Antigravity", "gemini 3.8 flash" or "gemini-3.8-flash" or "gemini-3.8-flash-low" or "gemini 3.8 flash (low)") or
-        ("DeepSeek", "deepseek-flash") or ("Codex", "gpt-5.4-mini") or ("Claude Code", "haiku" or "claude-haiku-5-5") or
-        ("OpenRouter", "~anthropic/claude-haiku-latest" or "openai/gpt-5.4-mini" or "anthropic/claude-haiku-4.5") => 0,
-        ("Claude Code", "sonnet" or "claude-sonnet-5-5") or ("Codex", "gpt-5.4") or ("OpenRouter", "~anthropic/claude-sonnet-latest" or "openai/gpt-5.4" or "anthropic/claude-sonnet-4.6") => 1,
-        ("Claude Code", "opus" or "claude-opus-5-5") or ("DeepSeek", "deepseek-v4-pro") or ("OpenRouter", "~anthropic/claude-opus-latest" or "anthropic/claude-opus-4.6") => 2,
-        _ => null
-    };
+        var label = choice.Provider.Gemini && choice.Label == choice.Id
+            ? modelCatalog.FirstOrDefault(entry => entry.Value == choice.Id).Key.Item1 ?? choice.Label
+            : choice.Label;
+        return ModelQuality(choice.Provider.Name, choice.Id, label);
+    }
+
+    private static int? ModelQuality(string provider, string id, string label = "")
+    {
+        if (provider == "Antigravity")
+        {
+            foreach (var name in new[] { id, label })
+            {
+                var family = name.ToLowerInvariant().Split('·', 2)[0].Trim().Replace(' ', '-');
+                family = Regex.Replace(family, @"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$", "");
+                switch (family)
+                {
+                    case "gemini-3.6-flash" or "gemini-3.7-flash" or "gemini-3.8-flash": return 0;
+                    case "gemini-4-hydrogen" or "gemini-4-argon": return 1;
+                    case "gemini-4-neon" or "gemini-4-carbon" or "gemini-3.1-pro": return 2;
+                }
+            }
+        }
+        if (provider is "Claude Code" or "OpenRouter" or "Antigravity")
+        {
+            foreach (var name in new[] { id, label })
+            {
+                var selector = name.ToLowerInvariant().Replace(" (thinking)", "").Replace(' ', '-');
+                var line = Regex.Match(selector, @"^(?:~?anthropic/)?(?:claude-)?(haiku|sonnet|opus|fable|mythos)(?:-(?:latest|[0-9]+(?:[.-][0-9]+)*))?$");
+                if (line.Success) return line.Groups[1].Value switch { "haiku" => 0, "sonnet" => 1, _ => 2 };
+            }
+        }
+        return (provider, id.ToLowerInvariant()) switch
+        {
+            ("DeepSeek", "deepseek-flash") or ("Codex", "gpt-5.4-mini") or ("OpenRouter", "openai/gpt-5.4-mini") => 0,
+            ("Codex", "gpt-5.4") or ("OpenRouter", "openai/gpt-5.4") => 1,
+            ("DeepSeek", "deepseek-v4-pro") => 2,
+            _ => null
+        };
+    }
 
     private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality)
     {
@@ -304,6 +336,13 @@ sealed partial class WorkspaceWindow
             {
                 bool codexAccount = option.Provider.Codex && UsesCliAccount(option.Provider);
                 int? quality = codexAccount ? (option.Id.Length == 0 ? 1 : null) : Quality(option);
+                if (option.Provider.Gemini && quality is not null)
+                {
+                    var variant = modelCatalog.FirstOrDefault(entry => entry.Value == option.Id);
+                    if (variant.Key.Item2 is { Length: > 0 } &&
+                        option.Id != Agent.ResolveGeminiModel(variant.Key.Item1, quality == 0 ? "low" : "medium", modelCatalog))
+                        return (Option: option, Quality: (int?)null, Price: (double?)null);
+                }
                 var price = quality is null ? null : option.Price ?? RoutingPrice(option.Provider, option.Id);
                 if (quality is null)
                     Exclude(codexAccount ? "codex_account_uses_default" : $"{option.Provider.Name}:unclassified");
@@ -463,6 +502,30 @@ sealed partial class WorkspaceWindow
         if (automatic.IsChecked == true && routerCatalog.Length == 0 &&
             Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
             _ = RefreshOpenRouter();
+        if (automatic.IsChecked == true && modelCatalog.Count == 0)
+            _ = RefreshGeminiRoutingCatalog();
+    }
+
+    private bool refreshingGemini;
+
+    private async Task RefreshGeminiRoutingCatalog()
+    {
+        var gemini = Engine.All.First(engine => engine.Gemini);
+        if (refreshingGemini || gemini.Find() is null || Credential(gemini) is not { } secret) return;
+        refreshingGemini = true;
+        var account = UsesCliAccount(gemini);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        try
+        {
+            var request = new AgentRequest(gemini, secret, settings.Folder, "", "", false,
+                settings, "", true, new Dictionary<(string, string), string>(), null, account);
+            var output = await Agent.Run(request, _ => { }, deadline.Token);
+            if (output.Code == 0 && modelCatalog.Count == 0 && UsesCliAccount(gemini) == account && Credential(gemini) == secret)
+                foreach (var entry in Agent.ParseGeminiCatalog(output.Stdout))
+                    modelCatalog[(entry.Name, entry.Effort)] = entry.Id;
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception) { }
+        finally { refreshingGemini = false; }
     }
 
     private bool refreshingRouter;

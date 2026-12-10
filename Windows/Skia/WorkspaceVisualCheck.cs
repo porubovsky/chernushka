@@ -36,6 +36,19 @@ sealed partial class WorkspaceWindow
             Agent.ResolveGeminiModel(flash, "", new Dictionary<(string, string), string>()) != Agent.KnownFlashId ||
             Agent.ResolveGeminiModel("Gemini Test", "xhigh", geminiCatalog) != "Gemini Test (XHigh)")
             throw new InvalidOperationException("Antigravity model variants selected an unsupported level.");
+        var catalogClaude = Agent.ParseGeminiCatalog("custom-sonnet\tClaude Sonnet 5.5 (thinking)").Single();
+        if (ModelQuality("Antigravity", "gemini-4-neon-xhigh") != 2 ||
+            ModelQuality("Antigravity", "Gemini 4 Carbon (Medium)") != 2 ||
+            ModelQuality("Antigravity", "opaque-id", "Gemini 4 Hydrogen · high") != 1 ||
+            ModelQuality("Antigravity", "gemini-4-argon-low") != 1 ||
+            ModelQuality("Antigravity", "Gemini 3.7 Flash (High)") != 0 ||
+            ModelQuality("Antigravity", "gemini-4-neon-image") is not null ||
+            ModelQuality("Antigravity", catalogClaude.Id, catalogClaude.Name) != 1 ||
+            ModelQuality("Claude Code", "claude-haiku-4-5-20251001") != 0 ||
+            ModelQuality("Claude Code", "sonnet") != 1 ||
+            ModelQuality("OpenRouter", "anthropic/claude-opus-4.8") != 2 ||
+            ModelQuality("Claude Code", "claude-fable-5-2") != 2)
+            throw new InvalidOperationException("Gemini and Claude families did not receive the expected routing levels.");
 
         if (!(ReferenceCost("Claude Code", "haiku") < ReferenceCost("DeepSeek", "deepseek-flash")) ||
             !(ReferenceCost("DeepSeek", "deepseek-flash") < ReferenceCost("Antigravity", "gemini-3.8-flash")) ||

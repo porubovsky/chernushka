@@ -158,7 +158,8 @@ struct ModelChoice: Hashable {
                 .replacingOccurrences(of: #"^[-*•]\s+"#, with: "", options: .regularExpression)
             if let match = name.wholeMatch(of: expression) {
                 entries.append(Self(name: String(match.1), effort: match.2.lowercased(), id: id))
-            } else if name.hasPrefix("Gemini ") || name.hasPrefix("gemini-") {
+            } else if name.hasPrefix("Gemini ") || name.hasPrefix("gemini-")
+                        || (name.hasPrefix("Claude ") && LocalRouting.quality(provider: .gemini, id: name) != nil) {
                 entries.append(Self(name: name, effort: "", id: id))
             }
         }

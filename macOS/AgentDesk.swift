@@ -35,6 +35,7 @@ enum Profile: String, CaseIterable {
 
 struct Panel: View {
     @StateObject private var runner = Runner()
+    @StateObject private var geminiCatalogRunner = Runner()
     @Environment(\.openWindow) private var openWindow
     @AppStorage(AppLanguage.preference) private var interfaceLanguage = AppLanguage.current
     @State private var languageChanged = false
@@ -126,7 +127,9 @@ struct Panel: View {
     private var selectedCodexModel: CodexConnection.Model? {
         codexModels.first { model.isEmpty ? $0.isDefault == true : $0.id == model }
     }
-    private var geminiCatalog: [ModelChoice] { runner.models.isEmpty ? unifiedGeminiModels : runner.models }
+    private var geminiCatalog: [ModelChoice] {
+        runner.models.isEmpty ? (unifiedGeminiModels.isEmpty ? geminiCatalogRunner.models : unifiedGeminiModels) : runner.models
+    }
 
     private var reasoningEfforts: [String] {
         switch engine {
@@ -791,8 +794,9 @@ struct Panel: View {
             }
             let failureEscalation = ["reported_failure", "repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)
             let quality: LocalRouting.Quality? = previous.flatMap { route in
-                route.0 == .codex && codexCLIAccount ? .standard :
-                    LocalRouting.quality(provider: route.0, id: route.1)
+                if route.0 == .codex && codexCLIAccount { return .standard }
+                let label = route.0 == .gemini ? geminiCatalog.first { $0.selector == route.1 }?.label ?? "" : ""
+                return LocalRouting.quality(provider: route.0, id: route.1, label: label)
             }
             let minimum = decision.keepsRoute && previous != nil
                 ? quality?.rawValue ?? (kind == .simple ? 0 : 1)
@@ -1403,6 +1407,7 @@ struct Panel: View {
 
     private func refreshUnifiedModels() async {
         for provider in Engine.allCases { loadKeychain(for: provider) }
+        refreshGeminiRoutingCatalog()
         async let routerIDs = RouterModelIndex.load()
         let executable = codexExecutable
         if let executable, codexCLIAccount {
@@ -1417,9 +1422,19 @@ struct Panel: View {
         if !Task.isCancelled { unifiedRouterModels = ids }
     }
 
+    private func refreshGeminiRoutingCatalog() {
+        guard geminiCatalog.isEmpty, !geminiCatalogRunner.working, isConnected(.gemini),
+              let path = Engine.gemini.resolve(cliPaths[Engine.gemini.rawValue] ?? "") else { return }
+        let account = antigravityCLIAccount ?? legacyCLIAccount
+        geminiCatalogRunner.start(engine: .gemini, path: path, folder: folder,
+                                  key: keys[.gemini] ?? Engine.inherited[Engine.gemini.keyName] ?? "",
+                                  model: "", effort: "", mode: "plan", timeout: nil, prompt: nil, account: account)
+    }
+
     private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID?, minimumQuality: Int) -> UnifiedModel? {
         var excluded: [String: Int] = [:]
         var rejected: [[String: Any]] = []
+        let catalog = geminiCatalog
         let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality, Double?)? in
             if choice.provider == .codex && codexCLIAccount {
                 if choice.id.isEmpty && minimumQuality <= LocalRouting.Quality.standard.rawValue { return (choice, .standard, nil) }
@@ -1427,8 +1442,12 @@ struct Panel: View {
                 return nil
             }
             let id = choice.provider == .gemini ? ModelChoice.resolve(choice.id, effort: "", in: geminiCatalog) : choice.id
-            guard let quality = LocalRouting.quality(provider: choice.provider, id: id) else {
+            guard let quality = LocalRouting.quality(provider: choice.provider, id: id, label: choice.name) else {
                 excluded[choice.provider.rawValue + ":unclassified", default: 0] += 1
+                return nil
+            }
+            if choice.provider == .gemini, let variant = catalog.first(where: { $0.selector == id }), !variant.effort.isEmpty,
+               id != ModelChoice.resolve(variant.name, effort: quality == .economical ? "low" : "medium", in: catalog) {
                 return nil
             }
             let price = routingPrice(choice.provider, model: id)
@@ -2260,6 +2279,9 @@ struct Panel: View {
                 if isChatLayout { await loadImportedConversations() }
             }
             .task(id: isChatLayout || automaticModel) { if isChatLayout || automaticModel { await refreshUnifiedModels() } }
+            .onChange(of: isConnected(.gemini)) { connected in
+                if connected && (isChatLayout || automaticModel) { refreshGeminiRoutingCatalog() }
+            }
             .task(id: imageMode && engine == .gemini && !googleImageKey.isEmpty) {
                 await refreshGoogleImageCatalog()
             }

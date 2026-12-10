@@ -173,14 +173,38 @@ enum LocalRouting {
         return previous.0 != provider || previous.1.caseInsensitiveCompare(model) != .orderedSame
     }
 
-    static func quality(provider: Engine, id: String) -> Quality? {
+    static func quality(provider: Engine, id: String, label: String = "") -> Quality? {
+        if provider == .gemini {
+            for name in [id, label] {
+                let family = name.lowercased().split(separator: "·", maxSplits: 1).first ?? ""
+                let selector = family.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "-")
+                    .replacingOccurrences(of: #"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$"#,
+                                          with: "", options: .regularExpression)
+                switch selector {
+                case "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash": return .economical
+                case "gemini-4-hydrogen", "gemini-4-argon": return .standard
+                case "gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro": return .premium
+                default: continue
+                }
+            }
+        }
+        if provider == .claude || provider == .router || provider == .gemini {
+            for name in [id, label] {
+                let selector = name.lowercased().replacingOccurrences(of: " (thinking)", with: "")
+                    .replacingOccurrences(of: " ", with: "-")
+                if let line = selector.wholeMatch(of: #/^(?:~?anthropic\/)?(?:claude-)?(haiku|sonnet|opus|fable|mythos)(?:-(?:latest|[0-9]+(?:[.-][0-9]+)*))?$/#)?.1 {
+                    switch line {
+                    case "haiku": return .economical
+                    case "sonnet": return .standard
+                    default: return .premium
+                    }
+                }
+            }
+        }
         switch (provider, id.lowercased()) {
-        case (.gemini, "gemini 3.8 flash"), (.gemini, "gemini-3.8-flash"), (.gemini, "gemini-3.8-flash-low"),
-             (.gemini, "gemini 3.8 flash (low)"),
-             (.deepseek, "deepseek-flash"), (.codex, "gpt-5.4-mini"), (.claude, "haiku"), (.claude, "claude-haiku-5-5"),
-             (.router, "~anthropic/claude-haiku-latest"), (.router, "openai/gpt-5.4-mini"), (.router, "anthropic/claude-haiku-4.5"): return .economical
-        case (.claude, "sonnet"), (.claude, "claude-sonnet-5-5"), (.codex, "gpt-5.4"), (.router, "~anthropic/claude-sonnet-latest"), (.router, "openai/gpt-5.4"), (.router, "anthropic/claude-sonnet-4.6"): return .standard
-        case (.claude, "opus"), (.claude, "claude-opus-5-5"), (.deepseek, "deepseek-v4-pro"), (.router, "~anthropic/claude-opus-latest"), (.router, "anthropic/claude-opus-4.6"): return .premium
+        case (.deepseek, "deepseek-flash"), (.codex, "gpt-5.4-mini"), (.router, "openai/gpt-5.4-mini"): return .economical
+        case (.codex, "gpt-5.4"), (.router, "openai/gpt-5.4"): return .standard
+        case (.deepseek, "deepseek-v4-pro"): return .premium
         default: return nil
         }
     }
@@ -196,7 +220,8 @@ enum LocalRouting {
         case (.claude, "haiku"), (.claude, "claude-haiku-5-5"): rates = (0.10, 0.50)
         case (.claude, "sonnet"), (.claude, "claude-sonnet-5-5"): rates = (2.00, 10.00)
         case (.claude, "opus"), (.claude, "claude-opus-5-5"): rates = (4.00, 20.00)
-        case (.gemini, _) where quality(provider: provider, id: id) == .economical:
+        case (.gemini, _) where id.lowercased().firstMatch(of: /gemini[ -]3\.8[ -]flash/) != nil
+            && quality(provider: provider, id: id) == .economical:
             let newYear = Date(timeIntervalSince1970: 1_798_761_600) // 2027-01-01 UTC
             rates = date < newYear ? (0.75, 3.75) : (1.50, 7.50)
         default: return nil

@@ -273,7 +273,8 @@ static class Agent
                 yield return (columns.Length == 2 ? columns[0].Trim() : label,
                     match.Groups[1].Value.TrimEnd(), match.Groups[2].Value.ToLowerInvariant());
             else if (label.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase) ||
-                     label.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase))
+                     label.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase) ||
+                     label.StartsWith("Claude ", StringComparison.OrdinalIgnoreCase))
                 yield return (columns.Length == 2 ? columns[0].Trim() : label, label, "");
         }
     }
