@@ -2,7 +2,6 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
-using Avalonia.Fonts.Inter;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -18,9 +17,12 @@ static class L10n
 
 sealed class DesktopApp : Application
 {
+    internal const string InterfaceFont = "avares://Chernushka/Assets/Fonts#Manrope";
+
     [STAThread]
     public static void Main(string[] args) => AppBuilder.Configure<DesktopApp>()
-        .UsePlatformDetect().WithInterFont().StartWithClassicDesktopLifetime(args);
+        .UsePlatformDetect().With(new FontManagerOptions { DefaultFamilyName = InterfaceFont })
+        .StartWithClassicDesktopLifetime(args);
 
     public override void Initialize()
     {
@@ -28,12 +30,14 @@ sealed class DesktopApp : Application
         Styles.Add(new Style(selector => selector.OfType<Button>())
         {
             Setters = { new Setter(Button.CornerRadiusProperty, new CornerRadius(8)),
-                new Setter(Button.PaddingProperty, new Thickness(12, 7)) }
+                new Setter(Button.PaddingProperty, new Thickness(12, 7)),
+                new Setter(Button.FontWeightProperty, FontWeight.Medium) }
         });
         Styles.Add(new Style(selector => selector.OfType<ComboBox>())
         {
             Setters = { new Setter(ComboBox.CornerRadiusProperty, new CornerRadius(8)),
-                new Setter(ComboBox.MinHeightProperty, 34d) }
+                new Setter(ComboBox.MinHeightProperty, 34d),
+                new Setter(ComboBox.FontWeightProperty, FontWeight.Medium) }
         });
         Styles.Add(new Style(selector => selector.OfType<TextBox>())
         {
@@ -81,11 +85,11 @@ sealed partial class WorkspaceWindow : Window
     private readonly WrapPanel toolbar = new();
     private readonly StackPanel transcript = new() { Spacing = 12 };
     private readonly ScrollViewer scroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-    private readonly TextBlock status = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock status = new() { FontSize = 12, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock elapsed = new() { FontSize = 12, FontFamily = FontFamily.Parse("Consolas") };
     private readonly Avalonia.Threading.DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly System.Diagnostics.Stopwatch stopwatch = new();
-    private readonly TextBlock project = new() { TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock project = new() { FontWeight = FontWeight.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock referenceLabel = new() { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBox key = new() { PasswordChar = '●' };
     private readonly TextBox request = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 58, MaxHeight = 110 };
@@ -176,7 +180,7 @@ sealed partial class WorkspaceWindow : Window
         MinWidth = 800;
         MinHeight = 620;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        FontFamily = new FontFamily("avares://Avalonia.Fonts.Inter/Assets#Inter");
+        FontFamily = new FontFamily(DesktopApp.InterfaceFont);
         FontSize = 14;
         try { Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://Chernushka/PoruBot.ico"))); }
         catch (IOException) { }
@@ -358,7 +362,7 @@ sealed partial class WorkspaceWindow : Window
         ToolTip.SetTip(appearanceButton, T("Оформление", "Appearance"));
         var appTitle = Row(new Image { Width = 32, Height = 32 }, new TextBlock
         {
-            Text = "Chernushka", FontSize = 25, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center
+            Text = "Chernushka", FontSize = 25, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center
         });
         using (var iconStream = typeof(WorkspaceWindow).Assembly.GetManifestResourceStream("WorkspaceIcon.png"))
             if (iconStream is not null && appTitle.Children[0] is Image mark)
@@ -418,8 +422,17 @@ sealed partial class WorkspaceWindow : Window
         request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
         scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
         history.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<object>((item, _) =>
-            new TextBlock { Text = item is SavedSession saved ? $"{saved.Title} · {saved.Engine}" : item?.ToString(),
-                TextTrimming = TextTrimming.CharacterEllipsis });
+            item is SavedSession saved
+                ? new StackPanel
+                {
+                    Spacing = 2,
+                    Children =
+                    {
+                        new TextBlock { Text = saved.Title, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                        new TextBlock { Text = saved.Engine, FontSize = 12, Foreground = hintText }
+                    }
+                }
+                : new TextBlock { Text = item?.ToString(), TextTrimming = TextTrimming.CharacterEllipsis });
         history.SelectionChanged += async (_, _) =>
         {
             if (!updatingHistory && running is null)
@@ -438,7 +451,7 @@ sealed partial class WorkspaceWindow : Window
         RefreshLayout();
     }
 
-    private static TextBlock Heading(string value) => new() { Text = value, FontSize = 15, FontWeight = FontWeight.SemiBold };
+    private static TextBlock Heading(string value) => new() { Text = value, FontSize = 15, FontWeight = FontWeight.Bold };
 
     private static StackPanel Row(params Control[] controls)
     {

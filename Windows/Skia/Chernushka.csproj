@@ -10,12 +10,13 @@
   <ItemGroup>
     <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
-    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.1" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
     <Compile Include="../Desktop/Agent.cs" Link="Agent.cs" />
     <Compile Include="../Desktop/CodexSessions.cs" Link="CodexSessions.cs" />
     <Compile Include="../Desktop/ImageGeneration.cs" Link="ImageGeneration.cs" />
     <EmbeddedResource Include="../../Artwork/PoruBot-Icon.png" LogicalName="WorkspaceIcon.png" />
     <AvaloniaResource Include="../PoruBot.ico" Link="PoruBot.ico" />
+    <AvaloniaResource Include="Assets/Fonts/Manrope-*.ttf" />
+    <None Update="Assets/Fonts/Manrope-OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
