@@ -236,6 +236,15 @@ static class Agent
         new() { [("Gemini 3.8 Flash", "low")] = KnownFlashId };
     internal static readonly string[] GeminiEffortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+    internal static string GeminiFamily(string model)
+    {
+        var name = model.ToLowerInvariant().Split('·', 2)[0].Trim().Replace(' ', '-');
+        return System.Text.RegularExpressions.Regex.Replace(name, @"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$", "");
+    }
+
+    internal static bool RetiredGeminiModel(string id, string label = "") =>
+        GeminiFamily(id) == "gemini-4-argon" || GeminiFamily(label) == "gemini-4-argon";
+
     private static KeyValuePair<(string, string), string>[] GeminiVariants(string model,
         IReadOnlyDictionary<(string, string), string> catalog)
     {
@@ -267,6 +276,7 @@ static class Agent
         {
             var columns = line.Trim().Split('\t', 2);
             var label = System.Text.RegularExpressions.Regex.Replace(columns[^1].Trim(), @"^[-*•]\s+", "");
+            if (RetiredGeminiModel(columns[0].Trim(), label)) continue;
             var match = System.Text.RegularExpressions.Regex.Match(label, @"^(.+)\s+\((None|Minimal|Low|Medium|High|XHigh|Max)\)$",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (match.Success)

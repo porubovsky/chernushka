@@ -156,6 +156,7 @@ struct ModelChoice: Hashable {
             let id = columns.count == 2 ? String(columns[0]) : nil
             let name = (columns.last ?? line).trimmingCharacters(in: .whitespaces)
                 .replacingOccurrences(of: #"^[-*•]\s+"#, with: "", options: .regularExpression)
+            guard !LocalRouting.retiredGeminiModel(id ?? name, label: name) else { continue }
             if let match = name.wholeMatch(of: expression) {
                 entries.append(Self(name: String(match.1), effort: match.2.lowercased(), id: id))
             } else if name.hasPrefix("Gemini ") || name.hasPrefix("gemini-")

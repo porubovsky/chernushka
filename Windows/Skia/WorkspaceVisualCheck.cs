@@ -40,7 +40,8 @@ sealed partial class WorkspaceWindow
         if (ModelQuality("Antigravity", "gemini-4-neon-xhigh") != 2 ||
             ModelQuality("Antigravity", "Gemini 4 Carbon (Medium)") != 2 ||
             ModelQuality("Antigravity", "opaque-id", "Gemini 4 Hydrogen · high") != 1 ||
-            ModelQuality("Antigravity", "gemini-4-argon-low") != 1 ||
+            ModelQuality("Antigravity", "gemini-4-argon-low") is not null ||
+            Agent.ParseGeminiCatalog("opaque-argon\tGemini 4 Argon (Medium)").Any() ||
             ModelQuality("Antigravity", "Gemini 3.7 Flash (High)") != 0 ||
             ModelQuality("Antigravity", "gemini-4-neon-image") is not null ||
             ModelQuality("Antigravity", catalogClaude.Id, catalogClaude.Name) != 1 ||
@@ -55,6 +56,9 @@ sealed partial class WorkspaceWindow
             !(ReferenceCost("DeepSeek", "deepseek-v4-pro") < ReferenceCost("Codex", "gpt-5.4")) ||
             RouteTier(TaskClass.Working, 1) >= RouteTier(TaskClass.Working, 0) ||
             RouteTier(TaskClass.Complex, 1) != RouteTier(TaskClass.Complex, 2) ||
+            RouteTier(TaskClass.Complex, 1, escalating: true) >= RouteTier(TaskClass.Complex, 2, escalating: true) ||
+            ReferenceCost("Antigravity", "gemini-4-neon-xhigh") != 0.0075 ||
+            ReferenceCost("Antigravity", "Gemini 4 Carbon (High)") != 0.01 ||
             ClassifyTurn("Продолжай!", ["Проверь безопасность авторизации", "Продолжай"]) != TaskClass.Complex ||
             ClassifyTurn("Переведи слово security", ["Проверь безопасность авторизации"]) != TaskClass.Simple)
             throw new InvalidOperationException("Cost-aware model selection or follow-up classification is incorrect.");

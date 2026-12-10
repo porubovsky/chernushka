@@ -88,7 +88,8 @@ sealed partial class WorkspaceWindow
             if (engine == Engine && !string.IsNullOrWhiteSpace(model.Text))
                 options = options.Append(new ModelChoice(engine, model.Text.Trim(), model.Text.Trim()));
             return options.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
-        }).DistinctBy(option => (option.Provider, option.Id)).ToArray();
+        }).Where(option => !option.Provider.Gemini || !Agent.RetiredGeminiModel(option.Id, option.Label))
+            .DistinctBy(option => (option.Provider, option.Id)).ToArray();
     }
 
     private static bool Economy(ModelChoice choice) =>
@@ -109,7 +110,8 @@ sealed partial class WorkspaceWindow
     // Standard public USD per million tokens. See AUTO-ROUTING.md for the tariff sources.
     internal static double? ReferenceCost(string provider, string model, DateTimeOffset? date = null)
     {
-        (double Input, double Output)? rates = (provider, model.ToLowerInvariant()) switch
+        var id = provider == "Antigravity" ? Agent.GeminiFamily(model) : model.ToLowerInvariant();
+        (double Input, double Output)? rates = (provider, id) switch
         {
             ("DeepSeek", "deepseek-flash") => (0.30, 1.20),
             ("DeepSeek", "deepseek-v4-pro") => (1.32, 3.96),
@@ -118,14 +120,16 @@ sealed partial class WorkspaceWindow
             ("Claude Code", "haiku" or "claude-haiku-5-5") => (0.10, 0.50),
             ("Claude Code", "sonnet" or "claude-sonnet-5-5") => (2.00, 10.00),
             ("Claude Code", "opus" or "claude-opus-5-5") => (4.00, 20.00),
-            ("Antigravity", "gemini 3.8 flash" or "gemini-3.8-flash" or "gemini-3.8-flash-low" or "gemini 3.8 flash (low)") =>
+            ("Antigravity", "gemini-4-neon") => (3.00, 15.00),
+            ("Antigravity", "gemini-4-carbon") => (4.00, 20.00),
+            ("Antigravity", "gemini-3.8-flash") =>
                 (date ?? DateTimeOffset.UtcNow).UtcDateTime.Year < 2027 ? (0.75, 3.75) : (1.50, 7.50),
             _ => null
         };
         return rates is { } value ? (1000 * value.Input + 300 * value.Output) / 1_000_000 : null;
     }
 
-    internal static int RouteTier(TaskClass kind, int quality) => kind switch
+    internal static int RouteTier(TaskClass kind, int quality, bool escalating = false) => escalating ? quality : kind switch
     {
         TaskClass.Working => quality == 1 ? 0 : quality == 0 ? 1 : 2,
         TaskClass.Complex => quality == 0 ? 1 : 0,
@@ -294,14 +298,13 @@ sealed partial class WorkspaceWindow
     {
         if (provider == "Antigravity")
         {
+            if (Agent.RetiredGeminiModel(id, label)) return null;
             foreach (var name in new[] { id, label })
             {
-                var family = name.ToLowerInvariant().Split('·', 2)[0].Trim().Replace(' ', '-');
-                family = Regex.Replace(family, @"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$", "");
-                switch (family)
+                switch (Agent.GeminiFamily(name))
                 {
                     case "gemini-3.6-flash" or "gemini-3.7-flash" or "gemini-3.8-flash": return 0;
-                    case "gemini-4-hydrogen" or "gemini-4-argon": return 1;
+                    case "gemini-4-hydrogen": return 1;
                     case "gemini-4-neon" or "gemini-4-carbon" or "gemini-3.1-pro": return 2;
                 }
             }
@@ -324,7 +327,7 @@ sealed partial class WorkspaceWindow
         };
     }
 
-    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality)
+    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality, bool escalating, bool repeatedTests)
     {
         var excluded = new Dictionary<string, int>();
         void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
@@ -353,8 +356,9 @@ sealed partial class WorkspaceWindow
             })
             .Where(candidate => candidate.Quality >= minimumQuality &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
-            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value))
+            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
             .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
+            .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
             .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
             .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
             .ToArray();
@@ -362,7 +366,7 @@ sealed partial class WorkspaceWindow
         {
             provider = candidate.Option.Provider.Name, model = RoutingLog.Model(candidate.Option.Id),
             quality = candidate.Quality switch { 0 => "economical", 1 => "standard", _ => "premium" },
-            tier = RouteTier(kind, candidate.Quality!.Value), referenceUSD = candidate.Price
+            tier = RouteTier(kind, candidate.Quality!.Value, escalating), referenceUSD = candidate.Price
         });
         RoutingLog.Write(routingId, "ranking", new { ranked, excluded, rejected,
             unavailableProviders = Engine.All.Where(provider => Credential(provider) is null).Select(provider => provider.Name),

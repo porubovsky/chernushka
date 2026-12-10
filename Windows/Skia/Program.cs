@@ -903,7 +903,8 @@ sealed partial class WorkspaceWindow : Window
             var routeProvider = taskResume?.Provider ?? (hasRoute ? previousRoute.Provider : null);
             var routeModel = taskResume?.Model ?? (hasRoute ? previousRoute.Model : "");
             var currentProvider = Engine.All.FirstOrDefault(item => item.Name == routeProvider);
-            ModelChoice? current = currentProvider is not null && Credential(currentProvider) is not null
+            ModelChoice? current = currentProvider is not null && Credential(currentProvider) is not null &&
+                (!currentProvider.Gemini || !Agent.RetiredGeminiModel(routeModel))
                 ? new ModelChoice(currentProvider,
                     currentProvider.Codex && UsesCliAccount(currentProvider) ? "" : routeModel, routeModel)
                 : null;
@@ -929,7 +930,7 @@ sealed partial class WorkspaceWindow : Window
                 if (!failureEscalation) proposed = current;
             }
             else
-                proposed = AutomaticModel(kind, routingId, minimum);
+                proposed = AutomaticModel(kind, routingId, minimum, decision.Escalates, decision.Reason == "repeated_test_failure");
             if (decision.Escalates && proposed is null)
             {
                 RoutingLog.Write(routingId, "escalation_unavailable");

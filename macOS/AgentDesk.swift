@@ -783,7 +783,7 @@ struct Panel: View {
             let previous = resume.flatMap { saved in Engine(rawValue: saved.route.engine).map { ($0, saved.route.model) } }
                 ?? lastConversationRoute
             let current = previous.flatMap { route -> UnifiedModel? in
-                guard isConnected(route.0) else { return nil }
+                guard isConnected(route.0), route.0 != .gemini || !LocalRouting.retiredGeminiModel(route.1) else { return nil }
                 let id = route.0 == .codex && codexCLIAccount ? "" : route.1
                 return .init(provider: route.0, name: id, id: id)
             }
@@ -792,7 +792,8 @@ struct Panel: View {
                 runner.status = tr("Авто · подключи провайдера первой задачи.", "Auto · reconnect the provider for the first task.")
                 return
             }
-            let failureEscalation = ["reported_failure", "repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)
+            let repeatedTests = ["repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)
+            let failureEscalation = decision.reason == "reported_failure" || repeatedTests
             let quality: LocalRouting.Quality? = previous.flatMap { route in
                 if route.0 == .codex && codexCLIAccount { return .standard }
                 let label = route.0 == .gemini ? geminiCatalog.first { $0.selector == route.1 }?.label ?? "" : ""
@@ -809,7 +810,8 @@ struct Panel: View {
                 ranked = failureEscalation ? nil : current
                 RoutingLog.write(id, "ranking_skipped", ["reason": "unrated_current_model"])
             } else {
-                ranked = localModel(for: kind, routingID: id, minimumQuality: minimum)
+                ranked = localModel(for: kind, routingID: id, minimumQuality: minimum,
+                                    escalating: decision.escalates, repeatedTests: repeatedTests)
             }
             if ranked == nil && failureEscalation {
                 RoutingLog.write(id, "escalation_unavailable")
@@ -838,7 +840,7 @@ struct Panel: View {
                                                       simple: kind == .simple, canShare: canShare && !quick && !decision.resetsContext,
                                                       current: current.0.rawValue + " · " + current.1,
                                                       restoreTask: resume != nil,
-                                                      repeatedFailure: ["repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)) else {
+                                                      repeatedFailure: repeatedTests) else {
                     RoutingLog.write(id, "cancelled")
                     return
                 }
@@ -1402,7 +1404,10 @@ struct Panel: View {
                 available += settings.values.map { UnifiedModel(provider: provider, name: $0.model, id: $0.model) }
             }
             return available + [UnifiedModel(provider: provider, name: tr("По умолчанию", "Default"), id: "")]
-        }.filter { seen.insert($0.key).inserted }
+        }.filter { choice in
+            (choice.provider != .gemini || !LocalRouting.retiredGeminiModel(choice.id, label: choice.name))
+                && seen.insert(choice.key).inserted
+        }
     }
 
     private func refreshUnifiedModels() async {
@@ -1431,7 +1436,8 @@ struct Panel: View {
                                   model: "", effort: "", mode: "plan", timeout: nil, prompt: nil, account: account)
     }
 
-    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID?, minimumQuality: Int) -> UnifiedModel? {
+    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID?, minimumQuality: Int,
+                            escalating: Bool, repeatedTests: Bool) -> UnifiedModel? {
         var excluded: [String: Int] = [:]
         var rejected: [[String: Any]] = []
         let catalog = geminiCatalog
@@ -1460,11 +1466,12 @@ struct Panel: View {
             return (UnifiedModel(provider: choice.provider, name: choice.name, id: id), quality, price)
         }.sorted { lhs, rhs in
             LocalRouting.prefers((lhs.0.provider, lhs.0.id, lhs.1), over: (rhs.0.provider, rhs.0.id, rhs.1),
-                                 for: kind, current: engine, candidatePrice: lhs.2, otherPrice: rhs.2)
+                                 for: kind, current: engine, candidatePrice: lhs.2, otherPrice: rhs.2,
+                                 escalating: escalating, repeatedTests: repeatedTests)
         }
         let ranked: [[String: Any]] = choices.map { choice, quality, price in
             ["provider": choice.provider.rawValue, "model": RoutingLog.model(choice.id), "quality": String(describing: quality),
-             "tier": LocalRouting.tier(for: kind, quality: quality), "referenceUSD": price as Any? ?? NSNull()]
+             "tier": LocalRouting.tier(for: kind, quality: quality, escalating: escalating), "referenceUSD": price as Any? ?? NSNull()]
         }
         RoutingLog.write(routingID, "ranking", ["ranked": ranked, "excluded": excluded, "rejected": rejected,
                                                 "unavailableProviders": Engine.allCases.filter { !isConnected($0) }.map(\.rawValue),
@@ -1709,7 +1716,8 @@ struct Panel: View {
             .prefix { $0.engine == entry.engine && $0.model == entry.model }.reversed()
             .flatMap { $0.pytestRuns ?? [] }
         guard let failure = PytestRun.repeatedFailure(priorRuns + tests) else { return }
-        guard let candidate = localModel(for: task.kind, routingID: nil, minimumQuality: quality.rawValue + 1) else {
+        guard let candidate = localModel(for: task.kind, routingID: nil, minimumQuality: quality.rawValue + 1,
+                                         escalating: true, repeatedTests: true) else {
             RoutingLog.write(runningRoutingID, "pytest_escalation_unavailable")
             return
         }

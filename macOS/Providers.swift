@@ -173,16 +173,24 @@ enum LocalRouting {
         return previous.0 != provider || previous.1.caseInsensitiveCompare(model) != .orderedSame
     }
 
+    static func geminiFamily(_ model: String) -> String {
+        let name = model.lowercased().split(separator: "·", maxSplits: 1).first ?? ""
+        return name.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "-")
+            .replacingOccurrences(of: #"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$"#,
+                                  with: "", options: .regularExpression)
+    }
+
+    static func retiredGeminiModel(_ id: String, label: String = "") -> Bool {
+        geminiFamily(id) == "gemini-4-argon" || geminiFamily(label) == "gemini-4-argon"
+    }
+
     static func quality(provider: Engine, id: String, label: String = "") -> Quality? {
         if provider == .gemini {
+            guard !retiredGeminiModel(id, label: label) else { return nil }
             for name in [id, label] {
-                let family = name.lowercased().split(separator: "·", maxSplits: 1).first ?? ""
-                let selector = family.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "-")
-                    .replacingOccurrences(of: #"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$"#,
-                                          with: "", options: .regularExpression)
-                switch selector {
+                switch geminiFamily(name) {
                 case "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash": return .economical
-                case "gemini-4-hydrogen", "gemini-4-argon": return .standard
+                case "gemini-4-hydrogen": return .standard
                 case "gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro": return .premium
                 default: continue
                 }
@@ -220,8 +228,9 @@ enum LocalRouting {
         case (.claude, "haiku"), (.claude, "claude-haiku-5-5"): rates = (0.10, 0.50)
         case (.claude, "sonnet"), (.claude, "claude-sonnet-5-5"): rates = (2.00, 10.00)
         case (.claude, "opus"), (.claude, "claude-opus-5-5"): rates = (4.00, 20.00)
-        case (.gemini, _) where id.lowercased().firstMatch(of: /gemini[ -]3\.8[ -]flash/) != nil
-            && quality(provider: provider, id: id) == .economical:
+        case (.gemini, _) where geminiFamily(id) == "gemini-4-neon": rates = (3.00, 15.00)
+        case (.gemini, _) where geminiFamily(id) == "gemini-4-carbon": rates = (4.00, 20.00)
+        case (.gemini, _) where geminiFamily(id) == "gemini-3.8-flash":
             let newYear = Date(timeIntervalSince1970: 1_798_761_600) // 2027-01-01 UTC
             rates = date < newYear ? (0.75, 3.75) : (1.50, 7.50)
         default: return nil
@@ -229,7 +238,8 @@ enum LocalRouting {
         return (1000 * rates.input + 300 * rates.output) / 1_000_000
     }
 
-    static func tier(for kind: TaskClass, quality: Quality) -> Int {
+    static func tier(for kind: TaskClass, quality: Quality, escalating: Bool = false) -> Int {
+        if escalating { return quality.rawValue }
         switch kind {
         case .working:
             return quality == .standard ? 0 : quality == .economical ? 1 : 2
@@ -242,13 +252,14 @@ enum LocalRouting {
 
     static func prefers(_ candidate: (Engine, String, Quality), over other: (Engine, String, Quality),
                         for kind: TaskClass, current: Engine, candidatePrice: Double? = nil,
-                        otherPrice: Double? = nil) -> Bool {
-        let firstTier = tier(for: kind, quality: candidate.2)
-        let secondTier = tier(for: kind, quality: other.2)
+                        otherPrice: Double? = nil, escalating: Bool = false, repeatedTests: Bool = false) -> Bool {
+        let firstTier = tier(for: kind, quality: candidate.2, escalating: escalating)
+        let secondTier = tier(for: kind, quality: other.2, escalating: escalating)
         if firstTier != secondTier { return firstTier < secondTier }
         let firstCost = candidatePrice ?? referenceCost(provider: candidate.0, id: candidate.1) ?? .infinity
         let secondCost = otherPrice ?? referenceCost(provider: other.0, id: other.1) ?? .infinity
         if firstCost != secondCost { return firstCost < secondCost }
+        if repeatedTests, (candidate.0 == .codex) != (other.0 == .codex) { return candidate.0 == .codex }
         if (candidate.0 == current) != (other.0 == current) { return candidate.0 == current }
         return (candidate.0.rawValue, candidate.1) < (other.0.rawValue, other.1)
     }
