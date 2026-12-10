@@ -1,7 +1,7 @@
 name: Chernushka builds
 on:
   push:
-    branches: [preview/windows-avalonia, preview/windows-parity, release/v3.5.0]
+    branches: [preview/windows-avalonia, preview/windows-parity, release/v3.5.0, release/windows-v3.5.2]
   workflow_dispatch:
 
 concurrency:
@@ -45,6 +45,8 @@ jobs:
             'Chernushka-Windows-x64-parity-test.zip'
           } elseif ($env:GITHUB_REF_NAME -eq 'release/v3.5.0') {
             'Chernushka-3.5.0-Windows-x64.zip'
+          } elseif ($env:GITHUB_REF_NAME -eq 'release/windows-v3.5.2') {
+            'Chernushka-3.5.2-Windows-x64.zip'
           } else { 'Chernushka-3.4.0-preview.2-Windows-x64.zip' }
           Compress-Archive -Path publish/* -DestinationPath $name
       - name: Capture layout and theme checks
@@ -105,6 +107,43 @@ jobs:
           Extract the entire ZIP and open `Chernushka.exe`. The build includes .NET. This preview uses Avalonia, Skia and Inter, with Classic and IDE layouts, collapsible panels, and system, light and dark appearance.
 
           История на экране пополняется в текущем окне. Сохранённые сессии продолжаются через CLI. The visible transcript contains turns from the current window. Saved sessions resume through the CLI.
+          NOTES
+
+  release-windows-352:
+    if: github.ref == 'refs/heads/release/windows-v3.5.2'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Chernushka-Windows-x64
+      - name: Publish Chernushka 3.5.2 for Windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v3.5.2-windows
+          asset=Chernushka-3.5.2-Windows-x64.zip
+          unzip -tq "$asset"
+          unzip -p "$asset" Assets/Fonts/Manrope-OFL.txt | grep -q 'SIL OPEN FONT LICENSE'
+          sha256sum "$asset" > SHA256SUMS.txt
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx "$asset"
+            exit
+          fi
+          gh release create "$tag" "$asset" SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease \
+            --title 'Chernushka 3.5.2 · Windows x64' --notes-file - <<'NOTES'
+          ### Windows x64
+
+          Встроен шрифт Manrope с кириллицей. Обновлены начертания заголовков, кнопок и списка диалогов. «Авто» повышает уровень модели поэтапно, ставит Gemini 4 Neon выше Carbon по справочной цене и исключает Argon из подбора.
+
+          Распакуйте ZIP целиком и запустите `Chernushka.exe`. .NET уже в комплекте.
+
+          Manrope with Cyrillic support is bundled. Headings, controls and conversation labels use distinct weights. Auto routing escalates one tier at a time, ranks Gemini 4 Neon above Carbon by reference price, and excludes Argon.
+
+          Extract the entire ZIP and run `Chernushka.exe`. The .NET runtime is included.
           NOTES
 
   macos:
