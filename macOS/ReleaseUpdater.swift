@@ -4,9 +4,9 @@ import MachO
 import SwiftUI
 
 enum ReleaseUpdater {
-    static let releasesURL = URL(string: "https://github.com/porubovsky/PoruBot-Agent/releases")!
-    private static let latestURL = URL(string: "https://api.github.com/repos/porubovsky/PoruBot-Agent/releases/latest")!
-    private static let downloadPrefix = "/porubovsky/PoruBot-Agent/releases/download/"
+    static let releasesURL = URL(string: "https://github.com/porubovsky/chernushka/releases")!
+    private static let latestURL = URL(string: "https://api.github.com/repos/porubovsky/chernushka/releases/latest")!
+    private static let downloadPrefix = "/porubovsky/chernushka/releases/download/"
 
     struct Version: Equatable, Comparable {
         let parts: [Int]

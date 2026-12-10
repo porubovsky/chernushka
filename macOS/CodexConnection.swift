@@ -16,8 +16,14 @@ enum CodexConnection {
     }
 
     struct Conversation {
+        struct Turn {
+            let prompt: String
+            let response: String
+            let thinking: String
+        }
         let response: String
         let thinking: String
+        var turns: [Turn] = []
     }
 
     struct Session: Decodable, Identifiable {
@@ -73,31 +79,36 @@ enum CodexConnection {
             let turns: [[String: Any]]
             do {
                 let response = try server.request("thread/turns/list", [
-                    "threadId": id, "limit": 4, "sortDirection": "desc", "itemsView": "summary"
+                    "threadId": id, "limit": 5, "sortDirection": "desc", "itemsView": "full"
                 ])
                 turns = response["data"] as? [[String: Any]] ?? []
             } catch is ImageGeneration.Failure {
                 let response = try server.request("thread/read", ["threadId": id, "includeTurns": true])
                 let thread = response["thread"] as? [String: Any]
-                turns = Array((thread?["turns"] as? [[String: Any]] ?? []).suffix(4).reversed())
+                turns = Array((thread?["turns"] as? [[String: Any]] ?? []).suffix(5).reversed())
             }
-            for turn in turns {
+            let exchanges: [Conversation.Turn] = turns.reversed().compactMap { turn in
                 let items = turn["items"] as? [[String: Any]] ?? []
+                let question = items.filter { $0["type"] as? String == "userMessage" }
+                    .flatMap { $0["content"] as? [[String: Any]] ?? [] }
+                    .filter { $0["type"] as? String == "text" }
+                    .compactMap { $0["text"] as? String }.joined(separator: "\n")
                 let answers = items.filter { $0["type"] as? String == "agentMessage" }
                 let final = answers.filter { $0["phase"] as? String == "final_answer" }
                 let answer = (final.isEmpty ? answers : final).compactMap { $0["text"] as? String }
                     .filter { !$0.isEmpty }.joined(separator: "\n\n")
                 let thinking = items.filter { $0["type"] as? String == "reasoning" }
                     .flatMap { $0["summary"] as? [String] ?? [] }.joined(separator: "\n\n")
-                if !answer.isEmpty || !thinking.isEmpty {
-                    return Conversation(response: String(answer.prefix(262_144)), thinking: String(thinking.prefix(65_536)))
-                }
+                guard !question.isEmpty || !answer.isEmpty || !thinking.isEmpty else { return nil }
+                return .init(prompt: String(question.prefix(2000)), response: String(answer.prefix(5000)),
+                             thinking: String(thinking.prefix(65_536)))
             }
-            return Conversation(response: "", thinking: "")
+            let last = exchanges.last { !$0.response.isEmpty || !$0.thinking.isEmpty }
+            return Conversation(response: last?.response ?? "", thinking: last?.thinking ?? "", turns: exchanges)
         }
     }
 
-    static func generateImage(executable: String, prompt: String, folder: URL, timeout: Int, reference: URL?) async throws -> URL {
+    static func generateImage(executable: String, prompt: String, folder: URL, timeout: Int?, reference: URL?) async throws -> URL {
         let process = makeServer(executable, arguments: ["--enable", "image_generation", "--disable", "shell_tool"])
         let worker = Task.detached {
             let files = FileManager.default
@@ -164,18 +175,18 @@ enum CodexConnection {
         makeProcess(executable, arguments: ["app-server", "-c", #"model_provider="openai""#] + arguments)
     }
 
-    private static func withServer<T>(_ process: Process, timeout seconds: Int = 25, body: (Server) throws -> T) throws -> T {
+    private static func withServer<T>(_ process: Process, timeout seconds: Int? = 25, body: (Server) throws -> T) throws -> T {
         let input = Pipe()
         let output = Pipe()
         process.standardInput = input
         process.standardOutput = output
         try Task.checkCancellation()
         try process.run()
-        let timeout = terminateAfter(seconds, process: process)
+        let timeout = seconds.map { terminateAfter($0, process: process) }
         let writer = input.fileHandleForWriting
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
         defer {
-            timeout.cancel()
+            timeout?.cancel()
             try? writer.close()
             if process.isRunning { process.terminate() }
         }
@@ -284,5 +295,96 @@ enum CodexConnection {
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds), execute: timeout)
         return timeout
+    }
+}
+
+enum AntigravitySessionIndex {
+    static func load() -> [SavedSession] {
+        let sql = """
+        SELECT conversation_id, substr(coalesce(nullif(trim(title), ''), trim(preview)),1,160) AS title, workspace_uris
+        FROM conversation_summaries WHERE trim(title) != '' OR trim(preview) != ''
+        ORDER BY last_modified_time DESC LIMIT 200
+        """
+        return (query(sql, as: [Row].self) ?? []).flatMap(\.sessions)
+    }
+
+    static func conversation(id: String) -> CodexConnection.Conversation? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        struct Chunk: Decodable { let user: String?; let agent: String? }
+        let rows = query("""
+        SELECT substr(user_body,1,2000) AS user, substr(agent_body,1,5000) AS agent
+        FROM conversations_fts WHERE conversation_id = '\(id)'
+        ORDER BY CAST(chunk_index AS INTEGER) DESC LIMIT 5
+        """, as: [Chunk].self) ?? []
+        let parts = rows.reversed().flatMap { row -> [String] in
+            var lines: [String] = []
+            if let user = row.user, !user.isEmpty { lines.append("**" + tr("Ты", "You") + "**\n\n" + user) }
+            if let agent = row.agent, !agent.isEmpty { lines.append("**Antigravity**\n\n" + agent) }
+            return lines
+        }
+        guard !parts.isEmpty else { return nil }
+        let turns: [CodexConnection.Conversation.Turn] = rows.reversed().map {
+            .init(prompt: $0.user ?? "", response: $0.agent ?? "", thinking: "")
+        }
+        return .init(response: parts.joined(separator: "\n\n"), thinking: "", turns: turns)
+    }
+
+    private static func query<T: Decodable>(_ sql: String, as type: T.Type) -> T? {
+        let db = Engine.home + "/.gemini/antigravity-cli/conversation_summaries.db"
+        guard FileManager.default.isReadableFile(atPath: db) else { return nil }
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = ["-readonly", "-json", db, sql]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
+            return (try JSONDecoder().decode(type, from: data))
+        } catch { return nil }
+    }
+
+    private struct Row: Decodable {
+        let conversation_id: String?
+        let title: String
+        let workspace_uris: String
+
+        var sessions: [SavedSession] {
+            guard let id = conversation_id, UUID(uuidString: id) != nil,
+                  let uris = try? JSONDecoder().decode([String].self, from: Data(workspace_uris.utf8)) else { return [] }
+            return uris.compactMap { uri in
+                guard let url = URL(string: uri), url.isFileURL else { return nil }
+                return SavedSession(id: id, engine: Engine.gemini.rawValue, folder: SavedSession.workspace(url.path),
+                    title: title.isEmpty ? tr("Разговор без названия", "Untitled conversation") : title)
+            }
+        }
+    }
+}
+
+enum RouterModelIndex {
+    struct Model: Decodable {
+        let id: String
+        let pricing: [String: String]?
+        let supported_parameters: [String]?
+
+        var indicativeCost: Double? {
+            guard let pricing, let inputText = pricing["prompt"], let outputText = pricing["completion"],
+                  let input = Double(inputText), let output = Double(outputText),
+                  input.isFinite, output.isFinite, input >= 0, output >= 0 else { return nil }
+            return 1000 * input + 300 * output
+        }
+    }
+
+    static func load() async -> [Model] {
+        struct Catalog: Decodable { let data: [Model] }
+        let url = URL(string: "https://openrouter.ai/api/v1/models")!
+        let request = URLRequest(url: url, timeoutInterval: 8)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let catalog = try? JSONDecoder().decode(Catalog.self, from: data) else { return [] }
+        return catalog.data.filter { $0.supported_parameters?.contains("tools") == true }
     }
 }

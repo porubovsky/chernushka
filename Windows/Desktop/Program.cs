@@ -15,7 +15,33 @@ static class Program
         ApplicationConfiguration.Initialize();
         var settings = Settings.Read();
         L10n.IsEnglish = settings.Language == "en";
-        Application.Run(new AgentWindow(settings));
+        using var windows = new AgentWindows(settings);
+        windows.Open();
+        Application.Run(windows);
+    }
+}
+
+sealed class AgentWindows(Settings settings) : ApplicationContext
+{
+    private int openCount;
+    public Settings Defaults { get; private set; } = settings;
+
+    public void Open()
+    {
+        var window = new AgentWindow(this);
+        openCount++;
+        window.FormClosed += (_, _) =>
+        {
+            if (--openCount == 0) ExitThread();
+        };
+        window.Show();
+    }
+
+    public void UpdateDefaults(Func<Settings, Settings> update)
+    {
+        var next = update(Defaults);
+        next.Save();
+        Defaults = next;
     }
 }
 
@@ -30,7 +56,7 @@ sealed class AgentWindow : Form
 
     private readonly ThemeChoice engine = new() { AccessibleName = T("Движок", "Engine") };
     private readonly ThemeChoice model = new(true) { AccessibleName = T("Модель", "Model") };
-    private readonly ThemeChoice effort = new() { AccessibleName = T("Уровень Thinking", "Thinking level") };
+    private readonly ThemeChoice effort = new() { AccessibleName = T("Уровень размышлений", "Thinking level") };
     private readonly ThemeChoice modeChoice = new() { AccessibleName = T("Режим", "Mode") };
     private readonly ThemeChoice profile = new() { AccessibleName = T("Режим работы", "Task mode") };
     private readonly Button preview = Button(T("Промпт", "Prompt"));
@@ -67,17 +93,20 @@ sealed class AgentWindow : Form
     private readonly ModernSwitch commands = new() { Text = T("Все команды", "All commands") };
     private readonly ModernSwitch folders = new() { Text = T("Все доступные папки", "All accessible folders") };
     private readonly ModernSwitch sandbox = new() { Text = T("Команды без песочницы", "Commands outside sandbox") };
+    private readonly ModernSwitch limitTime = new() { Text = T("Ограничить время задачи", "Limit task time") };
     private readonly ThemeChoice timeout = new(true) { AccessibleName = T("Лимит задачи в секундах", "Task time limit in seconds") };
     private readonly Button run = Button(T("▶  Запустить", "▶  Run"), true);
     private readonly Button repeat = Button(T("↻  Повторить", "↻  Repeat"));
-    private (AgentRequest Request, bool Image, int Seconds, string? Reference)? lastRun;
+    private (AgentRequest Request, bool Image, int? Seconds, string? Reference)? lastRun;
     private readonly Button stop = Button(T("■  Остановить", "■  Stop"));
     private readonly Button catalog = Button(T("Загрузить модели", "Load models"));
     private readonly FlowLayoutPanel sidebar = new() { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
     private readonly Dictionary<Engine, string> keys = new();
     private readonly Dictionary<(string, string), string> models = new();
+    private readonly AgentWindows windows;
     private Settings settings;
     private CancellationTokenSource? job;
+    private bool stopRequested;
     private CancellationTokenSource? pricing;
     private Engine? previous;
     private bool updatingAccess;
@@ -88,9 +117,10 @@ sealed class AgentWindow : Form
     private string phase = "";
     private string ThemeMode => theme.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" };
 
-    public AgentWindow(Settings initialSettings)
+    public AgentWindow(AgentWindows windows)
     {
-        settings = initialSettings;
+        this.windows = windows;
+        settings = windows.Defaults;
         Text = "Chernushka";
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new(1160, 800);
@@ -109,12 +139,18 @@ sealed class AgentWindow : Form
         layout.RowStyles.Add(new(SizeType.Percent, 100));
         Controls.Add(layout);
 
-        var header = new BufferedLayout { Dock = DockStyle.Fill, Name = "card", ColumnCount = 5, Padding = new(14, 0, 14, 0), Margin = new(0, 0, 0, 12) };
+        var header = new BufferedLayout { Dock = DockStyle.Fill, Name = "card", ColumnCount = 6, Padding = new(14, 0, 14, 0), Margin = new(0, 0, 0, 12) };
         header.ColumnStyles.Add(new(SizeType.Absolute, 44));
         header.ColumnStyles.Add(new(SizeType.Percent, 55));
         header.ColumnStyles.Add(new(SizeType.Percent, 45));
         header.ColumnStyles.Add(new(SizeType.Absolute, 162));
         header.ColumnStyles.Add(new(SizeType.Absolute, 122));
+        header.ColumnStyles.Add(new(SizeType.Absolute, 132));
+        var newWindow = Button(T("Новое окно", "New window"));
+        newWindow.Dock = DockStyle.Top;
+        newWindow.Margin = new(8, 15, 0, 0);
+        newWindow.Click += (_, _) => windows.Open();
+        header.Controls.Add(newWindow, 5, 0);
         var picture = new PictureBox { Image = Icon?.ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom, Dock = DockStyle.Fill };
         header.Controls.Add(picture, 0, 0);
         header.Controls.Add(new ReadableLabel { Text = "Chernushka", Dock = DockStyle.Fill, Font = Title, TextAlign = ContentAlignment.MiddleLeft }, 1, 0);
@@ -159,8 +195,10 @@ sealed class AgentWindow : Form
         var launch = CreateSection(T("Запуск", "Run settings"));
         timeout.Items.AddRange(["60", "120", "180", "300", "600", "900"]);
         timeout.SelectedIndex = 2;
-        Add(launch, model, catalog, new ReadableLabel { Text = T("Уровень Thinking", "Thinking level"), Name = "muted" }, effort, plan,
-            new ReadableLabel { Text = T("Лимит задачи, секунд", "Time limit, seconds"), Name = "muted" }, timeout);
+        timeout.Enabled = false;
+        limitTime.CheckedChanged += (_, _) => timeout.Enabled = limitTime.Checked;
+        Add(launch, model, catalog, new ReadableLabel { Text = T("Уровень размышлений", "Thinking level"), Name = "muted" }, effort, plan,
+            limitTime, timeout);
         var permissions = CreateSection(T("Доступ агента", "Agent access"));
         Add(permissions, commands, folders, sandbox, new ReadableLabel { Text = T("Настройки действуют, пока включены.", "Settings apply while enabled."), Name = "muted" });
         foreach (var section in new[] { connection, launch, permissions }) sidebar.Controls.Add(section);
@@ -274,6 +312,7 @@ sealed class AgentWindow : Form
         catalog.Click += async (_, _) => await Submit(true);
         stop.Click += (_, _) =>
         {
+            stopRequested = true;
             phase = T("Останавливаю…", "Stopping…");
             UpdateProgress();
             stop.Enabled = false;
@@ -327,8 +366,18 @@ sealed class AgentWindow : Form
         Shown += (_, _) => palette.ApplyCaption(Handle);
     }
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == (Keys.Control | Keys.N))
+        {
+            windows.Open();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
     private Engine Selected => (Engine)engine.SelectedItem!;
-    private bool AccountMode => !ImageMode && !Selected.Router && signIn.SelectedIndex == 1;
+    private bool AccountMode => !ImageMode && Selected.SupportsAccount && signIn.SelectedIndex == 1;
     private bool ImageMode => modeChoice.SelectedIndex == 1;
     private string WorkingFolder => folder.Tag as string ?? "";
 
@@ -406,6 +455,16 @@ sealed class AgentWindow : Form
         model.Items.Clear();
         model.Items.AddRange(selected.Models);
         model.SelectedIndex = AccountMode ? -1 : 0;
+        effort.DisplayLabel = item => item is string level ? level switch
+        {
+            "minimal" => T("Минимальный", "Minimal"),
+            "low" => T("Низкий", "Low"),
+            "medium" => T("Средний", "Medium"),
+            "high" => T("Высокий", "High"),
+            "xhigh" => T("Очень высокий", "Extra high"),
+            "max" => T("Максимальный", "Maximum"),
+            _ => level
+        } : "";
         effort.Items.Clear();
         effort.Items.AddRange(selected.Codex ? [T("По умолчанию", "Default"), "minimal", "low", "medium", "high", "xhigh"]
             : [T("По умолчанию", "Default"), "low", "medium", "high", "xhigh", "max"]);
@@ -423,7 +482,7 @@ sealed class AgentWindow : Form
 
     private void UpdateAccess()
     {
-        signIn.Visible = !ImageMode && !Selected.Router;
+        signIn.Visible = !ImageMode && Selected.SupportsAccount;
         key.Parent!.Visible = saveKey.Visible = !AccountMode;
         accountHelp.Visible = AccountMode;
         profile.Visible = !ImageMode;
@@ -450,7 +509,7 @@ sealed class AgentWindow : Form
         {
             sessions.Items.Clear();
             sessions.Items.Add(T("Новый разговор", "New conversation"));
-            sessions.Items.AddRange((settings.Sessions ?? []).Where(item => item.Engine == Selected.Name &&
+            sessions.Items.AddRange((windows.Defaults.Sessions ?? []).Where(item => item.Engine == Selected.Name &&
                 string.Equals(item.Folder, WorkingFolder, StringComparison.OrdinalIgnoreCase)));
             var index = sessions.Items.FindIndex(item => item is SavedSession session && session.Id == selectedSession);
             if (selectedSession is not null && index < 0)
@@ -549,8 +608,7 @@ sealed class AgentWindow : Form
             Filter();
             if (dialog.ShowDialog(this) == DialogResult.OK && list.SelectedItem is CodexSessionRow row)
             {
-                var remembered = (settings.Sessions ?? []).Where(s => s.Id != row.Session.Id || s.Engine != provider.Name);
-                settings = settings with { Sessions = remembered.Prepend(row.Session).Take(200).ToArray() };
+                SaveSession(row.Session);
                 SetWorkingFolder(row.Session.Folder, row.Session.Id);
             }
             state.Text = T("Готов к запуску", "Ready");
@@ -573,15 +631,22 @@ sealed class AgentWindow : Form
 
     private void RememberSession(Engine provider, string directory, string id, string prompt, string key)
     {
-        var all = (settings.Sessions ?? []).ToList();
-        var existing = all.FirstOrDefault(item => item.Id == id && item.Engine == provider.Name && item.Folder == directory);
-        if (existing is not null) all.Remove(existing);
+        var existing = (windows.Defaults.Sessions ?? []).FirstOrDefault(item =>
+            item.Id == id && item.Engine == provider.Name && string.Equals(item.Folder, directory, StringComparison.OrdinalIgnoreCase));
         var title = prompt.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? T("Разговор", "Conversation");
         if (key.Length > 0) title = title.Replace(key, T("[ключ скрыт]", "[key redacted]"));
-        all.Insert(0, existing ?? new SavedSession(id, provider.Name, directory, title[..Math.Min(84, title.Length)]));
-        settings = settings with { Sessions = all.Take(200).ToArray() };
+        SaveSession(existing ?? new SavedSession(id, provider.Name, directory, title[..Math.Min(84, title.Length)]));
         selectedSession = id;
-        SaveAccess();
+    }
+
+    private void SaveSession(SavedSession session)
+    {
+        SaveDefaults(current => current with
+        {
+            Sessions = (current.Sessions ?? []).Where(item => item.Id != session.Id || item.Engine != session.Engine ||
+                !string.Equals(item.Folder, session.Folder, StringComparison.OrdinalIgnoreCase))
+                .Prepend(session).Take(200).ToArray()
+        });
     }
 
     private void Confirm(CheckBox option, string message)
@@ -617,25 +682,33 @@ sealed class AgentWindow : Form
 
     private void ChangeLanguage(string language)
     {
-        var updated = settings with { Language = language };
-        try
-        {
-            updated.Save();
-            settings = updated;
-            if ((language == "en") != L10n.IsEnglish)
-                MessageBox.Show(this, T("Новый язык включится при следующем запуске Chernushka.", "The new language will take effect the next time you open Chernushka."),
-                    T("Язык интерфейса", "Interface language"));
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { state.Text = T("Не удалось сохранить настройки.", "Could not save settings."); }
+        if (SaveDefaults(current => current with { Language = language }) && (language == "en") != L10n.IsEnglish)
+            MessageBox.Show(this, T("Новый язык включится при следующем запуске Chernushka.", "The new language will take effect the next time you open Chernushka."),
+                T("Язык интерфейса", "Interface language"));
     }
 
     private void SaveAccess()
     {
-        settings = new(commands.Checked, folders.Checked, sandbox.Checked, WorkingFolder, ThemeMode, settings.Sessions, settings.Language, signIn.SelectedIndex == 1, settings.PromptTemplates);
-        try { settings.Save(); }
+        settings = settings with
+        {
+            AllCommands = commands.Checked, AllFolders = folders.Checked, OutsideSandbox = sandbox.Checked,
+            Folder = WorkingFolder, Theme = ThemeMode, UseCliAccount = signIn.SelectedIndex == 1
+        };
+        SaveDefaults(current => current with
+        {
+            AllCommands = settings.AllCommands, AllFolders = settings.AllFolders, OutsideSandbox = settings.OutsideSandbox,
+            Folder = settings.Folder, Theme = settings.Theme, UseCliAccount = settings.UseCliAccount
+        });
+    }
+
+    private bool SaveDefaults(Func<Settings, Settings> update)
+    {
+        try { windows.UpdateDefaults(update); return true; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { state.Text = T("Не удалось сохранить настройки.", "Could not save settings."); }
+        {
+            state.Text = T("Не удалось сохранить настройки.", "Could not save settings.");
+            return false;
+        }
     }
 
     private string TaskPrompt() => editedPrompt ?? GeneratedPrompt();
@@ -660,7 +733,7 @@ sealed class AgentWindow : Form
         return guidance + T(" Не расширяй задачу.", " Stay within scope.");
     }
 
-    private string ActiveTemplate() => settings.PromptTemplates?.GetValueOrDefault(TemplateID) ?? DefaultTemplate();
+    private string ActiveTemplate() => windows.Defaults.PromptTemplates?.GetValueOrDefault(TemplateID) ?? DefaultTemplate();
 
     private string GeneratedPrompt()
     {
@@ -672,18 +745,13 @@ sealed class AgentWindow : Form
 
     private void SaveTemplate(string templateText)
     {
-        var templates = new Dictionary<string, string>(settings.PromptTemplates ?? []);
-        if (templateText == DefaultTemplate()) templates.Remove(TemplateID);
-        else templates[TemplateID] = templateText;
-        var updated = settings with { PromptTemplates = templates };
-        try
+        if (SaveDefaults(current =>
         {
-            updated.Save();
-            settings = updated;
-            SetEditedPrompt(null);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { state.Text = T("Не удалось сохранить настройки.", "Could not save settings."); }
+            var templates = new Dictionary<string, string>(current.PromptTemplates ?? []);
+            if (templateText == DefaultTemplate()) templates.Remove(TemplateID);
+            else templates[TemplateID] = templateText;
+            return current with { PromptTemplates = templates };
+        })) SetEditedPrompt(null);
     }
 
     private void SetEditedPrompt(string? text)
@@ -750,13 +818,18 @@ sealed class AgentWindow : Form
         var outgoing = TaskPrompt();
         if (!catalogOnly && (!Directory.Exists(WorkingFolder) || string.IsNullOrWhiteSpace(editedPrompt ?? prompt.Text)))
         { state.Text = T("Выбери рабочую папку и введи задачу.", "Choose a working folder and enter a task."); return; }
-        var selectedEffort = effort.SelectedIndex <= 0 ? "" : effort.Text;
+        var selectedEffort = effort.SelectedIndex <= 0 ? "" : (effort.SelectedItem as string ?? "");
         var request = new AgentRequest(provider, secret, WorkingFolder, model.Text.Trim(), selectedEffort,
             plan.Checked, settings, outgoing, catalogOnly, models, selectedSession, account);
-        if (!int.TryParse(timeout.Text, out int seconds) || seconds is < 30 or > 900)
+        int? seconds = null;
+        if (!catalogOnly && limitTime.Checked)
         {
-            if (!catalogOnly) { state.Text = T("Укажи лимит от 30 до 900 секунд.", "Enter a time limit between 30 and 900 seconds."); return; }
-            seconds = 90;
+            if (!int.TryParse(timeout.Text, out int value) || value is < 30 or > 900)
+            {
+                state.Text = T("Укажи лимит от 30 до 900 секунд.", "Enter a time limit between 30 and 900 seconds.");
+                return;
+            }
+            seconds = value;
         }
         var reference = imageRequest ? imageReference : null;
         if (!catalogOnly)
@@ -782,13 +855,19 @@ sealed class AgentWindow : Form
         activityView.ScrollToCaret();
     }
 
-    private async Task Execute(AgentRequest request, bool imageRequest, int seconds, string? reference)
+    private async Task Execute(AgentRequest request, bool imageRequest, int? seconds, string? reference)
     {
         var provider = request.Engine;
         var secret = request.Key;
         string Redact(string value) => secret.Length == 0 ? value : value.Replace(secret, T("[ключ скрыт]", "[key redacted]"));
         bool catalogOnly = request.Catalog;
-        var current = new CancellationTokenSource(TimeSpan.FromSeconds(catalogOnly ? 90 : seconds));
+        var current = new CancellationTokenSource();
+        int? timeLimit = catalogOnly ? 90 : seconds;
+        if (timeLimit is int limit) current.CancelAfter(TimeSpan.FromSeconds(limit));
+        stopRequested = false;
+        string CancellationStatus() => !stopRequested && timeLimit.HasValue && !catalogOnly
+            ? T("Запуск остановлен по лимиту времени.", "Stopped at the time limit.")
+            : T("Запуск остановлен.", "Run stopped.");
         job = current;
         pricing?.Cancel();
         phase = T("Запускаю CLI…", "Starting CLI…");
@@ -857,14 +936,14 @@ sealed class AgentWindow : Form
                 if (provider.Router && answer.ModelUsage.ValueKind == System.Text.Json.JsonValueKind.Object)
                     _ = RefreshRouterCost(answer.ModelUsage);
                 if (answer.Success && answer.SessionId is { } id) RememberSession(provider, request.Folder, id, request.Prompt, secret);
-                state.Text = current.IsCancellationRequested ? T("Запуск остановлен.", "Run stopped.") :
+                state.Text = current.IsCancellationRequested ? CancellationStatus() :
                     answer.Success ? T("Завершено", "Done") : T($"Выполнение прервалось (код {output.Code}).", $"Run ended early (code {output.Code}).");
                 Render(answer.Answer, answer.Diagnostics);
             }
         }
         catch (OperationCanceledException)
         {
-            state.Text = T("Запуск остановлен.", "Run stopped.");
+            state.Text = CancellationStatus();
             Render("", "");
         }
         catch (Exception error) { state.Text = T("Ошибка запуска.", "Could not start the run."); Render("", Redact(error.Message)); }

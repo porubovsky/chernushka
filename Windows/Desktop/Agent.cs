@@ -13,12 +13,15 @@ record Engine(string Name, string Binary, string Key, string Installer, string[]
             ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]),
         new("Claude Code", "claude", "ANTHROPIC_API_KEY", "https://claude.ai/install.cmd", ["sonnet", "haiku", "opus"]),
         new("Codex", "codex", "CODEX_API_KEY", "https://chatgpt.com/codex/install.ps1", ["gpt-5.4-mini", "gpt-5.4"]),
+        new("DeepSeek", "claude", "DEEPSEEK_API_KEY", "https://claude.ai/install.cmd", ["deepseek-flash", "deepseek-v4-pro"]),
         new("OpenRouter", "claude", "OPENROUTER_API_KEY", "https://claude.ai/install.cmd",
             ["~anthropic/claude-sonnet-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest"])
     ];
     public bool Gemini => Binary == "agy";
     public bool Codex => Binary == "codex";
     public string AccountCommand => Gemini ? "agy" : Codex ? "codex login" : "claude auth login";
+    public bool DeepSeek => Name == "DeepSeek";
+    public bool SupportsAccount => !Router && !DeepSeek;
     public bool Router => Name == "OpenRouter";
     public override string ToString() => Name;
 
@@ -37,12 +40,36 @@ record Engine(string Name, string Binary, string Key, string Installer, string[]
     }
 }
 
-record SavedSession(string Id, string Engine, string Folder, string Title)
+record SavedSession(string Id, string Engine, string Folder, string Title, Guid? ConversationId = null)
 {
+    public string ProjectKey => ConversationId is { } id ? "conversation/" + id : Engine + "/" + Folder + "/" + Id;
     public override string ToString() => Title;
+
+    internal static SavedSession[] ProjectRows(IEnumerable<SavedSession> sessions, string folder, IEnumerable<string> hidden)
+    {
+        var hiddenKeys = hidden.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return sessions.Where(item => item.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase) &&
+            !hiddenKeys.Contains(item.Id) && !hiddenKeys.Contains(item.ProjectKey))
+            .DistinctBy(item => item.ProjectKey).ToArray();
+    }
+
+    internal static LocalTurn[] ConversationTurns(IEnumerable<LocalTurn> transcript, SavedSession picked,
+        IEnumerable<SavedSession> sessions)
+    {
+        bool InProject(string folder) => folder.Equals(picked.Folder, StringComparison.OrdinalIgnoreCase);
+        var members = sessions.Where(item => InProject(item.Folder) && item.ProjectKey == picked.ProjectKey)
+            .Select(item => (item.Engine, item.Id)).ToHashSet();
+        return transcript.Where(turn => InProject(turn.Folder) && !turn.IsImage &&
+            (picked.ConversationId is { } group && turn.ConversationId is not null
+                ? turn.ConversationId == group : members.Contains((turn.Provider, turn.Session)))).ToArray();
+    }
+
 }
+record RoutingTask(Guid Id, int Kind, string Anchor, bool Active, string? TestFailure = null);
+record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null);
+
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
-    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null)
+    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null)
 {
     private static readonly string DirectoryPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PoruBot Agent");
@@ -89,20 +116,26 @@ static class Agent
     private static readonly string[] RemovedEnvironment =
     [
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
-        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
         "AGY_ADC_AUTH", "OPENAI_IDENTITY_TOKEN_FILE", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"
     ];
 
-    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token)
+    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null)
     {
         string executable = r.Engine.Find() ?? await Install(r.Engine, status, token);
         var environment = new Dictionary<string, string>();
         if (!r.Account) environment[r.Engine.Key] = r.Key;
-        if (r.Engine.Router)
+        if (r.Engine.Router || r.Engine.DeepSeek)
         {
             environment.Clear();
-            environment["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api";
+            environment["ANTHROPIC_BASE_URL"] = r.Engine.DeepSeek ? "https://api.deepseek.com/anthropic" : "https://openrouter.ai/api";
+            if (r.Engine.DeepSeek)
+            {
+                foreach (var variable in new[] { "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL" })
+                    environment[variable] = "deepseek-flash";
+            }
             environment["ANTHROPIC_AUTH_TOKEN"] = r.Key;
             environment["ANTHROPIC_API_KEY"] = "";
         }
@@ -134,11 +167,8 @@ static class Agent
             if (r.SessionId is { } conversation) args.AddRange(["--conversation", conversation]);
             args.AddRange(["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
                 sandbox ? "--sandbox" : "--sandbox=false", "--mode", r.Plan ? "plan" : "accept-edits"]);
-            if (r.Models.TryGetValue((model, effort), out var id)) { model = id; effort = ""; }
-            else if (System.Text.RegularExpressions.Regex.IsMatch(model, @"^gemini-.*-(minimal|low|medium|high|xhigh|max)$"))
-                effort = "";
-            else if (effort.Length > 0 && r.Engine.Models.Contains(model)) { model += "-" + effort; effort = ""; }
-            if (model.Length == 0) effort = "";
+            model = ResolveGeminiModel(model, effort, r.Models);
+            effort = "";
             payload = JsonSerializer.Serialize(new { @event = "user", message = new { content = payload } }) + "\n";
         }
         else if (r.Engine.Codex)
@@ -149,8 +179,10 @@ static class Agent
         }
         else
         {
-            args.AddRange(["-p", "--verbose", "--output-format", "stream-json", "--no-session-persistence",
+            args.AddRange(["-p", "--verbose", "--output-format", "stream-json",
                 "--permission-mode", r.Plan ? "plan" : "acceptEdits", "--disallowedTools", "Bash,PowerShell,Monitor"]);
+            if (r.Access.AllowWeb) args.AddRange(["--allowedTools", "WebFetch,WebSearch"]);
+            if (r.SessionId is { } claudeSession) args.AddRange(["--resume", claudeSession]);
         }
 
         args.AddRange(folders);
@@ -166,10 +198,95 @@ static class Agent
         string? previous = null;
         return await Child(executable, args, r.Folder, payload, environment, token, line =>
         {
+            if (thought is not null)
+                foreach (string value in ReportedThinking(line))
+                    thought(r.Key.Length == 0 ? value : value.Replace(r.Key, "[•••]"));
             if (DescribeProgress(r.Engine, line) is not { } phase || phase == previous) return;
             previous = phase;
             status(phase);
         });
+    }
+
+    private static IReadOnlyList<string> ReportedThinking(string line)
+    {
+        if (!line.TrimStart().StartsWith('{')) return [];
+        try
+        {
+            using var json = JsonDocument.Parse(line);
+            var row = json.RootElement;
+            if (row.ValueKind != JsonValueKind.Object) return [];
+            if (Text(row, "type") == "item.completed" && row.TryGetProperty("item", out var item) &&
+                item.ValueKind == JsonValueKind.Object && Text(item, "type") == "reasoning")
+                return [Text(item, "text")];
+            if (row.TryGetProperty("step", out var step) && step.ValueKind == JsonValueKind.Object &&
+                Text(step, "step_type") is "thinking" or "reasoning" or "planner_response")
+                return [Text(step, "thought"), Text(step, "thinking"), Text(step, "text")];
+            if (Text(row, "type") == "assistant" && row.TryGetProperty("message", out var message) &&
+                message.ValueKind == JsonValueKind.Object && message.TryGetProperty("content", out var content) &&
+                content.ValueKind == JsonValueKind.Array)
+                return content.EnumerateArray().Where(block => block.ValueKind == JsonValueKind.Object &&
+                    Text(block, "type") == "thinking").Select(block => Text(block, "thinking")).ToArray();
+        }
+        catch (JsonException) { }
+        return [];
+    }
+
+    internal const string KnownFlashId = "gemini-3.8-flash-low";
+    private static readonly Dictionary<(string, string), string> KnownGeminiModels =
+        new() { [("Gemini 3.8 Flash", "low")] = KnownFlashId };
+    internal static readonly string[] GeminiEffortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+    internal static string GeminiFamily(string model)
+    {
+        var name = model.ToLowerInvariant().Split('·', 2)[0].Trim().Replace(' ', '-');
+        return System.Text.RegularExpressions.Regex.Replace(name, @"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$", "");
+    }
+
+    internal static bool RetiredGeminiModel(string id, string label = "") =>
+        GeminiFamily(id) == "gemini-4-argon" || GeminiFamily(label) == "gemini-4-argon";
+
+    private static KeyValuePair<(string, string), string>[] GeminiVariants(string model,
+        IReadOnlyDictionary<(string, string), string> catalog)
+    {
+        var entries = catalog.Count == 0 ? KnownGeminiModels : catalog;
+        var exact = entries.Where(entry => entry.Key.Item2.Length > 0 &&
+            entry.Value.Equals(model, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (exact.Length > 0) return exact;
+        return entries.Where(entry => entry.Key.Item1.Equals(model, StringComparison.OrdinalIgnoreCase) ||
+            entry.Key.Item1.Replace(' ', '-').Equals(model, StringComparison.OrdinalIgnoreCase)).ToArray();
+    }
+
+    internal static string[] GeminiEfforts(string model, IReadOnlyDictionary<(string, string), string> catalog)
+    {
+        var variants = GeminiVariants(model, catalog);
+        return GeminiEffortOrder.Where(level => variants.Any(entry => entry.Key.Item2 == level)).ToArray();
+    }
+
+    internal static string ResolveGeminiModel(string model, string effort, IReadOnlyDictionary<(string, string), string> catalog)
+    {
+        var variants = GeminiVariants(model, catalog);
+        return variants.FirstOrDefault(entry => entry.Key.Item2 == effort).Value ??
+            variants.FirstOrDefault(entry => entry.Key.Item2 == "low").Value ??
+            variants.FirstOrDefault().Value ?? model;
+    }
+
+    internal static IEnumerable<(string Id, string Name, string Effort)> ParseGeminiCatalog(string output)
+    {
+        foreach (var line in output.Split('\n'))
+        {
+            var columns = line.Trim().Split('\t', 2);
+            var label = System.Text.RegularExpressions.Regex.Replace(columns[^1].Trim(), @"^[-*•]\s+", "");
+            if (RetiredGeminiModel(columns[0].Trim(), label)) continue;
+            var match = System.Text.RegularExpressions.Regex.Match(label, @"^(.+)\s+\((None|Minimal|Low|Medium|High|XHigh|Max)\)$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (match.Success)
+                yield return (columns.Length == 2 ? columns[0].Trim() : label,
+                    match.Groups[1].Value.TrimEnd(), match.Groups[2].Value.ToLowerInvariant());
+            else if (label.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase) ||
+                     label.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase) ||
+                     label.StartsWith("Claude ", StringComparison.OrdinalIgnoreCase))
+                yield return (columns.Length == 2 ? columns[0].Trim() : label, label, "");
+        }
     }
 
     private static async Task<string> Install(Engine engine, Action<string> status, CancellationToken token)
@@ -186,6 +303,15 @@ static class Agent
                 temporary.FullName, "", [], token);
             token.ThrowIfCancellationRequested();
             if (download.Code != 0) throw new InvalidOperationException(download.Stderr);
+            using (var reader = File.OpenText(Path.Combine(temporary.FullName, filename)))
+            {
+                var prefix = new char[512];
+                var count = await reader.ReadAsync(prefix.AsMemory(), token);
+                if (count == 0 || new string(prefix, 0, count).TrimStart().StartsWith('<'))
+                    throw new InvalidOperationException(T(
+                        "Сайт вернул веб-страницу вместо установщика. Для Claude Code можно использовать официальный пакет WinGet: winget install Anthropic.ClaudeCode",
+                        "The download returned a web page instead of the installer. For Claude Code, use the official WinGet package: winget install Anthropic.ClaudeCode"));
+            }
             status(T($"Устанавливаю {engine.Binary}…", $"Installing {engine.Binary}…"));
             var install = engine.Codex
                 ? await Child(Path.Combine(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -194,7 +320,16 @@ static class Agent
                 : await Child(Path.Combine(system, "cmd.exe"), ["/d", "/c", filename],
                     temporary.FullName, "", [], token);
             token.ThrowIfCancellationRequested();
-            if (install.Code != 0) throw new InvalidOperationException(install.Stderr + "\n" + install.Stdout);
+            if (install.Code != 0)
+            {
+                var details = install.Stderr + "\n" + install.Stdout;
+                if (details.Contains("App unavailable in region", StringComparison.OrdinalIgnoreCase) ||
+                    details.Contains("<!DOCTYPE html", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(T(
+                        "Установщик Claude Code получил страницу ограничения доступа. Попробуйте официальный пакет WinGet: winget install Anthropic.ClaudeCode",
+                        "The Claude Code installer received an access restriction page. Try the official WinGet package: winget install Anthropic.ClaudeCode"));
+                throw new InvalidOperationException(details);
+            }
             return engine.Find() ?? throw new InvalidOperationException(T("CLI не найден после установки.", "CLI not found after installation."));
         }
         finally { try { temporary.Delete(true); } catch (IOException) { } }
@@ -373,6 +508,7 @@ static class Agent
                 }
                 else
                 {
+                    if (Text(row, "session_id") is { Length: > 0 } claudeSession) session = claudeSession;
                     if (type == "assistant" && row.TryGetProperty("message", out var chat) &&
                         chat.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
                     {
@@ -385,7 +521,7 @@ static class Agent
                     if (final.Length > 0) answer = final;
                     success = row.TryGetProperty("is_error", out var isError) && isError.ValueKind == JsonValueKind.False;
                     if (engine.Router && row.TryGetProperty("modelUsage", out var breakdown)) modelUsage = breakdown.Clone();
-                    if (!engine.Router && row.TryGetProperty("total_cost_usd", out var amount)
+                    if (engine.SupportsAccount && row.TryGetProperty("total_cost_usd", out var amount)
                         && amount.ValueKind == JsonValueKind.Number && amount.TryGetDouble(out double reported)) cost = reported;
                     if (row.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array)
                         notes.AddRange(errors.EnumerateArray().Select(value => value.ToString()));

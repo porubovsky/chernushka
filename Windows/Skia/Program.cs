@@ -1,0 +1,1186 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Avalonia.Styling;
+using Avalonia.Themes.Fluent;
+using static L10n;
+
+static class L10n
+{
+    public static bool IsEnglish { get; set; }
+    public static string T(string ru, string en) => IsEnglish ? en : ru;
+}
+
+sealed class DesktopApp : Application
+{
+    internal const string InterfaceFont = "avares://Chernushka/Assets/Fonts#Manrope";
+
+    [STAThread]
+    public static void Main(string[] args) => AppBuilder.Configure<DesktopApp>()
+        .UsePlatformDetect().With(new FontManagerOptions { DefaultFamilyName = InterfaceFont })
+        .StartWithClassicDesktopLifetime(args);
+
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new Style(selector => selector.OfType<Button>())
+        {
+            Setters = { new Setter(Button.CornerRadiusProperty, new CornerRadius(8)),
+                new Setter(Button.PaddingProperty, new Thickness(12, 7)),
+                new Setter(Button.FontWeightProperty, FontWeight.Medium) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<ComboBox>())
+        {
+            Setters = { new Setter(ComboBox.CornerRadiusProperty, new CornerRadius(8)),
+                new Setter(ComboBox.MinHeightProperty, 34d),
+                new Setter(ComboBox.FontWeightProperty, FontWeight.Medium) }
+        });
+        Styles.Add(new Style(selector => selector.OfType<TextBox>())
+        {
+            Setters = { new Setter(TextBox.CornerRadiusProperty, new CornerRadius(9)),
+                new Setter(TextBox.PaddingProperty, new Thickness(11, 8)) }
+        });
+    }
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            var settings = Settings.Read();
+            IsEnglish = settings.Language == "en";
+            var check = Environment.GetCommandLineArgs();
+            if (check.Length == 3 && check[1] == "--capture-visual-check")
+            {
+                var window = new WorkspaceWindow(new Settings(Language: "ru"));
+                desktop.MainWindow = window;
+                window.Opened += async (_, _) =>
+                {
+                    try { await window.CaptureVisualCheck(check[2]); desktop.Shutdown(); }
+                    catch (Exception error)
+                    {
+                        Directory.CreateDirectory(check[2]);
+                        File.WriteAllText(Path.Combine(check[2], "error.txt"), error.ToString());
+                        desktop.Shutdown(1);
+                    }
+                };
+            }
+            else desktop.MainWindow = new WorkspaceWindow(settings);
+        }
+        base.OnFrameworkInitializationCompleted();
+    }
+}
+
+sealed partial class WorkspaceWindow : Window
+{
+    private Settings settings;
+    private readonly Grid shell = new() { ClipToBounds = true, RowDefinitions = new("Auto,*"), RowSpacing = 14, Margin = new(16) };
+    private readonly Grid body = new() { ColumnDefinitions = new("Auto,*"), ColumnSpacing = 15 };
+    private readonly Grid canvas = new() { RowDefinitions = new("Auto,*,Auto"), RowSpacing = 12 };
+    private readonly ScrollViewer sidebarScroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+    private readonly StackPanel sidebar = new() { Width = 276, Spacing = 10 };
+    private readonly WrapPanel toolbar = new();
+    private readonly StackPanel transcript = new() { Spacing = 12 };
+    private readonly ScrollViewer scroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+    private readonly TextBlock status = new() { FontSize = 12, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock elapsed = new() { FontSize = 12, FontFamily = FontFamily.Parse("Consolas") };
+    private readonly Avalonia.Threading.DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly System.Diagnostics.Stopwatch stopwatch = new();
+    private readonly TextBlock project = new() { FontWeight = FontWeight.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock referenceLabel = new() { TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBox key = new() { PasswordChar = '●' };
+    private readonly TextBox request = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 58, MaxHeight = 110 };
+    private readonly TextBox scope = new();
+    private readonly ComboBox provider = new() { ItemsSource = Engine.All, SelectedIndex = 0 };
+    private readonly ComboBox googleImageModel = new() { IsEditable = true };
+    private readonly (string Name, string Id)[] imageModels = [
+        ("Nano Banana 3", ImageGeneration.GoogleModel),
+        ("Nano Banana 2.1", "gemini-nano-banana-2.1"),
+        ("Nano Banana 2", "gemini-3.1-flash-image")
+    ];
+    private (string Name, string Id)[] discoveredImageModels = [];
+    private readonly TextBlock selectedImageId = new() { FontSize = 12 };
+    private readonly TextBlock imageCatalogStatus = new() { TextWrapping = TextWrapping.Wrap, IsVisible = false, FontSize = 12 };
+    private string GoogleImageSelection => imageModels.Concat(discoveredImageModels).FirstOrDefault(item =>
+        item.Name == googleImageModel.Text).Id ?? googleImageModel.Text?.Trim() ?? "";
+    private readonly ComboBox model = new() { IsEditable = true };
+    private readonly Dictionary<(string, string), string> modelCatalog = new();
+    private readonly ComboBox effort = new() { ItemsSource = new[] { "" }, SelectedIndex = 0 };
+    private string ModelId => (!string.IsNullOrWhiteSpace(model.Text) ? model.Text : model.SelectedItem as string ?? "").Trim();
+    private readonly ComboBox profile = new() { SelectedIndex = 0 };
+    private readonly ComboBox history = new();
+    private readonly ToggleSwitch allCommands = new();
+    private readonly ToggleSwitch allFolders = new();
+    private readonly ToggleSwitch outsideSandbox = new();
+    private readonly ToggleSwitch web = new();
+    private Guid? loadingConversation;
+    private readonly Dictionary<Guid, List<(string Question, string Answer)>> context = new();
+    private readonly Dictionary<(string Provider, string Folder, string Session), Guid> chats = new();
+    private readonly Dictionary<Guid, RoutingTask> routingTasks = new();
+    private readonly Dictionary<Guid, (string Provider, string Model, string? Session)> routes = new();
+    private Guid chatId = Guid.NewGuid();
+    private readonly ToggleSwitch account = new();
+    private readonly ToggleSwitch plan = new();
+    private readonly Button send = new();
+    private readonly Button stop = new() { IsVisible = false };
+    private readonly Button repeat = new() { IsEnabled = false };
+    private readonly Dictionary<Guid, List<Control>> turns = new();
+    private readonly Dictionary<Engine, string> keys = new();
+    private Engine? lastEngine;
+    private bool changingProvider;
+    private string? session;
+    private string? reference;
+    private string? promptOverride;
+    private string agentDraft = "", imageDraft = "";
+    private string? agentPromptOverride, imagePromptOverride, agentPrevious, imagePrevious;
+    private string? draftSession;
+    private Engine? draftAgentEngine, draftImageEngine;
+    private string? draftAgentEffort;
+    private Action<bool>? changeMode;
+    private string? draftAgentModel;
+    private Guid agentChat;
+    private Guid imageChat = Guid.NewGuid();
+    private bool changingMode;
+    private readonly TextBlock activeOverride = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12 };
+    private Button? resetOverride;
+    private void UpdatePromptLabel()
+    {
+        activeOverride.Text = promptOverride is null ? "" : T(
+            "Следующий запуск отправит изменённый текст. «Повторить» отправит прежний запрос.",
+            "The next run will send the edited text. Repeat resends the previous request.");
+        activeOverride.IsVisible = promptOverride is not null;
+        if (resetOverride is not null) resetOverride.IsVisible = promptOverride is not null;
+    }
+    private void ClearPromptOverride() { promptOverride = null; UpdatePromptLabel(); }
+
+    private string? lastPrompt;
+    private CancellationTokenSource? running;
+    private bool ide;
+    private bool image;
+    private bool updatingHistory;
+    private StackPanel? sidebarItems;
+    private Action? updateLayout;
+    private Action<bool>? updateViewControls;
+    private string sidebarPage = "projects";
+    private Engine Engine => (Engine)provider.SelectedItem!;
+    private bool UsesAccount => !image && UsesCliAccount(Engine);
+    private (string, string, string) SessionKey => (Engine.Name, settings.Folder.ToUpperInvariant(), session ?? "");
+
+    public WorkspaceWindow(Settings settings)
+    {
+        this.settings = settings;
+        InstallWorkspaceStyles();
+        ide = settings.IdeLayout;
+        Title = "Chernushka";
+        Width = 1160;
+        Height = 800;
+        MinWidth = 800;
+        MinHeight = 620;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        FontFamily = new FontFamily(DesktopApp.InterfaceFont);
+        FontSize = 14;
+        try { Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://Chernushka/PoruBot.ico"))); }
+        catch (IOException) { }
+
+        profile.ItemsSource = new[] { T("Свободный", "Freeform"), T("Код", "Code"), T("Данные", "Data"), T("Вопрос", "Question") };
+        profile.SelectedIndex = 0;
+        request.PlaceholderText = T("Опишите, что нужно сделать", "Describe what you need done");
+        scope.PlaceholderText = T("Файлы, границы и критерий готовности", "Files, scope, and completion criteria");
+        send.Content = T("▶  Запустить", "▶  Run");
+        send.Classes.Add("accent");
+        stop.Content = T("■  Остановить", "■  Stop");
+        repeat.Content = T("↻  Повторить", "↻  Repeat");
+        status.Text = T("Готов к запуску", "Ready");
+
+        allCommands.Content = T("Все команды", "All commands");
+        allFolders.Content = T("Все доступные папки", "All accessible folders");
+        outsideSandbox.Content = T("Команды без песочницы", "Commands outside sandbox");
+        plan.Content = T("Только план", "Plan only");
+        web.Content = T("Доступ к веб-инструментам", "Allow web tools");
+        web.IsChecked = settings.AllowWeb;
+        account.Content = T("Аккаунт CLI", "CLI account");
+        allCommands.IsChecked = settings.AllCommands;
+        allFolders.IsChecked = settings.AllFolders;
+        outsideSandbox.IsChecked = settings.OutsideSandbox;
+        account.IsChecked = settings.UseCliAccount;
+
+        googleImageModel.ItemsSource = imageModels.Select(item => item.Name).ToArray();
+        var savedImageModel = settings.GoogleImageModelId ?? ImageGeneration.GoogleModel;
+        var savedImageIndex = Array.FindIndex(imageModels, item => item.Id == savedImageModel);
+        googleImageModel.SelectedIndex = savedImageIndex;
+        googleImageModel.Text = savedImageIndex < 0 ? savedImageModel : imageModels[savedImageIndex].Name;
+        googleImageModel.MinWidth = 220;
+        googleImageModel.PlaceholderText = T("Модель или ID Gemini API", "Model or Gemini API ID");
+        googleImageModel.IsVisible = false;
+        googleImageModel.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == ComboBox.TextProperty) UpdateGoogleImageModelId();
+        };
+        UpdateGoogleImageModelId();
+        var catalogPanel = new StackPanel { Spacing = 4, Children = { googleImageModel, selectedImageId, imageCatalogStatus,
+            Action(T("Обновить каталог", "Refresh catalog"), RefreshImageCatalog) } };
+        var composition = new StackPanel { Spacing = 8 };
+        var referenceRow = Row(Action(T("Добавить образец…", "Add reference…"), async () =>
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                FileTypeFilter = [new FilePickerFileType("PNG, JPEG, WebP") { Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp"] }]
+            });
+            if (files.FirstOrDefault()?.TryGetLocalPath() is { } path)
+            {
+                reference = path;
+                referenceLabel.Text = Path.GetFileName(path);
+            }
+        }), Action(T("Убрать", "Remove"), () =>
+        {
+            reference = null;
+            referenceLabel.Text = "";
+        }), referenceLabel);
+        resetOverride = Action(T("Сбросить замену", "Reset override"), ClearPromptOverride);
+        resetOverride.IsVisible = false;
+        var runActions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+        runActions.Children.AddRange([Action(T("Текст для отправки", "Text to send"), () => EditPrompt()),
+            resetOverride, repeat, stop, send]);
+        foreach (var action in runActions.Children) action.Margin = new Thickness(5, 2, 0, 2);
+        activeOverride.IsVisible = false;
+        composition.Children.AddRange([Heading(T("Задача", "Task")), catalogPanel, request, scope, referenceRow, activeOverride, runActions]);
+        composition.Children[^1].HorizontalAlignment = HorizontalAlignment.Right;
+        scroll.Content = transcript;
+        canvas.Children.AddRange([toolbar, scroll, composition]);
+        Grid.SetRow(scroll, 1);
+        Grid.SetRow(composition, 2);
+
+        void RefreshLayout()
+        {
+            toolbar.Children.Clear();
+            toolbar.Children.AddRange([
+                Action(T("Агент", "Agent"), () => ChangeMode(false), !image),
+                Action(T("Картинка", "Image"), () => ChangeMode(true), image),
+                Action(T("Проекты", "Projects"), () => ToggleSidebar("projects")),
+                Action(T("Настройки", "Settings"), () => ToggleSidebar("settings")),
+                profile, Action(T("Шаблон…", "Template…"), () => EditPrompt(true))
+            ]);
+            if (!image)
+                toolbar.Children.AddRange([Action(T("Модели…", "Models…"), PickModel),
+                    Action(T("Резерв…", "Fallback…"), ConfigureRouting), engineChoice,
+                    Action(T("Файлы…", "Files…"), EditProjectFile)]);
+            foreach (var control in toolbar.Children) control.Margin = new Thickness(0, 0, 6, 6);
+            profile.IsVisible = !image;
+            toolbar.Children[5].IsVisible = !image && ProfileKey.Length > 0;
+            scope.IsVisible = !image && profile.SelectedIndex > 0;
+            referenceRow.IsVisible = image;
+            catalogPanel.IsVisible = googleImageModel.IsVisible = image && Engine.Gemini;
+            imageCatalogStatus.IsVisible = googleImageModel.IsVisible && !string.IsNullOrEmpty(imageCatalogStatus.Text);
+            transcript.MaxWidth = ide && !image ? 940 : double.PositiveInfinity;
+            Grid.SetRow(composition, ide && !image ? 2 : 1);
+            Grid.SetRow(scroll, ide && !image ? 1 : 2);
+            canvas.RowDefinitions[1].Height = ide && !image ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+            canvas.RowDefinitions[2].Height = ide && !image ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+            RefreshSidebar();
+        }
+        updateLayout = RefreshLayout;
+        void ToggleSidebar(string page)
+        {
+            sidebarPage = sidebarPage == page ? "" : page;
+            RefreshSidebar();
+        }
+        void ChangeMode(bool value)
+        {
+            if (running is not null || image == value) return;
+            changingMode = true;
+            if (value)
+            {
+                agentDraft = request.Text ?? "";
+                agentPromptOverride = promptOverride;
+                agentPrevious = lastPrompt;
+                agentChat = chatId;
+                draftSession = session;
+                draftAgentEngine = Engine;
+                draftAgentEffort = effort.SelectedItem as string;
+                draftAgentModel = model.Text ?? model.SelectedItem as string;
+            }
+            else
+            {
+                imageDraft = request.Text ?? "";
+                draftImageEngine = Engine;
+                imagePromptOverride = promptOverride;
+                imagePrevious = lastPrompt;
+                imageChat = chatId;
+            }
+            image = value;
+            provider.ItemsSource = value ? Engine.All.Where(item => item.Gemini || item.Codex).ToArray() : Engine.All;
+            provider.SelectedItem = value ? draftImageEngine ?? Engine.All.First(item => item.Gemini) : draftAgentEngine ?? Engine.All[0];
+            chatId = value ? imageChat : agentChat;
+            session = value ? null : draftSession;
+            if (!value && draftAgentModel is { } previousModel)
+            {
+                model.SelectedIndex = -1;
+                model.Text = previousModel;
+                UpdateThinkingChoices(draftAgentEffort);
+            }
+            request.Text = value ? imageDraft : agentDraft;
+            promptOverride = value ? imagePromptOverride : agentPromptOverride;
+            lastPrompt = value ? imagePrevious : agentPrevious;
+            repeat.IsEnabled = lastPrompt is not null;
+            changingMode = false;
+            UpdatePromptLabel();
+            if (image && Engine.Gemini) _ = RefreshImageCatalog();
+            RefreshHistory();
+            RefreshLayout();
+            ShowConversation();
+        }
+        changeMode = ChangeMode;
+        var language = new ComboBox { ItemsSource = new[] { "Русский", "English" }, SelectedIndex = IsEnglish ? 1 : 0 };
+        language.SelectionChanged += (_, _) =>
+        {
+            settings = settings with { Language = language.SelectedIndex == 1 ? "en" : "ru" };
+            Save();
+            status.Text = T("Язык изменится после перезапуска", "Language changes after restarting");
+        };
+        var classic = new Button { Content = T("Обычный", "Classic") };
+        var chat = new Button { Content = "IDE" };
+        updateViewControls = value =>
+        {
+            classic.Classes.Set("accent", !value);
+            chat.Classes.Set("accent", value);
+        };
+        updateViewControls(ide);
+        classic.Click += (_, _) => SetView(false);
+        chat.Click += (_, _) => SetView(true);
+        void SetView(bool value)
+        {
+            ide = value;
+            updateViewControls(value);
+            settings = settings with { IdeLayout = ide };
+            Save();
+            RefreshLayout();
+        }
+        var appearanceButton = Action("◐", ShowAppearance);
+        ToolTip.SetTip(appearanceButton, T("Оформление", "Appearance"));
+        var appTitle = Row(new Image { Width = 32, Height = 32 }, new TextBlock
+        {
+            Text = "Chernushka", FontSize = 25, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center
+        });
+        using (var iconStream = typeof(WorkspaceWindow).Assembly.GetManifestResourceStream("WorkspaceIcon.png"))
+            if (iconStream is not null && appTitle.Children[0] is Image mark)
+                mark.Source = Avalonia.Media.Imaging.Bitmap.DecodeToWidth(iconStream, 64);
+        var historyButton = Action("↶", RunHistory);
+        ToolTip.SetTip(historyButton, T("История запусков", "Run history"));
+        Avalonia.Automation.AutomationProperties.SetName(historyButton, T("История запусков", "Run history"));
+        var header = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 14 };
+        header.Children.AddRange([appTitle, Row(classic, chat, appearanceButton, language, historyButton)]);
+        Grid.SetColumn(header.Children[1], 2);
+        var statusRow = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 12 };
+        statusRow.Children.AddRange([status, elapsed]);
+        Grid.SetColumn(elapsed, 1);
+        clock.Tick += (_, _) => UpdateElapsed();
+        sidebarScroll.Content = sidebar;
+        body.Children.AddRange([sidebarScroll, canvas]);
+        shell.SizeChanged += (_, args) =>
+        {
+            header.MaxWidth = args.NewSize.Width;
+            body.MaxWidth = args.NewSize.Width;
+        };
+        Grid.SetColumn(canvas, 1);
+        Grid.SetRow(body, 1);
+        shell.Children.AddRange([new StackPanel { Spacing = 7, Children = { Card(header), statusRow } }, body]);
+        Content = shell;
+
+        automatic.Content = T("Авто", "Auto");
+        automatic.IsChecked = settings.AutomaticModel;
+        automatic.IsCheckedChanged += (_, _) =>
+        {
+            settings = settings with { AutomaticModel = automatic.IsChecked == true };
+            SynchronizeEngineChoice();
+            Save();
+            RefreshRoutingCatalog();
+        };
+        ConfigureEngineChoice();
+        request.KeyDown += (_, args) =>
+        {
+            if (args.Key == Avalonia.Input.Key.Enter && args.KeyModifiers == Avalonia.Input.KeyModifiers.Control)
+            { args.Handled = true; _ = Run(); }
+        };
+        model.SelectionChanged += (_, _) => UpdateThinkingChoices();
+        model.PropertyChanged += (_, args) => { if (args.Property == ComboBox.TextProperty) UpdateThinkingChoices(); };
+        effort.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<string>((level, _) => new TextBlock
+        {
+            Text = level switch
+            {
+                "" => T("По умолчанию", "Default"), "none" => T("Без размышлений", "None"),
+                "minimal" => T("Минимальный", "Minimal"), "low" => T("Низкий", "Low"),
+                "medium" => T("Средний", "Medium"), "high" => T("Высокий", "High"),
+                "xhigh" => T("Очень высокий", "Extra high"), "max" => T("Максимальный", "Maximum"),
+                _ => level
+            }
+        });
+        provider.SelectionChanged += (_, _) => { ChangeProvider(); SynchronizeEngineChoice(); RefreshRoutingCatalog(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
+        profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
+        request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
+        scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
+        history.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<object>((item, _) =>
+            item is SavedSession saved
+                ? new StackPanel
+                {
+                    Spacing = 2,
+                    Children =
+                    {
+                        new TextBlock { Text = saved.Title, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                        new TextBlock { Text = saved.Engine, FontSize = 12, Foreground = hintText }
+                    }
+                }
+                : new TextBlock { Text = item?.ToString(), TextTrimming = TextTrimming.CharacterEllipsis });
+        history.SelectionChanged += async (_, _) =>
+        {
+            if (!updatingHistory && running is null)
+                await OpenSession(history.SelectedItem as SavedSession);
+        };
+        foreach (var item in new[] { allCommands, allFolders, outsideSandbox, account, web })
+            item.IsCheckedChanged += (_, _) => SaveAccess();
+        send.Click += async (_, _) => await Run();
+        stop.Click += (_, _) => { stopRequested = true; running?.Cancel(); };
+        repeat.Click += async (_, _) => await Run(lastPrompt);
+        Closing += (_, _) => { clock.Stop(); running?.Cancel(); };
+        ActualThemeVariantChanged += (_, _) => RefreshPalette();
+        Opened += (_, _) => { RefreshPalette(); RefreshRoutingCatalog(); };
+        ApplyTheme();
+        ChangeProvider();
+        RefreshLayout();
+    }
+
+    private static TextBlock Heading(string value) => new() { Text = value, FontSize = 15, FontWeight = FontWeight.Bold };
+
+    private static StackPanel Row(params Control[] controls)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        row.Children.AddRange(controls);
+        return row;
+    }
+
+    private static Button Action(string label, Action handler, bool active = false)
+    {
+        var button = new Button { Content = label };
+        button.Classes.Set("accent", active);
+        button.Click += (_, _) => handler();
+        return button;
+    }
+
+    private static Button Action(string label, Func<Task> handler)
+    {
+        var button = new Button { Content = label };
+        button.Click += async (_, _) => await handler();
+        return button;
+    }
+
+    private void Save()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try { settings.Save(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { status.Text = T("Настройки не сохранены", "Settings could not be saved"); }
+    }
+
+    private void SaveAccess()
+    {
+        if (changingProvider) return;
+        bool previousAccount = UsesAccount;
+        var accountModes = new Dictionary<string, bool>(settings.AccountModes ?? []);
+        if (!image && provider.SelectedItem is Engine current && current.SupportsAccount)
+            accountModes[current.Name] = account.IsChecked == true;
+        settings = settings with { AccountModes = accountModes, AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
+            OutsideSandbox = outsideSandbox.IsChecked == true, AllowWeb = web.IsChecked == true };
+        key.IsVisible = !UsesAccount;
+        if (Engine.Codex && previousAccount != UsesAccount)
+        {
+            codexSignedIn = false;
+            codexCatalog = [];
+            model.ItemsSource = UsesAccount ? new[] { "" } : Engine.Models;
+            model.SelectedIndex = 0;
+            RefreshRoutingCatalog();
+        }
+        Save();
+    }
+
+    private void RefreshSidebar()
+    {
+        sidebarItems?.Children.Clear();
+        sidebar.Children.Clear();
+        sidebarScroll.IsVisible = sidebar.IsVisible = sidebarPage.Length > 0;
+        body.ColumnSpacing = sidebar.IsVisible ? 15 : 0;
+        if (!sidebar.IsVisible) return;
+        var items = sidebarItems = new StackPanel { Spacing = 8 };
+        if (sidebarPage == "projects")
+        {
+            var folders = (settings.Sessions ?? []).Select(item => item.Folder).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var recent = new ComboBox { ItemsSource = folders, PlaceholderText = T("Недавние проекты", "Recent projects") };
+            recent.SelectionChanged += (_, _) => { if (recent.SelectedItem is string path) SetFolder(path); };
+            items.Children.AddRange([Heading(T("Проекты и переписки", "Projects and conversations")), project,
+                Action(T("Открыть папку…", "Open folder…"), ChooseFolder), recent, history]);
+            if (Engine.Codex && !image)
+                items.Children.Add(Action(T("Импортировать из Codex", "Import from Codex"), ImportCodex));
+            if (Engine.Gemini && !image)
+                items.Children.Add(Action(T("Импортировать из Antigravity", "Import from Antigravity"), ImportGemini));
+            if (!image)
+            {
+                items.Children.Add(Action(T("Скрыть разговор", "Hide conversation"), HideConversation));
+                if (settings.HiddenSessions is { Length: > 0 })
+                    items.Children.Add(Action(T("Вернуть скрытые", "Restore hidden"), () =>
+                    {
+                        settings = settings with { HiddenSessions = [] };
+                        Save();
+                        RefreshHistory();
+                        RefreshSidebar();
+                    }));
+            }
+        }
+        else
+        {
+            items.Children.AddRange([Heading(T("Подключение", "Connection")), provider, Action(T("Настройки подключения…", "Connection settings…"), ConnectionSettings),
+                Heading(T("Запуск", "Run settings")), model, effort,
+                Action(T("Загрузить модели Antigravity", "Load Antigravity models"), LoadModels),
+                plan, TimeoutPicker(),
+                Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox, web]);
+        }
+        // Controls move between cards when the sidebar changes.
+        foreach (var control in items.Children) control.HorizontalAlignment = HorizontalAlignment.Stretch;
+        sidebar.Children.Add(Card(items));
+        sidebar.IsEnabled = running is null;
+    }
+
+    private void ChangeProvider()
+    {
+        if (provider.SelectedItem is not Engine selected) return;
+        changingProvider = true;
+        account.IsChecked = UsesCliAccount(selected);
+        changingProvider = false;
+        if (lastEngine is { } previous) keys[previous] = key.Text ?? "";
+        lastEngine = selected;
+        googleImageModel.IsVisible = image && selected.Gemini;
+        imageCatalogStatus.IsVisible = googleImageModel.IsVisible && !string.IsNullOrEmpty(imageCatalogStatus.Text);
+        model.ItemsSource = selected.Codex && UsesAccount
+            ? new[] { "" }.Concat(codexCatalog.Select(option => option.Id)).ToArray()
+            : selected.Gemini && modelCatalog.Count > 0
+                ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
+        model.SelectedIndex = 0;
+        model.IsEnabled = !image;
+        UpdateThinkingChoices();
+        key.PlaceholderText = selected.Key;
+        try { key.Text = keys.GetValueOrDefault(selected) ??
+            (OperatingSystem.IsWindows() ? Settings.ReadKey(selected) : null) ?? Environment.GetEnvironmentVariable(selected.Key); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        { key.Text = ""; }
+        if (image && selected.Gemini && !changingMode) _ = RefreshImageCatalog();
+        account.IsVisible = !image && selected.SupportsAccount;
+        key.IsVisible = !UsesAccount;
+        session = routes.TryGetValue(chatId, out var route) && route.Provider == selected.Name ? route.Session : null;
+        lastPrompt = null;
+        repeat.IsEnabled = false;
+        RefreshHistory();
+        ShowConversation();
+    }
+
+    private void UpdateThinkingChoices(string? preferred = null)
+    {
+        if (provider.SelectedItem is not Engine selected) return;
+        var chosen = preferred ?? effort.SelectedItem as string ?? "";
+        var levels = selected.Gemini ? Agent.GeminiEfforts(ModelId, modelCatalog)
+            : selected.Codex ? codexCatalog.FirstOrDefault(item => item.Id == ModelId ||
+                (ModelId.Length == 0 && item.IsDefault))?.Efforts ?? [] : [];
+        var options = new[] { "" }.Concat(levels).ToArray();
+        if (effort.ItemsSource is not string[] current || !current.SequenceEqual(options))
+            effort.ItemsSource = options;
+        effort.SelectedItem = options.Contains(chosen) ? chosen : "";
+        effort.IsEnabled = !image && levels.Length > 0;
+    }
+
+    private void UpdateGoogleImageModelId() => selectedImageId.Text =
+        T("ID модели: ", "Model ID: ") + (GoogleImageSelection.Length == 0 ? ImageGeneration.GoogleModel : GoogleImageSelection);
+
+    private async Task RefreshImageCatalog()
+    {
+        if (running is not null) return;
+        if (string.IsNullOrWhiteSpace(key.Text))
+        {
+            ShowCatalogStatus(T("Добавьте API-ключ Google в настройках подключения.", "Add a Google API key in connection settings."));
+            return;
+        }
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            var models = await ImageGeneration.GoogleCatalog(key.Text.Trim(), timeout.Token);
+            if (!image || !Engine.Gemini || running is not null) return;
+            ShowCatalogStatus(models.Count == 0 ? T("В каталоге Google пока нет моделей изображений.", "Google returned no image models.") : "");
+            var current = googleImageModel.Text;
+            discoveredImageModels = models.Where(entry => !imageModels.Any(preset => preset.Id == entry.Id))
+                .DistinctBy(entry => entry.Id).Select(entry => (Name: $"{entry.Name} · {entry.Id}", entry.Id)).ToArray();
+            googleImageModel.ItemsSource = imageModels.Concat(discoveredImageModels).Select(entry => entry.Name).ToArray();
+            googleImageModel.Text = current;
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or
+            KeyNotFoundException or InvalidOperationException)
+        {
+            ShowCatalogStatus(error is ImageGeneration.CatalogFailure ? error.Message :
+                T("Не удалось загрузить каталог. Проверьте интернет и повторите.", "Could not load the catalog. Check your connection and retry."));
+        }
+    }
+
+    private void ShowCatalogStatus(string message)
+    {
+        imageCatalogStatus.Text = message;
+        imageCatalogStatus.IsVisible = googleImageModel.IsVisible && message.Length > 0;
+    }
+
+    private async Task LoadModels()
+    {
+        if (!Engine.Gemini || image || running is not null) return;
+        var secret = UsesAccount ? "" : key.Text?.Trim() ?? "";
+        if (!UsesAccount && secret.Length == 0)
+        {
+            status.Text = T("Добавьте API-ключ", "Add an API key");
+            return;
+        }
+        var selected = Engine;
+        var query = new AgentRequest(selected, secret, settings.Folder, "", "", false,
+            settings, "", true, modelCatalog, null, UsesAccount);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            status.Text = T("Загружаю каталог…", "Loading model catalog…");
+            var output = await Agent.Run(query, _ => { }, deadline.Token);
+            if (Engine != selected || image || running is not null) return;
+            var entries = Agent.ParseGeminiCatalog(output.Stdout).ToArray();
+            if (output.Code != 0 || entries.Length == 0)
+            {
+                status.Text = T("Каталог недоступен", "Model catalog unavailable");
+                return;
+            }
+            var previousModel = ModelId;
+            var previousEffort = effort.SelectedItem as string;
+            modelCatalog.Clear();
+            foreach (var entry in entries) modelCatalog[(entry.Name, entry.Effort)] = entry.Id;
+            model.ItemsSource = entries.Select(entry => entry.Name).Distinct().ToArray();
+            if (previousModel.Length == 0) model.SelectedIndex = 0;
+            else { model.SelectedIndex = -1; model.Text = previousModel; }
+            UpdateThinkingChoices(previousEffort);
+            status.Text = T("Каталог обновлён", "Model catalog refreshed");
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        {
+            status.Text = T("Каталог недоступен", "Model catalog unavailable");
+        }
+    }
+
+    private SavedSession[] ConversationSessions()
+    {
+        var groups = (settings.Transcript ?? []).Where(turn => turn.ConversationId is not null || turn.Task is not null)
+            .GroupBy(turn => (turn.Provider, turn.Folder.ToUpperInvariant(), turn.Session))
+            .ToDictionary(group => group.Key, group => group.Last().ConversationId ?? group.Last().Task?.Id);
+        return (settings.Sessions ?? []).Select(item => item.ConversationId is not null ? item :
+            item with { ConversationId = groups.GetValueOrDefault((item.Engine, item.Folder.ToUpperInvariant(), item.Id)) }).ToArray();
+    }
+
+    private async Task OpenSession(SavedSession? picked)
+    {
+        ClearPromptOverride();
+        if (picked is not null && Engine.All.FirstOrDefault(item => item.Name == picked.Engine) is { } savedProvider)
+            provider.SelectedItem = savedProvider;
+        session = string.IsNullOrEmpty(picked?.Id) ? null : picked.Id;
+        chatId = picked?.ConversationId ??
+            (session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid());
+        if (picked is not null && !routes.ContainsKey(chatId))
+        {
+            var savedTurns = SavedSession.ConversationTurns(settings.Transcript ?? [], picked, ConversationSessions());
+            routes[chatId] = (Engine.Name, savedTurns.LastOrDefault(turn => turn.Provider == Engine.Name &&
+                turn.Session == (session ?? ""))?.Model ?? "", session);
+            if (session is not null) chats[SessionKey] = chatId;
+            if (savedTurns.Length > 0)
+            {
+                if (savedTurns.LastOrDefault(turn => turn.Task is not null)?.Task is { } savedTask)
+                    routingTasks[chatId] = savedTask;
+                context[chatId] = savedTurns.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
+                turns[chatId] = savedTurns.Select(turn => (Control)StoredTurn(turn)).ToList();
+            }
+        }
+        if (routes.TryGetValue(chatId, out var savedRoute))
+        {
+            model.SelectedIndex = -1;
+            model.Text = savedRoute.Model;
+        }
+        RefreshHistory();
+        lastPrompt = null;
+        repeat.IsEnabled = false;
+        ShowConversation();
+        if (session is { } id && !turns.ContainsKey(chatId))
+            await LoadImportedTranscript(Engine, chatId, settings.Folder, id);
+    }
+
+    private void SaveKey()
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(key.Text)) return;
+        try
+        {
+            Settings.SaveKey(Engine, key.Text.Trim());
+            if (image && Engine.Gemini) _ = RefreshImageCatalog();
+            status.Text = T("Ключ сохранён", "Key saved");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        { status.Text = T("Ключ не сохранён", "Key could not be saved"); }
+    }
+
+    private async Task ChooseFolder()
+    {
+        var selected = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions());
+        if (selected.FirstOrDefault()?.TryGetLocalPath() is { } path) SetFolder(path);
+    }
+
+    private void SetFolder(string path)
+    {
+        scopedRetry = false;
+        if (image && !settings.Folder.Equals(path, StringComparison.OrdinalIgnoreCase))
+        {
+            agentChat = Guid.NewGuid();
+            draftSession = null;
+            agentPrevious = agentPromptOverride = null;
+        }
+        ClearPromptOverride();
+        settings = settings with { Folder = path };
+        chatId = Guid.NewGuid();
+        session = null;
+        lastPrompt = null;
+        repeat.IsEnabled = false;
+        RefreshHistory();
+        ShowConversation();
+        Save();
+    }
+
+    private void RefreshHistory()
+    {
+        project.Text = settings.Folder.Length == 0 ? T("Папка не выбрана", "No folder selected") : settings.Folder;
+        ToolTip.SetTip(project, settings.Folder);
+        if (provider.SelectedItem is not Engine selected) return;
+        updatingHistory = true;
+        try
+        {
+            history.IsVisible = !image;
+            var available = SavedSession.ProjectRows(ConversationSessions(), settings.Folder, settings.HiddenSessions ?? []);
+            history.ItemsSource = new object[] { T("Новый разговор", "New conversation") }.Concat(available);
+            history.SelectedIndex = Math.Max(0, 1 + Array.FindIndex(available, item =>
+                item.ConversationId is { } group ? group == chatId : item.Id == session && item.Engine == selected.Name));
+        }
+        finally { updatingHistory = false; }
+    }
+
+    private async Task ImportCodex()
+    {
+        if (Engine.Find() is not { } executable)
+        {
+            status.Text = T("Установите Codex CLI", "Install Codex CLI");
+            return;
+        }
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var available = await CodexSessions.List(executable, Engine.Name, deadline.Token);
+            settings = settings with { Sessions = (settings.Sessions ?? []).Concat(available)
+                .DistinctBy(item => (item.Engine, item.Id)).ToArray() };
+            Save();
+            RefreshHistory();
+            RefreshSidebar();
+            status.Text = T("История Codex обновлена", "Codex history refreshed");
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
+        { status.Text = T("Не удалось загрузить историю", "Could not load history"); }
+    }
+
+    private void ShowConversation()
+    {
+        transcript.Children.Clear();
+        if (provider.SelectedItem is not Engine _) return;
+        if (turns.TryGetValue(chatId, out var messages)) transcript.Children.AddRange(messages);
+        if (transcript.Children.Count == 0)
+            transcript.Children.Add(Card(new TextBlock { Text = T("Здесь появится ответ агента.", "The agent’s response will appear here.") }));
+        scroll.ScrollToEnd();
+    }
+
+    private string Outgoing()
+    {
+        var text = request.Text?.Trim() ?? "";
+        var mode = ProfileKey;
+        if (image || mode.Length == 0) return text;
+        return string.Join("\n\n", new[] { TemplateFor(mode), text, scope.Text?.Trim() ?? "" }.Where(item => item.Length > 0));
+    }
+
+    private string ProfileKey => profile.SelectedIndex switch
+        {
+            1 => "code", 2 => "data", 3 => "question", _ => ""
+        };
+
+    private string TemplateFor(string mode)
+    {
+        var fallback = mode switch
+        {
+            "code" => T("Выполни задачу с минимальными правками. Проверь результат.", "Make the smallest relevant changes. Verify the result."),
+            "data" => T("Проанализируй данные и кратко объясни выводы.", "Analyze the data and briefly explain the findings."),
+            _ => T("Ответь прямо и кратко.", "Answer directly and concisely.")
+        };
+        return settings.PromptTemplates?.GetValueOrDefault(mode) ?? fallback;
+    }
+
+    private async Task EditPrompt(bool template = false)
+    {
+        var mode = ProfileKey;
+        if (template && mode.Length == 0) return;
+        var editor = new TextBox { Text = template ? TemplateFor(mode) : promptOverride ?? Outgoing(),
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
+        var dialog = new Window { Title = T("Текст для отправки", "Text to send"), Width = 650, Height = 460,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, RequestedThemeVariant = RequestedThemeVariant };
+        var layout = new Grid { RowDefinitions = new("*,Auto"), Margin = new Thickness(14), RowSpacing = 10 };
+        var save = Action(T("Применить", "Apply"), () =>
+        {
+            if (template)
+            {
+                var templates = new Dictionary<string, string>(settings.PromptTemplates ?? []);
+                templates[mode] = editor.Text ?? "";
+                settings = settings with { PromptTemplates = templates };
+                promptOverride = null;
+                Save();
+            }
+            else promptOverride = editor.Text;
+            UpdatePromptLabel();
+            dialog.Close();
+        });
+        Grid.SetRow(save, 1);
+        layout.Children.AddRange([editor, save]);
+        dialog.Content = layout;
+        await dialog.ShowDialog(this);
+    }
+
+    private void UpdateElapsed() => elapsed.Text = $"{(int)stopwatch.Elapsed.TotalMinutes}:{stopwatch.Elapsed.Seconds:00}";
+
+    private async Task Run(string? previous = null, bool keepAutoAccess = false, Guid? routingId = null)
+    {
+        if (running is not null || confirmingEconomyRun) return;
+        var text = previous ?? promptOverride ?? Outgoing();
+        if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
+        { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
+        var protectedAuto = !image && settings.AutomaticModel;
+        var task = string.Join("\n", text, scope.Text);
+        var source = chatId;
+        if (!image && loadingConversation == source)
+        {
+            status.Text = T("Загружаю разговор…", "Loading conversation…");
+            return;
+        }
+        context.TryGetValue(source, out var historyTurns);
+        var hasRoute = routes.TryGetValue(source, out var previousRoute);
+        LocalTurn[] firstTaskTurns = [];
+        if (protectedAuto && ReturnsToFirstTask(task))
+        {
+            var sessions = ConversationSessions();
+            var active = sessions.FirstOrDefault(item => item.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase) &&
+                (item.ConversationId == source || (hasRoute && item.Engine == previousRoute.Provider && item.Id == previousRoute.Session)));
+            if (active is not null)
+            {
+                var saved = SavedSession.ConversationTurns(settings.Transcript ?? [], active, sessions);
+                var firstTask = saved.FirstOrDefault(turn => turn.Task is not null)?.Task?.Id;
+                if (firstTask is not null) firstTaskTurns = saved.Where(turn => turn.Task?.Id == firstTask).ToArray();
+            }
+        }
+        var taskResume = firstTaskTurns.LastOrDefault();
+        var decision = TaskDecision(task, routingTasks.GetValueOrDefault(source),
+            historyTurns?.Select(turn => turn.Question) ?? [], taskResume?.Task);
+        var kind = decision.Kind;
+        var failureEscalation = decision.Reason is "reported_failure" or "repeated_test_failure";
+        if (protectedAuto)
+        {
+            routingId ??= Guid.NewGuid();
+            RoutingLog.Write(routingId, previous is null && !scopedRetry ? "classified" : "repeat",
+                new { taskClass = kind.ToString().ToLowerInvariant(), inputBytes = System.Text.Encoding.UTF8.GetByteCount(task),
+                      availableTurns = historyTurns?.Count ?? 0, reason = decision.Reason, taskID = decision.Task?.Id,
+                      attempt = decision.Reason == "retry_same_agent" ? 1 : decision.Reason == "repeated_test_failure" ? 2 : (int?)null });
+        }
+        ModelChoice? proposed = null;
+        if (protectedAuto && !scopedRetry && previous is null)
+        {
+            if (kind == TaskClass.Unclear)
+            {
+                RoutingLog.Write(routingId, "needs_clarification");
+                status.Text = decision.Reason == "task_not_found"
+                    ? T("Авто · в этой переписке нет сохранённой первой задачи.", "Auto · there is no saved first task in this conversation.")
+                    : T("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?");
+                return;
+            }
+            var routeProvider = taskResume?.Provider ?? (hasRoute ? previousRoute.Provider : null);
+            var routeModel = taskResume?.Model ?? (hasRoute ? previousRoute.Model : "");
+            var currentProvider = Engine.All.FirstOrDefault(item => item.Name == routeProvider);
+            ModelChoice? current = currentProvider is not null && Credential(currentProvider) is not null &&
+                (!currentProvider.Gemini || !Agent.RetiredGeminiModel(routeModel))
+                ? new ModelChoice(currentProvider,
+                    currentProvider.Codex && UsesCliAccount(currentProvider) ? "" : routeModel, routeModel)
+                : null;
+            if (taskResume is not null && current is null)
+            {
+                RoutingLog.Write(routingId, "restore_unavailable");
+                status.Text = T("Авто · подключите провайдера первой задачи.", "Auto · reconnect the provider for the first task.");
+                return;
+            }
+            int? quality = currentProvider is null ? null :
+                currentProvider.Codex && UsesCliAccount(currentProvider) ? 1 :
+                Quality(new ModelChoice(currentProvider, routeModel, routeModel));
+            var minimum = decision.KeepsRoute && hasRoute ? quality ?? (kind == TaskClass.Simple ? 0 : 1)
+                : MinimumQuality(decision, quality);
+            if (decision.KeepsRoute && current is not null)
+            {
+                proposed = current;
+                RoutingLog.Write(routingId, "ranking_skipped", new { reason = decision.Reason });
+            }
+            else if (decision.Escalates && current is not null && quality is null)
+            {
+                RoutingLog.Write(routingId, "ranking_skipped", new { reason = "unrated_current_model" });
+                if (!failureEscalation) proposed = current;
+            }
+            else
+                proposed = AutomaticModel(kind, routingId, minimum, decision.Escalates, decision.Reason == "repeated_test_failure");
+            if (decision.Escalates && proposed is null)
+            {
+                RoutingLog.Write(routingId, "escalation_unavailable");
+                if (failureEscalation)
+                {
+                    status.Text = T("Авто · нет доступной модели более высокого класса.", "Auto · no higher-tier model is available.");
+                    return;
+                }
+                proposed = current;
+            }
+            if (proposed is null)
+            {
+                RoutingLog.Write(routingId, "no_candidate");
+                status.Text = T("Авто · уточните задачу или подключите подходящую модель.",
+                    "Auto · clarify the task or connect a suitable model.");
+                return;
+            }
+        }
+        var selected = proposed?.Provider ?? Engine;
+        var useAccount = !image && UsesCliAccount(selected);
+        if (selected.Codex && useAccount && !codexSignedIn && selected.Find() is { } executable)
+            await RefreshCodex(selected, executable);
+        var requestedEffort = proposed is null ? effort.SelectedItem as string ?? "" : "";
+        var modelName = proposed?.Id ?? ModelId;
+        if (selected.Gemini)
+            modelName = Agent.ResolveGeminiModel(modelName, requestedEffort, modelCatalog);
+        if (selected.Codex && useAccount)
+        {
+            modelName = CodexModel(modelName, useAccount, protectedAuto, codexCatalog.Select(option => option.Id));
+            if (modelName.Length == 0) requestedEffort = "";
+        }
+        var secret = Credential(selected);
+        if (secret is null)
+        {
+            RoutingLog.Write(routingId, "launch_failed", new { reason = "connection_unavailable" });
+            status.Text = useAccount ? T("Войдите в аккаунт через CLI", "Sign in through the CLI")
+                : T("Добавьте API-ключ в настройках", "Add an API key in settings");
+            return;
+        }
+
+        var nativeSession = taskResume is not null
+            ? (string.IsNullOrEmpty(taskResume.Session) ? null : taskResume.Session)
+            : !image && hasRoute ? NativeSession(previousRoute.Session, previousRoute.Provider == selected.Name, previousRoute.Model, modelName)
+            : null;
+        var quick = !decision.KeepsRoute && proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
+        var resetsContext = proposed is not null && decision.ResetsContext;
+        bool share = !image && !quick && !resetsContext;
+        if (proposed is not null)
+            RoutingLog.Write(routingId, "proposed", new { provider = selected.Name, model = RoutingLog.Model(modelName),
+                quickGreeting = quick });
+        if (protectedAuto && hasRoute && RouteChanged(previousRoute.Provider, previousRoute.Model, selected.Name, modelName))
+        {
+            var consent = await ConfirmEconomyRun(selected, modelName,
+                kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
+                !quick && !resetsContext && (nativeSession is not null || historyTurns is { Count: > 0 }),
+                previousRoute.Provider + " · " + previousRoute.Model, restoreTask: taskResume is not null,
+                repeatedFailure: decision.Reason == "repeated_test_failure");
+            if (consent is null) { RoutingLog.Write(routingId, "cancelled"); return; }
+            RoutingLog.Write(routingId, "switch_decision", new { choice = consent.ToString(),
+                previousProvider = previousRoute.Provider, previousModel = RoutingLog.Model(previousRoute.Model) });
+            if (consent == RouteDecision.KeepCurrent)
+            {
+                if (Engine.All.FirstOrDefault(item => item.Name == previousRoute.Provider) is not { } currentProvider) return;
+                automatic.IsChecked = false;
+                SelectModel(new ModelChoice(currentProvider, previousRoute.Model, previousRoute.Model));
+                await Run(text, keepAutoAccess: true, routingId: routingId);
+                return;
+            }
+            share = consent == RouteDecision.WithContext;
+        }
+
+        if (proposed is not null) SelectModel(proposed);
+        string? imageModelId = image && selected.Gemini ? GoogleImageSelection : null;
+        if (imageModelId is not null)
+        {
+            if (imageModelId.Length == 0) imageModelId = ImageGeneration.GoogleModel;
+            settings = settings with { GoogleImageModelId = imageModelId };
+            Save();
+        }
+
+        var resume = share ? nativeSession : null;
+        var payload = quick ? text + T("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.") : text;
+        var originalTask = proposed is not null && (decision.Escalates || taskResume is not null) ? decision.Task?.Anchor : null;
+        var handoffTurns = taskResume is null ? historyTurns ?? [] :
+            firstTaskTurns.Select(turn => (turn.Question, turn.Answer)).ToList();
+        if (share && resume is null)
+            payload = HandoffPrompt(text, handoffTurns, originalTask);
+        var taskForSave = proposed is not null && decision.Task is { } chosenTask
+            ? chosenTask with { Anchor = Redact(chosenTask.Anchor) } : routingTasks.GetValueOrDefault(source);
+        var requestAccess = scopedRetry || protectedAuto || keepAutoAccess
+            ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = !quick && settings.AllowWeb }
+            : settings;
+        var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, requestedEffort,
+            quick || (!scopedRetry && plan.IsChecked == true), requestAccess, payload, false,
+            new Dictionary<(string, string), string>(modelCatalog), resume, useAccount);
+        RoutingLog.Write(routingId, "launch", new { provider = selected.Name, model = RoutingLog.Model(modelName),
+            connection = useAccount ? "account" : "api_key", context = resume is not null ? "native_session" :
+                payload != text && share ? "excerpt" : "none",
+            excerptTurns = share && resume is null ? Math.Min(originalTask is null ? 5 : 2, handoffTurns.Count) : 0 });
+        using var cancellation = new CancellationTokenSource();
+        if (settings.TimeoutSeconds is >= 30 and <= 900)
+            cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
+        stopRequested = false;
+        running = cancellation;
+        stopwatch.Restart();
+        UpdateElapsed();
+        clock.Start();
+        lastPrompt = text;
+        send.IsVisible = false;
+        stop.IsVisible = true;
+        googleImageModel.IsEnabled = false;
+        repeat.IsEnabled = sidebar.IsEnabled = engineChoice.IsEnabled = false;
+        var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
+        var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
+        var thinking = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .8 };
+        var thoughts = new Expander { Header = T("Размышления агента", "Agent reasoning"), Content = thinking, IsVisible = false };
+        var editList = new StackPanel { Spacing = 6 };
+        var details = new Expander { Header = T("Диагностика", "Diagnostics"), IsVisible = false };
+        var usage = new TextBlock { Opacity = .75, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        var agentHeading = Heading(selected.Name + (modelName.Length > 0 ? " · " + modelName : ""));
+        var card = Card(new StackPanel
+        {
+            Spacing = 8,
+            Children = { Heading(T("Вы", "You")), new SelectableTextBlock { Text = Redact(text), TextWrapping = TextWrapping.Wrap },
+                progress, agentHeading, thoughts, message, editList, usage, details }
+        });
+        if (!turns.TryGetValue(source, out var messages)) turns[source] = messages = [];
+        messages.Add(card);
+        ShowConversation();
+        var reports = new Progress<string>(line =>
+        {
+            if (running != cancellation || cancellation.IsCancellationRequested) return;
+            status.Text = progress.Text = Redact(line);
+        });
+        var thoughtReports = new Progress<string>(line =>
+        {
+            if (running != cancellation || cancellation.IsCancellationRequested || string.IsNullOrWhiteSpace(line)) return;
+            var prior = thinking.Text ?? "";
+            if (prior.Length >= 20_000 || prior.EndsWith(line, StringComparison.Ordinal)) return;
+            thinking.Text = (prior.Length == 0 ? line : prior + "\n\n" + line)[..Math.Min(20_000, prior.Length == 0 ? line.Length : prior.Length + 2 + line.Length)];
+            thoughts.IsVisible = true;
+        });
+        status.Text = T("Выполняю запрос…", "Working on the request…");
+        bool rejectedEdit = false, appliedEdit = false, blockedCommand = false;
+        bool succeeded = true;
+        try
+        {
+            if (image)
+            {
+                var path = await ImageGeneration.Generate(selected, text, secret, settings.Folder, cancellation.Token, reference, googleModel: imageModelId);
+                message.Text = path;
+                try
+                {
+                    using var stream = File.OpenRead(path);
+                    if (card.Child is StackPanel panel)
+                        panel.Children.Add(new Image { MaxHeight = 440, Stretch = Stretch.Uniform,
+                            Source = Avalonia.Media.Imaging.Bitmap.DecodeToWidth(stream, 900) });
+                }
+                catch (Exception error) when (error is IOException or ArgumentException or InvalidOperationException) { }
+            }
+            else
+            {
+                var output = await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
+                cancellation.Token.ThrowIfCancellationRequested();
+                var reply = Agent.Parse(selected, output, secret);
+                succeeded = reply.Success;
+                var edits = ReadEdits(output.Stdout, requestData.Folder, secret);
+                appliedEdit = edits.Any(edit => !edit.IsCommand && edit.State == "applied");
+                blockedCommand = edits.Any(edit => edit.IsCommand && edit.State == "rejected");
+                rejectedEdit = edits.Any(edit => !edit.IsCommand && edit.State == "rejected");
+                ShowBlockedCommands(editList, edits, text, requestData.Folder);
+                ShowEdits(editList, edits, text, requestData.Folder);
+                message.Text = ReadableResponse(reply.Answer);
+                usage.Text = reply.Usage;
+                var cost = reply.Cost;
+                if (selected.Router && cost is null && reply.ModelUsage.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    cost = await Agent.EstimateRouter(reply.ModelUsage, cancellation.Token);
+                if (cost is { } amount) usage.Text += $"    ≈ ${amount:0.00####}";
+                if (!string.IsNullOrWhiteSpace(reply.Diagnostics))
+                {
+                    details.Content = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, Text = reply.Diagnostics };
+                    details.IsVisible = true;
+                }
+                if (reply.Success)
+                {
+                    if (taskForSave is not null) routingTasks[source] = taskForSave;
+                    if (!context.TryGetValue(source, out var priorTurns)) context[source] = priorTurns = [];
+                    priorTurns.Add((Redact(text), Redact(reply.Answer)));
+                    if (priorTurns.Count > 5) priorTurns.RemoveAt(0);
+                    routes[source] = (selected.Name, modelName, reply.SessionId ?? resume);
+                }
+                if (reply.Success)
+                {
+                    session = reply.SessionId ?? resume;
+                    if (session is not null) chats[SessionKey] = source;
+                    var id = session ?? "";
+                    var old = ConversationSessions();
+                    var related = old.Where(item => item.Folder.Equals(requestData.Folder, StringComparison.OrdinalIgnoreCase) &&
+                        (item.ConversationId == source || (item.ConversationId is null &&
+                            chats.GetValueOrDefault((item.Engine, item.Folder.ToUpperInvariant(), item.Id)) == source))).ToArray();
+                    var title = related.LastOrDefault()?.Title ?? Redact(text).Split('\n')[0].Trim();
+                    var latest = new SavedSession(id, selected.Name, requestData.Folder, title[..Math.Min(title.Length, 84)], source);
+                    settings = settings with { Sessions = new[] { latest }.Concat(old
+                        .Where(item => !(item.Engine == latest.Engine && item.Id == latest.Id &&
+                            item.Folder.Equals(latest.Folder, StringComparison.OrdinalIgnoreCase) &&
+                            (id.Length > 0 || item.ConversationId == source)))
+                        .Select(item => related.Contains(item) ? item with { ConversationId = source } : item)).ToArray() };
+                    settings = settings with { Transcript = (settings.Transcript ?? []).Append(new LocalTurn(
+                        requestData.Folder, selected.Name, modelName, id, Redact(text), Redact(reply.Answer), thinking.Text ?? "",
+                        Task: taskForSave, ConversationId: source)).TakeLast(120).ToArray() };
+                    Save();
+                    RefreshHistory();
+                }
+            }
+            if (!cancellation.IsCancellationRequested)
+                status.Text = appliedEdit && (rejectedEdit || blockedCommand) ? T("Выполнено частично", "Partially completed")
+                    : blockedCommand ? T("Задача заблокирована", "Task blocked") : rejectedEdit ? T("Изменение не применено", "Change not applied") : succeeded ? T("Готово", "Done") : T("Запуск завершился с ошибкой", "Run failed");
+        }
+        catch (OperationCanceledException) { status.Text = stopRequested ? T("Остановлено", "Stopped") : T("Время задачи истекло", "Task time limit reached"); }
+        catch (Exception error) { status.Text = T("Ошибка", "Error"); message.Text = Redact(error.Message); }
+        finally
+        {
+            RoutingLog.Write(routingId, "finished", new { status = status.Text, provider = selected.Name,
+                model = RoutingLog.Model(modelName), durationSeconds = (int)stopwatch.Elapsed.TotalSeconds });
+            running = null;
+            settings = settings with { RunLog = (settings.RunLog ?? []).Append(new LocalTurn(
+                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? "", image, status.Text, ConversationId: image ? null : source))
+                .TakeLast(120).ToArray() };
+            Save();
+            stopwatch.Stop();
+            clock.Stop();
+            UpdateElapsed();
+            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = engineChoice.IsEnabled = true;
+            stop.IsVisible = false;
+            googleImageModel.IsEnabled = true;
+            scroll.ScrollToEnd();
+        }
+        string Redact(string value) => secret.Length == 0 ? value : value.Replace(secret, "[•••]");
+    }
+}

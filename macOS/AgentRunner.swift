@@ -10,6 +10,7 @@ struct Usage: Decodable {
     var total_tokens: Int?
     var cached_input_tokens: Int?
     var cache_read_input_tokens: Int?
+    var cache_creation_input_tokens: Int?
 }
 
 private struct ModelTokenUsage: Decodable {
@@ -126,17 +127,40 @@ struct ModelChoice: Hashable {
     let id: String?
     var label: String { effort.isEmpty ? name : "\(name) · \(effort)" }
 
+    // The installed CLI has accepted this exact ID. A loaded catalog takes precedence.
+    static let knownFlash = Self(name: "Gemini 3.8 Flash", effort: "low", id: "gemini-3.8-flash-low")
+    var selector: String { id ?? (effort.isEmpty ? name : "\(name) (\(effort == "xhigh" ? "XHigh" : effort.capitalized))") }
+
+    static func variants(for model: String, in catalog: [Self]) -> [Self] {
+        let family = model.lowercased()
+        let entries = catalog.isEmpty ? [knownFlash] : catalog
+        let exact = entries.filter { $0.selector.lowercased() == family && !$0.effort.isEmpty }
+        if !exact.isEmpty { return exact }
+        return entries.filter {
+            let name = $0.name.lowercased()
+            return name == family || name.replacingOccurrences(of: " ", with: "-") == family
+        }
+    }
+
+    static func resolve(_ model: String, effort: String, in catalog: [Self]) -> String {
+        let choices = variants(for: model, in: catalog)
+        return (choices.first { $0.effort == effort }
+            ?? choices.first { $0.effort == "low" } ?? choices.first)?.selector ?? model
+    }
+
     static func catalog(_ output: String) -> [Self] {
-        let expression = /(?i)^(.+?)\s+\((low|medium|high|xhigh|max|minimal)\)$/
+        let expression = /(?i)^(.+?)\s+\((none|low|medium|high|xhigh|max|minimal)\)$/
         var entries: [Self] = []
         for line in output.split(whereSeparator: \.isNewline) {
             let columns = line.split(separator: "\t", maxSplits: 1)
             let id = columns.count == 2 ? String(columns[0]) : nil
             let name = (columns.last ?? line).trimmingCharacters(in: .whitespaces)
                 .replacingOccurrences(of: #"^[-*•]\s+"#, with: "", options: .regularExpression)
+            guard !LocalRouting.retiredGeminiModel(id ?? name, label: name) else { continue }
             if let match = name.wholeMatch(of: expression) {
                 entries.append(Self(name: String(match.1), effort: match.2.lowercased(), id: id))
-            } else if name.hasPrefix("Gemini ") || name.hasPrefix("gemini-") {
+            } else if name.hasPrefix("Gemini ") || name.hasPrefix("gemini-")
+                        || (name.hasPrefix("Claude ") && LocalRouting.quality(provider: .gemini, id: name) != nil) {
                 entries.append(Self(name: name, effort: "", id: id))
             }
         }
@@ -151,9 +175,52 @@ struct SavedSession: Codable, Equatable {
     let folder: String
     let title: String
 
+    var conversationID: UUID? = nil
+
+    var nativeKey: String { engine + "/" + folder + "/" + id }
+    var projectKey: String { conversationID.map { "conversation/" + $0.uuidString } ?? nativeKey }
+
+    static func projectRows(_ sessions: [Self], workspace: String, hidden: Set<String>) -> [Self] {
+        var seen = Set<String>()
+        return sessions.filter {
+            $0.folder == workspace && !hidden.contains($0.nativeKey) && !hidden.contains($0.projectKey)
+                && seen.insert($0.projectKey).inserted
+        }
+    }
+
     static func workspace(_ path: String) -> String {
         URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
     }
+}
+
+func isServiceTitle(_ value: String) -> Bool {
+    value.hasPrefix("Previous conversation for context") || value.hasPrefix("Previous conversation (reference context)")
+}
+
+func blockedCommandLabel(_ command: String) -> String {
+    let words = command.split(whereSeparator: \.isWhitespace).map(String.init)
+    let verification = [["pytest"], ["python", "-m", "pytest"], ["python3", "-m", "pytest"],
+                        ["python", "-m", "unittest"], ["python3", "-m", "unittest"],
+                        ["dotnet", "test"], ["npm", "test"], ["swift", "test"], ["cargo", "test"]].contains(words)
+    return verification ? tr("Проверка не выполнена", "Verification did not run")
+        : tr("Команда не выполнена", "Command did not run")
+}
+
+func lineCountLabel(_ count: Int) -> String {
+    let last = count % 10
+    let tens = count % 100
+    let russian = (11...14).contains(tens) ? "строк" : last == 1 ? "строка" : (2...4).contains(last) ? "строки" : "строк"
+    return tr("\(count) \(russian)", count == 1 ? "1 line" : "\(count) lines")
+}
+
+struct FileChange: Identifiable {
+    enum State { case proposed, applied, rejected }
+    let id: String
+    let path: String
+    let changedLines: Int?
+    var diff: String? = nil
+    var state: State = .proposed
+    var reason: String?
 }
 
 @MainActor
@@ -162,6 +229,16 @@ final class Runner: ObservableObject {
     @Published private(set) var startedAt: Date?
     @Published private(set) var lastDuration: Int?
     @Published private(set) var completedEntry: HistoryEntry?
+    private(set) var canRetryWithAnotherProvider = false
+
+    static func isProviderUnavailable(_ detail: String) -> Bool {
+        let text = detail.lowercased()
+        return ["insufficient_quota", "insufficient balance", "insufficient credits", "credit balance is too low",
+                "quota exceeded", "rate limit exceeded", "resource_exhausted", "service unavailable",
+                "connection refused", "connection timed out", "could not resolve host", "network is unreachable",
+                "api error: 429", "api error: 503", "api error: 402", "econnrefused", "enotfound",
+                "certificate verify failed", "request failed with status 503"].contains { text.contains($0) }
+    }
     @Published var status = tr("Готово к запуску", "Ready")
     struct ActivityEntry: Identifiable {
         let id = UUID()
@@ -176,11 +253,14 @@ final class Runner: ObservableObject {
         activity.append(ActivityEntry(elapsed: max(0, Int(Date().timeIntervalSince(start))), message: message))
     }
     @Published var response = ""
+    @Published private(set) var fileChanges: [FileChange] = []
+    @Published private(set) var deniedCommands: [String] = []
     @Published private(set) var thinking = ""
     @Published var diagnostics = ""
     @Published var usage: Usage?
     @Published var reportedCost: Double?
     @Published private(set) var costFromRouter = false
+    @Published private(set) var costFromDeepSeek = false
     private var pricingJob: Task<Void, Never>?
     @Published var models: [ModelChoice] = []
     @Published private(set) var finishedSession: SavedSession?
@@ -190,7 +270,9 @@ final class Runner: ObservableObject {
     private var processGroup: pid_t?
     private var stopMessage: String?
 
-    func clearResult() {
+    func clearResult(preserveModels: Bool = false) {
+        fileChanges = []
+        deniedCommands = []
         pricingJob?.cancel()
         status = tr("Готово к запуску", "Ready")
         response = ""
@@ -200,14 +282,15 @@ final class Runner: ObservableObject {
         usage = nil
         reportedCost = nil
         costFromRouter = false
+        costFromDeepSeek = false
         activity = []
         generatedImage = nil
         finishedSession = nil
-        models = []
+        if !preserveModels { models = [] }
     }
 
     func restore(_ entry: HistoryEntry) {
-        clearResult()
+        clearResult(preserveModels: true)
         status = entry.status
         response = entry.response
         thinking = entry.thinking
@@ -217,8 +300,23 @@ final class Runner: ObservableObject {
         }
     }
 
+    private static func deepSeekEstimate(model: String, usage: Usage) -> Double? {
+        // USD per million tokens, peak rates from DeepSeek's published pricing.
+        let rate: (input: Double, cache: Double, output: Double)
+        switch model {
+        case "deepseek-flash", "deepseek-flash[1m]": rate = (0.30, 0.006, 1.20)
+        case "deepseek-v4-pro", "deepseek-v4-pro[1m]": rate = (1.32, 0.044, 3.96)
+        default: return nil
+        }
+        guard let input = usage.input_tokens, let output = usage.output_tokens else { return nil }
+        let cache = usage.cache_read_input_tokens ?? 0
+        let cacheWrite = usage.cache_creation_input_tokens ?? 0
+        return ((Double(input) + Double(cacheWrite)) * rate.input + Double(cache) * rate.cache
+                + Double(output) * rate.output) / 1_000_000
+    }
+
     func showConversation(_ conversation: CodexConnection.Conversation) {
-        clearResult()
+        clearResult(preserveModels: true)
         response = conversation.response
         thinking = conversation.thinking
     }
@@ -226,7 +324,7 @@ final class Runner: ObservableObject {
     static let executable = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/bin/agy").path
 
-    func generateImage(using provider: ImageGeneration, prompt: String, key: String, folder: String, timeout: Int, reference: URL?, codex: String?) {
+    func generateImage(using provider: ImageGeneration, prompt: String, key: String, folder: String, timeout: Int?, reference: URL?, codex: String?) {
         guard !working else { return }
         var directory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder, isDirectory: &directory), directory.boolValue else {
@@ -244,6 +342,7 @@ final class Runner: ObservableObject {
         pricingJob?.cancel()
         reportedCost = nil
         costFromRouter = false
+        costFromDeepSeek = false
         generatedImage = nil
         let name = codex == nil ? provider.name : "ChatGPT"
         status = tr("\(name) создаёт картинку…", "\(name) is generating an image…")
@@ -256,7 +355,7 @@ final class Runner: ObservableObject {
                     let redact = { (text: String) in key.isEmpty ? text : text.replacingOccurrences(
                         of: key, with: tr("[ключ скрыт]", "[key redacted]")) }
                     completedEntry = HistoryEntry(id: UUID(), timestamp: start,
-                        engine: provider == .google ? Engine.gemini.rawValue : Engine.codex.rawValue,
+                        engine: provider.isGoogle ? Engine.gemini.rawValue : Engine.codex.rawValue,
                         model: codex == nil ? provider.model : "ChatGPT", folder: folder,
                         sessionID: nil, prompt: redact(prompt), thinking: "", response: "",
                         status: status, duration: lastDuration, imagePath: generatedImage.path)
@@ -298,8 +397,9 @@ final class Runner: ObservableObject {
     }
 
     func start(engine: Engine, path: String, folder: String, key: String, model: String,
-               effort: String, mode: String, timeout: Int, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false) {
+               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil) {
         guard !working else { return }
+        canRetryWithAnotherProvider = false
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard account || !key.isEmpty else { status = tr("Вставь ключ ", "Enter the key for ") + engine.keyName + "."; return }
         let task = Process()
@@ -309,16 +409,22 @@ final class Runner: ObservableObject {
             guard FileManager.default.fileExists(atPath: folder, isDirectory: &directory), directory.boolValue else {
                 status = tr("Рабочая папка недоступна.", "The working folder is unavailable."); return
             }
+            if engine.binary == "claude", mode != "plan", !FileManager.default.isWritableFile(atPath: folder) {
+                status = tr("Нет доступа на запись в папку проекта.", "The project folder is not writable.")
+                return
+            }
             task.currentDirectoryURL = URL(fileURLWithPath: folder)
         }
         task.environment = engine.environment(key: key, account: account)
-        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account)
+        let pytest = engine == .deepseek && prompt != nil && mode != "plan" ? PytestRun.command(in: folder) : nil
+        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb, pytestCommand: pytest)
         run(task, engine: engine, key: key, prompt: prompt, timeout: prompt == nil ? 25 : timeout,
-            model: model, resumedSessionID: sessionID)
+            model: model, resumedSessionID: sessionID, historyPrompt: historyPrompt, pytestCommand: pytest)
     }
 
-    private func run(_ task: Process, engine: Engine, key: String, prompt: String?, timeout: Int,
-                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil) {
+    private func run(_ task: Process, engine: Engine, key: String, prompt: String?, timeout: Int?,
+                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil, historyPrompt: String? = nil, pytestCommand: String? = nil) {
+        if prompt != nil { fileChanges = []; deniedCommands = [] }
         let installing = installerCompletion != nil
         let output = Pipe()
         let input = Pipe()
@@ -356,6 +462,7 @@ final class Runner: ObservableObject {
             pricingJob?.cancel()
             reportedCost = nil
             costFromRouter = false
+        costFromDeepSeek = false
             generatedImage = nil
             finishedSession = nil
         }
@@ -391,6 +498,58 @@ final class Runner: ObservableObject {
             var codexUsage: Usage?
             var codexCompleted = false
             var codexError: String?
+            var sawTool = false
+            var edits: [FileChange] = []
+            var deniedCommands: [String] = []
+            var requestedCommands: [String: String] = [:]
+            var testCommandIDs = Set<String>()
+            var testRuns: [PytestRun] = []
+
+            func publishEdits() {
+                let snapshot = edits
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.process === task else { return }
+                    self.fileChanges = snapshot
+                }
+            }
+
+            func trackEdit(id: String, tool: String, input: [String: Any]) {
+                if ["Bash", "PowerShell"].contains(tool), let command = input["command"] as? String,
+                   requestedCommands.count < 100 {
+                    requestedCommands[id] = String(redact(command).prefix(2000))
+                    if tool == "Bash" && command == pytestCommand { testCommandIDs.insert(id) }
+                }
+                guard ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(tool),
+                      let path = input["file_path"] as? String ?? input["notebook_path"] as? String,
+                      !path.isEmpty, edits.count < 100, !edits.contains(where: { $0.id == id }) else { return }
+                let resolved = URL(fileURLWithPath: path, relativeTo: task.currentDirectoryURL)
+                    .standardizedFileURL.path
+                let lines = (input["old_string"] as? String).flatMap { old in
+                    (input["new_string"] as? String).map { new in
+                        max(old.split(separator: "\n").count, new.split(separator: "\n").count)
+                    }
+                }
+                let diff: String? = (input["old_string"] as? String).flatMap { old in
+                    (input["new_string"] as? String).map { new in
+                        let before = old.split(separator: "\n", omittingEmptySubsequences: false).map { "- " + $0 }
+                        let after = new.split(separator: "\n", omittingEmptySubsequences: false).map { "+ " + $0 }
+                        return String(redact((before + after).joined(separator: "\n")).prefix(16_384))
+                    }
+                }
+                edits.append(FileChange(id: id, path: redact(resolved), changedLines: lines, diff: diff))
+                publishEdits()
+            }
+
+            func finishEdit(id: String, rejected: Bool, reason: String?) {
+                if rejected, let command = requestedCommands[id], !deniedCommands.contains(command) {
+                    deniedCommands.append(command)
+                }
+                guard let offset = edits.firstIndex(where: { $0.id == id }) else { return }
+                edits[offset].state = rejected ? .rejected : .applied
+                edits[offset].reason = reason.map { String(redact($0).prefix(500)) }
+                publishEdits()
+            }
+            var reportedModel: String?
             var sessionID = resumedSessionID
             var phase: String?
 
@@ -450,6 +609,9 @@ final class Runner: ObservableObject {
                     if let id = event.result?.conversation_id ?? event.conversation_id, !id.isEmpty { sessionID = id }
                     if event.event == "init" { report(tr("Сессия запущена…", "Session started…")) }
                     if let step = event.step_update {
+                        if step.tool_name != nil || !["thinking", "reasoning", "planner_response", "agent_response", "text"].contains(step.step_type?.lowercased() ?? "") {
+                            sawTool = true
+                        }
                         report(AgentActivity.describe(step.tool_name ?? step.step_type ?? ""))
                         let thoughtStep = ["thinking", "reasoning", "planner_response"].contains(step.step_type?.lowercased() ?? "")
                         appendThinking(step.thought ?? step.thinking ?? (thoughtStep ? step.text : nil))
@@ -457,7 +619,10 @@ final class Runner: ObservableObject {
                 } else if engine == .codex, let event = try? decoder.decode(CodexEvent.self, from: bytes) {
                     if event.type == "thread.started", let id = event.thread_id { sessionID = id }
                     if event.type == "turn.started" { report(tr("Анализирую задачу…", "Analyzing the task…")) }
-                    if event.type == "item.started", let item = event.item { report(AgentActivity.describe(item.type)) }
+                    if let item = event.item, event.type.hasPrefix("item.") {
+                        if !["reasoning", "agent_message", "plan"].contains(item.type) { sawTool = true }
+                        if event.type == "item.started" { report(AgentActivity.describe(item.type)) }
+                    }
                     if event.type == "item.completed", event.item?.type == "reasoning" {
                         appendThinking(event.item?.text)
                     }
@@ -474,10 +639,26 @@ final class Runner: ObservableObject {
                         codexError = event.error?.message ?? tr("Codex завершил задачу с ошибкой.", "Codex could not complete the task.")
                     }
                     if event.type == "error", let message = event.message { note(message) }
-                } else if engine == .claude || engine == .router,
+                } else if engine.binary == "claude",
                           let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
                           let type = object["type"] as? String {
+                    if let id = object["session_id"] as? String { sessionID = id }
+                    if type == "system", object["subtype"] as? String == "init" {
+                        reportedModel = object["model"] as? String
+                    }
                     if type == "result" {
+                        if let denials = object["permission_denials"] as? [[String: Any]], !denials.isEmpty {
+                            sawTool = true
+                            for denial in denials {
+                                guard let id = denial["tool_use_id"] as? String else { continue }
+                                trackEdit(id: id, tool: denial["tool_name"] as? String ?? "", input: denial["tool_input"] as? [String: Any] ?? [:])
+                                finishEdit(id: id, rejected: true, reason: tr("Инструменту отказано в записи.", "The tool was denied write access."))
+                            }
+                            let tools = Set(denials.compactMap { $0["tool_name"] as? String }).sorted().joined(separator: ", ")
+                            note(tr("Claude Code отклонил инструменты: ", "Claude Code denied tools: ") + tools
+                                + tr(". Проверь режим «Правки файлов», выбранную папку и правила Claude Code.",
+                                     ". Check Edit files mode, the selected folder, and Claude Code permission rules."))
+                        }
                         result = try? decoder.decode(Result.self, from: bytes)
                         if let text = result?.result { showResponse(text) }
                         if engine == .router {
@@ -485,9 +666,31 @@ final class Runner: ObservableObject {
                         }
                     }
                     if type == "system", object["subtype"] as? String == "init" { report(tr("Сессия запущена…", "Session started…")) }
+                    if type == "user", let message = object["message"] as? [String: Any],
+                       let blocks = message["content"] as? [[String: Any]] {
+                        for block in blocks where block["type"] as? String == "tool_result" {
+                            guard let id = block["tool_use_id"] as? String else { continue }
+                            let rejected = block["is_error"] as? Bool == true
+                            let reason = block["content"] as? String
+                                ?? (block["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: " ")
+                            if testCommandIDs.remove(id) != nil, let reason, let test = PytestRun.parse(reason) {
+                                testRuns.append(test)
+                                let count = test.failed.count
+                                report(count == 0 ? tr("Pytest прошёл", "Pytest passed") :
+                                    tr("Pytest · упали тесты: \(count)", "Pytest · tests failed: \(count)"))
+                            } else {
+                                finishEdit(id: id, rejected: rejected, reason: rejected ? reason : nil)
+                            }
+                        }
+                    }
                     if type == "assistant", let message = object["message"] as? [String: Any],
                        let blocks = message["content"] as? [[String: Any]] {
+                        for block in blocks where block["type"] as? String == "tool_use" {
+                            guard let id = block["id"] as? String, let name = block["name"] as? String else { continue }
+                            trackEdit(id: id, tool: name, input: block["input"] as? [String: Any] ?? [:])
+                        }
                         let tool = blocks.first { $0["type"] as? String == "tool_use" }
+                        if tool != nil { sawTool = true }
                         let activity = tool?["name"] as? String ?? blocks.first?["type"] as? String ?? ""
                         report(AgentActivity.describe(activity))
                         for block in blocks where block["type"] as? String == "thinking" {
@@ -514,12 +717,17 @@ final class Runner: ObservableObject {
             let answer = redact(rawAnswer.isEmpty ? displayedResponse : rawAnswer)
             let pricedUsage = routerUsage
             let openAIUsage = codexUsage
+            let completedTestRuns = Array(testRuns.suffix(10))
             let valid = engine == .codex ? codexCompleted && codexError == nil
                 : engine == .gemini ? final?.status == "SUCCESS" : final?.is_error == false
             let log = [codexError, final?.error, final?.errors?.joined(separator: "\n")]
                 .compactMap { $0 }.filter { !$0.isEmpty }.map(redact) + notes
             let collected = catalog
+            let hadToolActivity = sawTool
+            let confirmedEdits = edits
+            let blockedVerification = deniedCommands
             let completedID = sessionID
+            let completedModel = model.isEmpty ? (reportedModel ?? "") : model
             let finalThinking = reasoning
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.process === task else { return }
@@ -549,12 +757,18 @@ final class Runner: ObservableObject {
                             : tr("Каталог не получен. Можно ввести модель вручную.", "Could not load the catalog. Enter the model manually.")
                     }
                 } else {
+                    self.fileChanges = confirmedEdits
+                    self.deniedCommands = blockedVerification
                     self.response = answer
                     self.thinking = finalThinking
                     self.lastDuration = max(0, Int(Date().timeIntervalSince(start)))
                     self.usage = engine == .codex ? openAIUsage : final?.usage
                     self.reportedCost = engine == .claude ? final?.total_cost_usd : nil
                     self.costFromRouter = engine == .router
+                    self.costFromDeepSeek = engine == .deepseek
+                    if engine == .deepseek, let usage = self.usage {
+                        self.reportedCost = Self.deepSeekEstimate(model: completedModel, usage: usage)
+                    }
                     if engine == .router, let modelUsage = pricedUsage {
                         self.pricingJob = Task { [weak self] in
                             let estimate = await RouterPricing.estimate(modelUsage)
@@ -575,25 +789,42 @@ final class Runner: ObservableObject {
                         } else {
                             if code == 0 && valid, let id = completedID, UUID(uuidString: id) != nil,
                                let directory = task.currentDirectoryURL, let prompt {
-                                let firstLine = prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? tr("Разговор", "Conversation")
+                                let firstLine = (historyPrompt ?? prompt).split(whereSeparator: \.isNewline).first.map(String.init) ?? tr("Разговор", "Conversation")
                                 self.finishedSession = SavedSession(id: id, engine: engine.rawValue,
                                     folder: SavedSession.workspace(directory.path), title: String(redact(firstLine).prefix(84)))
                             }
                             self.status = code == 0 && valid ? tr("Завершено", "Done") : tr("CLI завершился без успешного результата (код \(code)).", "CLI exited without a successful result (code \(code)).")
                         }
                     }
+                    if self.stopMessage == nil {
+                        let applied = confirmedEdits.contains { $0.state == .applied }
+                        let rejected = confirmedEdits.contains { $0.state == .rejected }
+                        if applied && (rejected || !blockedVerification.isEmpty) {
+                            self.status = tr("Выполнено частично", "Partially completed")
+                        } else if !blockedVerification.isEmpty {
+                            self.status = tr("Задача заблокирована", "Task blocked")
+                        } else if rejected {
+                            self.status = tr("Изменение не применено", "Change not applied")
+                        }
+                    }
                     self.recordActivity(self.status, since: start)
                     if let prompt, let directory = task.currentDirectoryURL {
+                        let failure = (log + [final?.is_error == true ? (final?.result ?? "") : ""]).joined(separator: "\n")
+                        self.canRetryWithAnotherProvider = (code != 0 || !valid)
+                            && self.stopMessage == nil && !hadToolActivity
+                            && Self.isProviderUnavailable(failure)
                         self.completedEntry = HistoryEntry(id: UUID(), timestamp: start,
-                            engine: engine.rawValue, model: redact(model), folder: directory.path,
-                            sessionID: completedID, prompt: String(redact(prompt).prefix(131_072)),
+                            engine: engine.rawValue, model: redact(completedModel), folder: directory.path,
+                            sessionID: completedID, prompt: String(redact(historyPrompt ?? prompt).prefix(131_072)),
                             thinking: finalThinking, response: String(answer.prefix(262_144)),
-                            status: self.status, duration: self.lastDuration)
+                            status: self.status, duration: self.lastDuration,
+                            pytestRuns: completedTestRuns.isEmpty ? nil : completedTestRuns)
                     }
                 }
             }
         }
 
+        guard let timeout else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(timeout)) { [weak self, weak task] in
             guard let self, let task, self.process === task, self.stopMessage == nil else { return }
             self.stop(reason: tr("Запуск остановлен по лимиту времени.", "Stopped at the time limit."))
@@ -658,8 +889,8 @@ final class Runner: ObservableObject {
         let group = processGroup
         if let group { kill(-group, SIGTERM) }
         else if process.isRunning { process.terminate() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak process] in
-            guard let self, let process, self.process === process, process.isRunning else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak process] in
+            guard let process, process.isRunning else { return }
             kill(group.map { -$0 } ?? pid, SIGKILL)
         }
     }

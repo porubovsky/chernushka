@@ -1,0 +1,660 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Styling;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Text.Json;
+using System.Globalization;
+using static L10n;
+
+sealed partial class WorkspaceWindow
+{
+    private readonly ToggleSwitch automatic = new();
+    private readonly ComboBox engineChoice = new() { MinWidth = 125 };
+    private bool updatingEngineChoice;
+
+    private void ConfigureEngineChoice()
+    {
+        engineChoice.ItemsSource = new object[] { T("Авто", "Auto") }.Concat(Engine.All);
+        engineChoice.SelectionChanged += (_, _) =>
+        {
+            if (updatingEngineChoice || engineChoice.SelectedIndex < 0) return;
+            var selected = engineChoice.SelectedItem as Engine;
+            updatingEngineChoice = true;
+            try
+            {
+                automatic.IsChecked = selected is null;
+                if (selected is not null) provider.SelectedItem = selected;
+            }
+            finally { updatingEngineChoice = false; }
+            SynchronizeEngineChoice();
+        };
+        SynchronizeEngineChoice();
+    }
+
+    private void SynchronizeEngineChoice()
+    {
+        if (updatingEngineChoice) return;
+        updatingEngineChoice = true;
+        try
+        {
+            if (automatic.IsChecked == true) engineChoice.SelectedIndex = 0;
+            else engineChoice.SelectedItem = provider.SelectedItem;
+        }
+        finally { updatingEngineChoice = false; }
+    }
+    private ModelChoice[] routerCatalog = [];
+    private ModelChoice[] codexCatalog = [];
+    private bool codexSignedIn;
+    private bool refreshingCodex;
+    private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null, string[]? Efforts = null, bool IsDefault = false)
+    {
+        public override string ToString() => $"{Provider.Name} · {Label}";
+    }
+
+    private string? Credential(Engine engine)
+    {
+        if (!image && engine.Codex && UsesCliAccount(engine)) return codexSignedIn ? "" : null;
+        if (engine == Engine) return UsesAccount ? "" : Present(key.Text);
+        if (UsesCliAccount(engine)) return engine.Find() is not null ? "" : null;
+        if (keys.TryGetValue(engine, out var cached)) return Present(cached);
+        try
+        {
+            return Present((OperatingSystem.IsWindows() ? Settings.ReadKey(engine) : null)
+                ?? Environment.GetEnvironmentVariable(engine.Key));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException)
+        { return null; }
+
+        static string? Present(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    private ModelChoice[] AvailableModels()
+    {
+        return Engine.All.Where(engine => Credential(engine) is not null).SelectMany(engine =>
+        {
+            IEnumerable<ModelChoice> options = engine.Models.Select(id => new ModelChoice(engine, id, id));
+            if (engine.Codex && UsesCliAccount(engine))
+                return codexCatalog.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
+            if (engine.Router) options = routerCatalog.Concat(options);
+            if (engine.Gemini && modelCatalog.Count > 0)
+                options = modelCatalog.Select(entry =>
+                    new ModelChoice(engine, entry.Value, entry.Key.Item2.Length == 0
+                        ? entry.Key.Item1 : $"{entry.Key.Item1} · {entry.Key.Item2}"));
+            else if (engine.Gemini)
+                options = options.Prepend(new ModelChoice(engine, Agent.KnownFlashId, "Gemini 3.8 Flash · Low"));
+            if (engine == Engine && !string.IsNullOrWhiteSpace(model.Text))
+                options = options.Append(new ModelChoice(engine, model.Text.Trim(), model.Text.Trim()));
+            return options.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
+        }).Where(option => !option.Provider.Gemini || !Agent.RetiredGeminiModel(option.Id, option.Label))
+            .DistinctBy(option => (option.Provider, option.Id)).ToArray();
+    }
+
+    private static bool Economy(ModelChoice choice) =>
+        Regex.IsMatch(choice.Id, "flash|mini|haiku", RegexOptions.IgnoreCase);
+
+    internal static bool PrefersEconomy(string prompt, bool coding)
+    {
+        var words = Regex.Matches(prompt.ToLowerInvariant(), @"\p{L}+").Select(match => match.Value).ToArray();
+        if (coding || Encoding.UTF8.GetByteCount(prompt) > 1600 || words.Length > 110 || prompt.Contains("```")) return false;
+        string[] demanding = ["рефактор", "отлад", "исправ", "реализ", "архитектур", "миграц", "докаж", "аудит", "проанализ",
+            "refactor", "debug", "fix", "implement", "architect", "migrat", "prove", "audit", "analyz", "analys"];
+        if (words.Any(word => demanding.Any(prefix => word.StartsWith(prefix, StringComparison.Ordinal)))) return false;
+        return words.Length <= 18 || words[0] is "translate" or "summarize" or "explain" or "переведи" or "объясни" or "резюмируй";
+    }
+
+    private static readonly string[] EconomyProviderOrder = ["DeepSeek", "Antigravity", "Codex", "Claude Code", "OpenRouter"];
+
+    // Standard public USD per million tokens. See AUTO-ROUTING.md for the tariff sources.
+    internal static double? ReferenceCost(string provider, string model, DateTimeOffset? date = null)
+    {
+        var id = provider == "Antigravity" ? Agent.GeminiFamily(model) : model.ToLowerInvariant();
+        (double Input, double Output)? rates = (provider, id) switch
+        {
+            ("DeepSeek", "deepseek-flash") => (0.30, 1.20),
+            ("DeepSeek", "deepseek-v4-pro") => (1.32, 3.96),
+            ("Codex", "gpt-5.4-mini") => (0.75, 4.50),
+            ("Codex", "gpt-5.4") => (2.50, 15.00),
+            ("Claude Code", "haiku" or "claude-haiku-5-5") => (0.10, 0.50),
+            ("Claude Code", "sonnet" or "claude-sonnet-5-5") => (2.00, 10.00),
+            ("Claude Code", "opus" or "claude-opus-5-5") => (4.00, 20.00),
+            ("Antigravity", "gemini-4-neon") => (3.00, 15.00),
+            ("Antigravity", "gemini-4-carbon") => (4.00, 20.00),
+            ("Antigravity", "gemini-3.8-flash") =>
+                (date ?? DateTimeOffset.UtcNow).UtcDateTime.Year < 2027 ? (0.75, 3.75) : (1.50, 7.50),
+            _ => null
+        };
+        return rates is { } value ? (1000 * value.Input + 300 * value.Output) / 1_000_000 : null;
+    }
+
+    internal static int RouteTier(TaskClass kind, int quality, bool escalating = false) => escalating ? quality : kind switch
+    {
+        TaskClass.Working => quality == 1 ? 0 : quality == 0 ? 1 : 2,
+        TaskClass.Complex => quality == 0 ? 1 : 0,
+        _ => quality
+    };
+
+    private double? RoutingPrice(Engine provider, string id) => provider.Router
+        ? routerCatalog.FirstOrDefault(item => item.Id == id)?.Price : ReferenceCost(provider.Name, id);
+
+    internal static string CodexModel(string requested, bool account, bool automatic, IEnumerable<string> available) =>
+        account && (automatic || !available.Contains(requested, StringComparer.Ordinal)) ? "" : requested;
+
+    internal static bool RouteChanged(string? previousProvider, string? previousModel, string provider, string model) =>
+        previousProvider is not null && (previousProvider != provider ||
+            !string.Equals(previousModel, model, StringComparison.OrdinalIgnoreCase));
+
+    internal static string? NativeSession(string? session, bool sameProvider, string priorModel, string model) =>
+        sameProvider && priorModel.Equals(model, StringComparison.OrdinalIgnoreCase) ? session : null;
+
+    internal static string HandoffPrompt(string text, IEnumerable<(string Question, string Answer)> history, string? originalTask = null)
+    {
+        static string Clip(string value, int limit) => value.Length <= limit ? value : value[..limit] + "…";
+        var excerpt = string.Join("\n\n", history.Where(turn => turn.Question.Length > 0 || turn.Answer.Length > 0)
+            .TakeLast(originalTask is null ? 5 : 2).Select(turn => string.Join("\n", new[]
+            {
+                turn.Question.Length == 0 || turn.Question == originalTask ? "" : $"User: {Clip(turn.Question, 1500)}",
+                turn.Answer.Length == 0 ? "" : $"Assistant: {Clip(turn.Answer, 2000)}"
+            }.Where(line => line.Length > 0))));
+        var sections = new List<string>();
+        if (!string.IsNullOrEmpty(originalTask)) sections.Add("Original task:\n" + originalTask);
+        if (excerpt.Length > 0) sections.Add("Previous conversation for context. Do not repeat completed actions.\n\n" + excerpt);
+        if (sections.Count == 0) return text;
+        sections.Add("Current request:\n" + text);
+        return string.Join("\n\n", sections);
+    }
+
+    internal static string[] RoutingOrder(bool economy, bool coding) =>
+        economy ? EconomyProviderOrder
+        : coding ? ["Codex", "Claude Code", "Antigravity", "DeepSeek", "OpenRouter"]
+        : ["Antigravity", "Claude Code", "Codex", "DeepSeek", "OpenRouter"];
+
+    internal enum TaskClass { Simple, Working, Complex, Unclear }
+    internal static TaskClass ClassifyTask(string text, int historyBytes = 0)
+    {
+        var normalized = text.Trim().ToLowerInvariant();
+        var words = Words(normalized);
+        var intent = string.Join(' ', words);
+        if (words.Length == 0 || historyBytes == 0 &&
+            (intent is "почини" or "исправь" or "fix it" or "сделай как раньше")) return TaskClass.Unclear;
+        if (IsGreeting(text) || (words.Length <= 5 && (words[0] is "переведи" or "translate") &&
+            !normalized.Contains('\n') && !normalized.Contains("```"))) return TaskClass.Simple;
+        string[] complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files", "доказатель", "докажи", "взвешиван", "weighings"];
+        if (complex.Any(normalized.Contains) || Encoding.UTF8.GetByteCount(normalized) > 8000) return TaskClass.Complex;
+        string[] work = ["файл", "папк", "проект", "зависимост", "поиск", "источник", "file", "folder", "project", "search", "debug", "отлад", "исправ"];
+        if (work.Any(prefix => words.Any(word => word.StartsWith(prefix, StringComparison.Ordinal))) ||
+            normalized.Contains("```") || Encoding.UTF8.GetByteCount(normalized) > 1600) return TaskClass.Working;
+        return TaskClass.Simple;
+    }
+
+    internal static TaskClass ClassifyTurn(string text, IEnumerable<string> previous)
+    {
+        string[] followUps = ["продолжай", "продолжи", "давай дальше", "доделай", "continue", "go on", "keep going"];
+        if (!followUps.Contains(string.Join(' ', Words(text)))) return ClassifyTask(text, previous.Any() ? 1 : 0);
+        var prior = previous.LastOrDefault(prompt => !followUps.Contains(string.Join(' ', Words(prompt))) && !IsGreeting(prompt));
+        return prior is null ? TaskClass.Unclear : ClassifyTask(prior, 1);
+    }
+
+    internal sealed record TurnDecision(RoutingTask? Task, TaskClass Kind, string Reason)
+    {
+        public bool ResetsContext => Reason == "new_task";
+        public bool Escalates => Reason is "reported_failure" or "repeated_test_failure" or "increased_complexity";
+        public bool KeepsRoute => Reason is "active_task" or "explanation" or "task_closed" or "retry_same_agent" or "return_to_task";
+    }
+
+    private static string RoutingWords(string text)
+    {
+        var words = Words(text);
+        return string.Join(' ', words.Length > 0 && words[0] is "ок" or "окей" or "хорошо" or "okay" or "ok" ? words[1..] : words);
+    }
+
+    internal static bool ReturnsToFirstTask(string text)
+    {
+        var normalized = RoutingWords(text);
+        string[] phrases = ["вернись к первой задаче", "вернемся к первой задаче", "вернёмся к первой задаче",
+            "return to the first task", "go back to the first task"];
+        return phrases.Any(phrase => normalized == phrase || normalized.StartsWith(phrase + " ", StringComparison.Ordinal));
+    }
+
+    internal static string? TestFailureSignature(string text)
+    {
+        var lower = text.ToLowerInvariant();
+        if (Regex.IsMatch(lower, @"\b(401|403|429|unauthorized|quota|timeout|rate limit|invalid api key)\b|неверный ключ|таймаут|квота") ||
+            !Regex.IsMatch(lower, "упал|провал|failed|failure|assertionerror")) return null;
+        var names = Regex.Matches(lower, @"\btest_[a-z0-9_]+\b(?!\.py)").Select(match => match.Value)
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        return names.Length == 0 ? null : string.Join(',', names);
+    }
+
+    internal static TurnDecision TaskDecision(string text, RoutingTask? existing, IEnumerable<string> previous, RoutingTask? firstTask = null)
+    {
+        var normalized = RoutingWords(text);
+        if (ReturnsToFirstTask(text))
+            return firstTask is null ? new(null, TaskClass.Unclear, "task_not_found") :
+                new(firstTask with { Active = true }, (TaskClass)firstTask.Kind, "return_to_task");
+        string[] boundaries = ["новая задача", "другая задача", "давай про другое", "сменим тему", "new task", "new topic"];
+        var boundary = boundaries.FirstOrDefault(StartsWith);
+        string[] explanations = ["ничего не понял", "не понял", "не поняла", "объясни проще", "поясни", "почему",
+            "а почему", "а если", "переформулируй", "explain again", "explain more simply", "i don t understand", "why", "what if"];
+        string[] failures = ["не работает", "решение неверное", "ответ неверный", "ошибка осталась", "снова ошибка",
+            "модель мощнее", "возьми модель мощнее", "это неверно", "попробуй сильнее", "still broken", "wrong answer",
+            "use a stronger model", "that did not work"];
+        string[] closing = ["задача решена", "задача закрыта", "задача выполнена", "task done", "task solved"];
+
+        bool StartsWith(string phrase) => normalized == phrase || normalized.StartsWith(phrase + " ", StringComparison.Ordinal);
+        static string Clip(string value) => value[..Math.Min(value.Length, 1500)];
+        var anchor = existing is null
+            ? previous.LastOrDefault(prompt => ClassifyTask(prompt) is TaskClass.Working or TaskClass.Complex)
+            : null;
+        var inherited = existing ?? (anchor is null ? null : new RoutingTask(Guid.NewGuid(), (int)ClassifyTask(anchor), Clip(anchor), true));
+        bool explanation = explanations.Any(StartsWith) || normalized is "во блин ничего не понял" or "блин ничего не понял";
+        string? testFailure = TestFailureSignature(text);
+        bool reportedFailure = failures.Any(StartsWith);
+        if (boundary is null && inherited is { } task && (task.Active || explanation || reportedFailure || testFailure is not null))
+        {
+            var raw = ClassifyTask(text, 1);
+            var reason = closing.Contains(normalized) ? "task_closed"
+                : explanation ? "explanation"
+                : testFailure is not null ? (testFailure == task.TestFailure ? "repeated_test_failure" : "retry_same_agent")
+                : reportedFailure ? "reported_failure"
+                : raw != TaskClass.Unclear && (int)raw > task.Kind ? "increased_complexity"
+                : "active_task";
+            var kind = reason == "increased_complexity" ? raw : (TaskClass)task.Kind;
+            var pendingFailure = reason == "retry_same_agent" ? testFailure : explanation ? task.TestFailure : null;
+            return new(task with { Kind = (int)kind, Active = reportedFailure || testFailure is not null ||
+                (task.Active && reason != "task_closed"), TestFailure = pendingFailure }, kind, reason);
+        }
+
+        var content = boundary is null ? text : normalized[boundary.Length..].Trim();
+        var classification = boundary is null ? ClassifyTurn(content, previous) : ClassifyTask(content);
+        var fresh = boundary is null && inherited is null ? "initial_task" : "new_task";
+        bool greeting = IsGreeting(content);
+        if (classification == TaskClass.Unclear || (greeting && fresh == "initial_task"))
+            return new(null, classification, fresh);
+        return new(new RoutingTask(Guid.NewGuid(), (int)classification, Clip(text), !greeting), classification, fresh);
+    }
+
+    internal static int MinimumQuality(TurnDecision decision, int? currentQuality) =>
+        decision.Escalates ? (currentQuality ?? 0) + 1 : 0;
+
+    private static string[] Words(string text) =>
+        Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}]+").Select(match => match.Value).ToArray();
+
+    internal static bool IsGreeting(string text) => Encoding.UTF8.GetByteCount(text) <= 100 &&
+        (string.Join(' ', Words(text)) is "привет" or "привет как дела" or "здравствуй" or "здравствуйте" or "добрый день"
+            or "hi" or "hello" or "hey" or "hi how are you" or "hello how are you" or "hey how are you");
+
+    private int? Quality(ModelChoice choice)
+    {
+        var label = choice.Provider.Gemini && choice.Label == choice.Id
+            ? modelCatalog.FirstOrDefault(entry => entry.Value == choice.Id).Key.Item1 ?? choice.Label
+            : choice.Label;
+        return ModelQuality(choice.Provider.Name, choice.Id, label);
+    }
+
+    private static int? ModelQuality(string provider, string id, string label = "")
+    {
+        if (provider == "Antigravity")
+        {
+            if (Agent.RetiredGeminiModel(id, label)) return null;
+            foreach (var name in new[] { id, label })
+            {
+                switch (Agent.GeminiFamily(name))
+                {
+                    case "gemini-3.6-flash" or "gemini-3.7-flash" or "gemini-3.8-flash": return 0;
+                    case "gemini-4-hydrogen": return 1;
+                    case "gemini-4-neon" or "gemini-4-carbon" or "gemini-3.1-pro": return 2;
+                }
+            }
+        }
+        if (provider is "Claude Code" or "OpenRouter" or "Antigravity")
+        {
+            foreach (var name in new[] { id, label })
+            {
+                var selector = name.ToLowerInvariant().Replace(" (thinking)", "").Replace(' ', '-');
+                var line = Regex.Match(selector, @"^(?:~?anthropic/)?(?:claude-)?(haiku|sonnet|opus|fable|mythos)(?:-(?:latest|[0-9]+(?:[.-][0-9]+)*))?$");
+                if (line.Success) return line.Groups[1].Value switch { "haiku" => 0, "sonnet" => 1, _ => 2 };
+            }
+        }
+        return (provider, id.ToLowerInvariant()) switch
+        {
+            ("DeepSeek", "deepseek-flash") or ("Codex", "gpt-5.4-mini") or ("OpenRouter", "openai/gpt-5.4-mini") => 0,
+            ("Codex", "gpt-5.4") or ("OpenRouter", "openai/gpt-5.4") => 1,
+            ("DeepSeek", "deepseek-v4-pro") => 2,
+            _ => null
+        };
+    }
+
+    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality, bool escalating, bool repeatedTests)
+    {
+        var excluded = new Dictionary<string, int>();
+        void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
+
+        var rejected = new List<object>();
+        var choices = AvailableModels().Select(option => option.Provider.Gemini
+                ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
+            .Select(option =>
+            {
+                bool codexAccount = option.Provider.Codex && UsesCliAccount(option.Provider);
+                int? quality = codexAccount ? (option.Id.Length == 0 ? 1 : null) : Quality(option);
+                if (option.Provider.Gemini && quality is not null)
+                {
+                    var variant = modelCatalog.FirstOrDefault(entry => entry.Value == option.Id);
+                    if (variant.Key.Item2 is { Length: > 0 } &&
+                        option.Id != Agent.ResolveGeminiModel(variant.Key.Item1, quality == 0 ? "low" : "medium", modelCatalog))
+                        return (Option: option, Quality: (int?)null, Price: (double?)null);
+                }
+                var price = quality is null ? null : option.Price ?? RoutingPrice(option.Provider, option.Id);
+                if (quality is null)
+                    Exclude(codexAccount ? "codex_account_uses_default" : $"{option.Provider.Name}:unclassified");
+                if (quality < minimumQuality || (kind == TaskClass.Complex && quality == 0))
+                    rejected.Add(new { provider = option.Provider.Name, model = RoutingLog.Model(option.Id),
+                        reason = quality < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex", referenceUSD = price });
+                return (Option: option, Quality: quality, Price: price);
+            })
+            .Where(candidate => candidate.Quality >= minimumQuality &&
+                (kind != TaskClass.Complex || candidate.Quality > 0))
+            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
+            .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
+            .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
+            .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
+            .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
+            .ToArray();
+        var ranked = choices.Select(candidate => new
+        {
+            provider = candidate.Option.Provider.Name, model = RoutingLog.Model(candidate.Option.Id),
+            quality = candidate.Quality switch { 0 => "economical", 1 => "standard", _ => "premium" },
+            tier = RouteTier(kind, candidate.Quality!.Value, escalating), referenceUSD = candidate.Price
+        });
+        RoutingLog.Write(routingId, "ranking", new { ranked, excluded, rejected,
+            unavailableProviders = Engine.All.Where(provider => Credential(provider) is null).Select(provider => provider.Name),
+            currentProvider = Engine.Name });
+        return choices.FirstOrDefault().Option;
+    }
+
+    private bool confirmingEconomyRun;
+
+    private enum RouteDecision { CurrentRequest, WithContext, KeepCurrent }
+
+    private async Task<RouteDecision?> ConfirmEconomyRun(Engine provider, string modelId, bool upgrade, bool canShare,
+                                                         string current, bool restoreTask = false, bool repeatedFailure = false)
+    {
+        confirmingEconomyRun = true;
+        var dialog = Dialog(T("Авто · подбор модели", "Auto · model selection"), 475);
+        var start = new Button { Content = restoreTask ? T("Возобновить первую задачу", "Resume first task") :
+            canShare ? T("Только запрос", "Current request only") : T("Запустить задачу", "Run task") };
+        start.Click += (_, _) => dialog.Close(restoreTask ? RouteDecision.WithContext : RouteDecision.CurrentRequest);
+        var cancel = new Button { Content = T("Отмена", "Cancel") };
+        cancel.Click += (_, _) => dialog.Close();
+        var keep = new Button { Content = T("Остаться на текущей модели", "Keep current model") };
+        ToolTip.SetTip(keep, current);
+        keep.Click += (_, _) => dialog.Close(RouteDecision.KeepCurrent);
+        var actions = new StackPanel { Spacing = 6 };
+        actions.Children.AddRange([start, keep, cancel]);
+        if (canShare && !restoreTask)
+        {
+            var share = new Button { Content = T("Запустить с контекстом", "Run with context") };
+            share.Click += (_, _) => dialog.Close(RouteDecision.WithContext);
+            actions.Children.Insert(1, share);
+        }
+        var estimate = RoutingPrice(provider, modelId) is { } price
+            ? T($"Ориентир за 1 000 входных и 300 выходных токенов: ${price:0.000000}.\n",
+                $"Reference for 1,000 input and 300 output tokens: ${price:0.000000}.\n") : "";
+        dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 9,
+            Children = { Heading(provider.Name + " · " + (modelId.Length == 0 ? T("По умолчанию", "Default") : modelId)),
+                new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Text =
+                    (repeatedFailure ? T("Те же тесты упали повторно. Предлагаю более сильную модель.\n\n",
+                                         "The same tests failed again. A stronger model is available.\n\n") : "") +
+                    (upgrade && !repeatedFailure && !restoreTask ? T("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
+                                 "An economy model is unavailable. A higher-tier model was selected.\n\n") : "") + estimate +
+                    T("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
+                      "The task cost is unknown. The CLI may call the model more than once during a task.") +
+                    (canShare ? "\n" + T("Выберите, приложить ли контекст разговора.",
+                                          "Choose whether to include conversation context.") : ""),
+                }, actions } };
+        try { return await dialog.ShowDialog<RouteDecision?>(this); }
+        finally { confirmingEconomyRun = false; }
+    }
+
+    private void SelectModel(ModelChoice choice)
+    {
+        provider.SelectedItem = choice.Provider;
+        model.SelectedIndex = -1;
+        model.Text = choice.Id;
+        effort.SelectedIndex = 0;
+    }
+
+    private async Task PickModel()
+    {
+        if (running is not null) return;
+        var choices = AvailableModels();
+        var search = new TextBox { PlaceholderText = T("Название модели или провайдера", "Model or provider name") };
+        var list = new ListBox { ItemsSource = choices, MinHeight = 250, MaxHeight = 420, SelectedIndex = 0 };
+        var dialog = Dialog(T("Выбрать модель", "Choose model"), 510);
+        void Filter()
+        {
+            list.ItemsSource = choices.Where(option => option.ToString().Contains(search.Text ?? "", StringComparison.OrdinalIgnoreCase)).ToArray();
+            list.SelectedIndex = 0;
+        }
+        search.TextChanged += (_, _) => Filter();
+        dialog.Opened += async (_, _) =>
+        {
+            var loads = new List<Task>();
+            if (routerCatalog.Length == 0 && Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
+                loads.Add(RefreshOpenRouter());
+            if (Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
+                UsesCliAccount(codex) && codex.Find() is { } executable)
+                loads.Add(RefreshCodex(codex, executable));
+            await Task.WhenAll(loads);
+            if (dialog.IsVisible) { choices = AvailableModels(); Filter(); }
+        };
+        void Choose()
+        {
+            if (list.SelectedItem is not ModelChoice selected) return;
+            automatic.IsChecked = false;
+            SelectModel(selected);
+            dialog.Close();
+        }
+        list.DoubleTapped += (_, _) => Choose();
+        dialog.AddHandler(KeyDownEvent, (_, args) =>
+        {
+            if (args.Key == Avalonia.Input.Key.Escape) { args.Handled = true; dialog.Close(); }
+            if (args.Key == Avalonia.Input.Key.Enter && (search.IsFocused || list.IsFocused))
+            { args.Handled = true; Choose(); }
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        var focused = FocusManager?.GetFocusedElement() as Control;
+        dialog.Content = new StackPanel
+        {
+            Margin = new Thickness(18), Spacing = 8,
+            Children = { search, list, Row(Action(T("Выбрать", "Choose"), Choose), Action(T("Закрыть", "Close"), () => dialog.Close())) }
+        };
+        await dialog.ShowDialog(this);
+        focused?.Focus();
+    }
+
+    private async Task RefreshCodex(Engine engine, string executable)
+    {
+        if (refreshingCodex) return;
+        refreshingCodex = true;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var catalog = await CodexSessions.Models(executable, timeout.Token);
+            codexSignedIn = catalog.SignedIn;
+            codexCatalog = catalog.Models.Select(model => new ModelChoice(engine, model.Id, model.Name, Efforts: model.Efforts, IsDefault: model.IsDefault)).ToArray();
+            if (Engine.Codex && UsesAccount)
+            {
+                var previous = ModelId;
+                model.ItemsSource = new[] { "" }.Concat(codexCatalog.Select(option => option.Id)).ToArray();
+                model.Text = CodexModel(previous, true, false, codexCatalog.Select(option => option.Id));
+                UpdateThinkingChoices();
+            }
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or JsonException or
+            InvalidOperationException or System.ComponentModel.Win32Exception) { codexSignedIn = false; codexCatalog = []; }
+        finally { refreshingCodex = false; }
+    }
+
+    private void RefreshRoutingCatalog()
+    {
+        var codex = Engine.All.First(engine => engine.Codex);
+        if ((automatic.IsChecked == true || Engine.Codex) &&
+            UsesCliAccount(codex) && !codexSignedIn && codex.Find() is { } executable)
+            _ = RefreshCodex(codex, executable);
+        if (automatic.IsChecked == true && routerCatalog.Length == 0 &&
+            Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
+            _ = RefreshOpenRouter();
+        if (automatic.IsChecked == true && modelCatalog.Count == 0)
+            _ = RefreshGeminiRoutingCatalog();
+    }
+
+    private bool refreshingGemini;
+
+    private async Task RefreshGeminiRoutingCatalog()
+    {
+        var gemini = Engine.All.First(engine => engine.Gemini);
+        if (refreshingGemini || gemini.Find() is null || Credential(gemini) is not { } secret) return;
+        refreshingGemini = true;
+        var account = UsesCliAccount(gemini);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        try
+        {
+            var request = new AgentRequest(gemini, secret, settings.Folder, "", "", false,
+                settings, "", true, new Dictionary<(string, string), string>(), null, account);
+            var output = await Agent.Run(request, _ => { }, deadline.Token);
+            if (output.Code == 0 && modelCatalog.Count == 0 && UsesCliAccount(gemini) == account && Credential(gemini) == secret)
+                foreach (var entry in Agent.ParseGeminiCatalog(output.Stdout))
+                    modelCatalog[(entry.Name, entry.Effort)] = entry.Id;
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception) { }
+        finally { refreshingGemini = false; }
+    }
+
+    private bool refreshingRouter;
+
+    private async Task RefreshOpenRouter()
+    {
+        if (refreshingRouter) return;
+        refreshingRouter = true;
+        var router = Engine.All.First(engine => engine.Router);
+        try
+        {
+            await using var response = await publicCatalogClient.GetStreamAsync("https://openrouter.ai/api/v1/models");
+            using var json = await JsonDocument.ParseAsync(response);
+            var results = new List<ModelChoice>();
+            foreach (var item in json.RootElement.GetProperty("data").EnumerateArray())
+            {
+                var id = item.GetProperty("id").GetString();
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                double? price = null;
+                if (item.TryGetProperty("pricing", out var pricing) &&
+                    Price(pricing, "prompt", out var input) && Price(pricing, "completion", out var output))
+                    price = input * 1000 + output * 300;
+                results.Add(new ModelChoice(router, id, id, price));
+            }
+            routerCatalog = results.ToArray();
+        }
+        catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException or
+            InvalidOperationException or KeyNotFoundException or IOException) { }
+        finally { refreshingRouter = false; }
+
+        static bool Price(JsonElement pricing, string field, out double amount)
+        {
+            amount = 0;
+            return pricing.ValueKind == JsonValueKind.Object && pricing.TryGetProperty(field, out var value) &&
+                double.TryParse(value.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out amount) &&
+                amount >= 0 && double.IsFinite(amount);
+        }
+    }
+
+    private async Task ConfigureRouting()
+    {
+        if (running is not null) return;
+        var dialog = Dialog(T("Резервные провайдеры", "Fallback providers"), 430);
+        var panel = new StackPanel { Margin = new Thickness(18), Spacing = 8 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = T("Автоматический резерв выключен для CLI без гарантированного потолка расходов.",
+                "Automatic fallback is disabled for CLI connections without a guaranteed spending cap."),
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap
+        });
+        var enabled = (settings.FallbackProviders ?? []).ToHashSet(StringComparer.Ordinal);
+        foreach (var engine in Engine.All)
+        {
+            var choice = new CheckBox { Content = engine.Name, IsChecked = enabled.Contains(engine.Name), IsEnabled = false };
+            choice.IsCheckedChanged += (_, _) =>
+            {
+                if (choice.IsChecked == true) enabled.Add(engine.Name);
+                else enabled.Remove(engine.Name);
+                settings = settings with { FallbackProviders = enabled.Order().ToArray() };
+                Save();
+            };
+            panel.Children.Add(choice);
+        }
+        var contextToggle = new ToggleSwitch
+        {
+            Content = T("Передавать контекст", "Share conversation context"),
+            IsEnabled = false, IsChecked = settings.ShareFallbackContext
+        };
+        contextToggle.IsCheckedChanged += (_, _) =>
+        {
+            settings = settings with { ShareFallbackContext = contextToggle.IsChecked == true };
+            Save();
+        };
+        panel.Children.AddRange([contextToggle, Action(T("Готово", "Done"), () => dialog.Close())]);
+        dialog.Content = panel;
+        await dialog.ShowDialog(this);
+    }
+
+    private Window Dialog(string title, double width) => new()
+    {
+        Title = title, Width = width, SizeToContent = SizeToContent.Height, CanResize = false,
+        RequestedThemeVariant = RequestedThemeVariant, WindowStartupLocation = WindowStartupLocation.CenterOwner
+    };
+
+}
+
+
+static class RoutingLog
+{
+    internal static readonly string PathToLog = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PoruBot Agent", "routing.jsonl");
+    private const long SizeLimit = 2 * 1024 * 1024;
+    private static readonly object gate = new();
+
+    internal static string Model(string? id)
+    {
+        if (string.IsNullOrEmpty(id)) return "default";
+        return id.Length <= 120 && !id.StartsWith("sk-", StringComparison.OrdinalIgnoreCase) &&
+            !id.StartsWith("AIza", StringComparison.Ordinal) &&
+            Regex.IsMatch(id, @"^[~a-zA-Z0-9][a-zA-Z0-9 ._~:/()\[\]-]*$") ? id : "[redacted]";
+    }
+
+    internal static void Write(Guid? id, string kind, object? fields = null, string? file = null)
+    {
+        if (id is null) return;
+        file ??= PathToLog;
+        var row = new Dictionary<string, object?>
+        {
+            ["id"] = id, ["event"] = kind, ["time"] = DateTimeOffset.UtcNow
+        };
+        if (fields is not null)
+            foreach (var property in JsonSerializer.SerializeToElement(fields).EnumerateObject())
+                row[property.Name] = property.Value;
+        var line = JsonSerializer.Serialize(row) + "\n";
+        lock (gate)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                var info = new FileInfo(file);
+                if (info.Exists && info.Length + Encoding.UTF8.GetByteCount(line) > SizeLimit)
+                    File.Move(file, Path.ChangeExtension(file, "previous.jsonl"), overwrite: true);
+                File.AppendAllText(file, line, Encoding.UTF8);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+}

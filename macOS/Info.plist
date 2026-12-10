@@ -5,19 +5,24 @@
 	<key>CFBundleDisplayName</key>
 	<string>Chernushka</string>
 	<key>CFBundleExecutable</key>
-	<string>PoruBot</string>
+	<string>Chernushka</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.antigravity.tasks</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>ru</string>
+	</array>
 	<key>CFBundleName</key>
 	<string>Chernushka</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.0.0</string>
+	<string>3.5.2</string>
 	<key>CFBundleVersion</key>
-	<string>44</string>
+	<string>59</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>

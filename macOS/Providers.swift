@@ -9,28 +9,358 @@ func tr(_ russian: String, _ english: String) -> String {
     AppLanguage.current == "en" ? english : russian
 }
 
-enum Engine: String, CaseIterable {
-    case gemini = "Antigravity", claude = "Claude Code", codex = "Codex", router = "OpenRouter"
+func reasoningEffortLabel(_ value: String) -> String {
+    switch value {
+    case "none": return tr("Без размышлений", "None")
+    case "minimal": return tr("Минимальный", "Minimal")
+    case "low": return tr("Низкий", "Low")
+    case "medium": return tr("Средний", "Medium")
+    case "high": return tr("Высокий", "High")
+    case "xhigh": return tr("Очень высокий", "Extra high")
+    case "max": return tr("Максимальный", "Maximum")
+    default: return value
+    }
+}
 
-    var supportsAccount: Bool { self != .router }
+enum LocalRouting {
+    enum TaskClass: Int, Codable { case simple, working, complex, unclear }
+    enum Quality: Int { case economical, standard, premium }
+
+    static func classify(_ text: String, historyCharacters: Int = 0) -> TaskClass {
+        let normalized = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = words(normalized)
+        let intent = tokens.joined(separator: " ")
+        if tokens.isEmpty || (historyCharacters == 0 &&
+            ["почини", "исправь", "fix it", "сделай как раньше"].contains(intent)) { return .unclear }
+        if isGreeting(text) || (tokens.count <= 5 &&
+            ["переведи", "translate"].contains(tokens[0]) &&
+            !normalized.contains("\n") && !normalized.contains("```")) { return .simple }
+        let complex = ["аудит", "безопасност", "security", "audit", "миграц", "migrat", "архитектур", "architect", "нескольких файлов", "multiple files", "доказатель", "докажи", "взвешиван", "weighings"]
+        if complex.contains(where: { normalized.contains($0) }) || normalized.utf8.count > 8_000 {
+            return .complex
+        }
+        let work = ["файл", "папк", "проект", "зависимост", "поиск", "источник", "file", "folder", "project", "search", "debug", "отлад", "исправ"]
+        if work.contains(where: { term in tokens.contains(where: { $0.hasPrefix(term) }) }) ||
+            normalized.contains("```") || normalized.utf8.count > 1_600 { return .working }
+        return .simple
+    }
+
+    static func classifyTurn(_ text: String, previous: [String]) -> TaskClass {
+        let followUps = ["продолжай", "продолжи", "давай дальше", "доделай", "continue", "go on", "keep going"]
+        if followUps.contains(words(text).joined(separator: " ")) {
+            guard let prior = previous.last(where: {
+                !followUps.contains(words($0).joined(separator: " ")) && !isGreeting($0)
+            }) else { return .unclear }
+            return classify(prior, historyCharacters: 1)
+        }
+        return classify(text, historyCharacters: previous.isEmpty ? 0 : 1)
+    }
+
+    struct TaskState: Codable, Equatable {
+        let id: UUID
+        let kind: TaskClass
+        let anchor: String
+        let active: Bool
+        var testFailure: String? = nil
+    }
+
+    struct TurnDecision {
+        let task: TaskState?
+        let kind: TaskClass
+        let reason: String
+        var resetsContext: Bool { reason == "new_task" }
+        var escalates: Bool { reason == "reported_failure" || reason == "repeated_test_failure" || reason == "repeated_pytest_output" || reason == "increased_complexity" }
+        var keepsRoute: Bool { ["active_task", "explanation", "task_closed", "retry_same_agent", "return_to_task"].contains(reason) }
+    }
+
+    private static func routingWords(_ text: String) -> String {
+        var tokens = words(text)
+        if let first = tokens.first, ["ок", "окей", "хорошо", "okay", "ok"].contains(first) { tokens.removeFirst() }
+        return tokens.joined(separator: " ")
+    }
+
+    static func returnsToFirstTask(_ text: String) -> Bool {
+        let normalized = routingWords(text)
+        return ["вернись к первой задаче", "вернемся к первой задаче", "вернёмся к первой задаче",
+                "return to the first task", "go back to the first task"].contains {
+            normalized == $0 || normalized.hasPrefix($0 + " ")
+        }
+    }
+
+    static func testFailureSignature(_ text: String) -> String? {
+        let lower = text.lowercased()
+        let infrastructure = /(?i)\b(401|403|429|unauthorized|quota|timeout|rate limit|invalid api key)\b|неверный ключ|таймаут|квота/
+        guard lower.firstMatch(of: infrastructure) == nil,
+              lower.firstMatch(of: /упал|провал|failed|failure|assertionerror/) != nil else { return nil }
+        let names = Set(lower.matches(of: /\btest_[a-z0-9_]+\b(?!\.py)/).map { String($0.output) })
+        return names.isEmpty ? nil : names.sorted().joined(separator: ",")
+    }
+
+    static func taskDecision(_ text: String, state: TaskState?, previous: [String], firstTask: TaskState? = nil) -> TurnDecision {
+        let normalized = routingWords(text)
+        if returnsToFirstTask(text) {
+            guard let firstTask else { return .init(task: nil, kind: .unclear, reason: "task_not_found") }
+            let restored = TaskState(id: firstTask.id, kind: firstTask.kind, anchor: firstTask.anchor,
+                                     active: true, testFailure: firstTask.testFailure)
+            return .init(task: restored, kind: firstTask.kind, reason: "return_to_task")
+        }
+        let boundaries = ["новая задача", "другая задача", "давай про другое", "сменим тему", "new task", "new topic"]
+        let boundary = boundaries.first { normalized == $0 || normalized.hasPrefix($0 + " ") }
+        let explanations = ["ничего не понял", "не понял", "не поняла", "объясни проще", "поясни", "почему",
+                            "а почему", "а если", "переформулируй", "explain again", "explain more simply", "i don t understand", "why", "what if"]
+        let failures = ["не работает", "решение неверное", "ответ неверный", "ошибка осталась", "снова ошибка",
+                        "модель мощнее", "возьми модель мощнее", "это неверно", "попробуй сильнее", "still broken", "wrong answer",
+                        "use a stronger model", "that did not work"]
+        let closing = ["задача решена", "задача закрыта", "задача выполнена", "task done", "task solved"]
+        func matches(_ phrases: [String]) -> Bool {
+            phrases.contains { normalized == $0 || normalized.hasPrefix($0 + " ") }
+        }
+        let inherited = state ?? previous.last(where: {
+            let kind = classify($0)
+            return kind == .working || kind == .complex
+        }).map { TaskState(id: UUID(), kind: classify($0), anchor: String($0.prefix(1500)), active: true) }
+        let explanation = matches(explanations) || ["во блин ничего не понял", "блин ничего не понял"].contains(normalized)
+        let testFailure = testFailureSignature(text)
+        let reportedFailure = matches(failures)
+        if boundary == nil, let task = inherited, task.active || explanation || reportedFailure || testFailure != nil {
+            let raw = classify(text, historyCharacters: 1)
+            let reason: String
+            if closing.contains(normalized) { reason = "task_closed" }
+            else if explanation { reason = "explanation" }
+            else if let testFailure { reason = task.testFailure == testFailure ? "repeated_test_failure" : "retry_same_agent" }
+            else if reportedFailure { reason = "reported_failure" }
+            else if raw != .unclear && raw.rawValue > task.kind.rawValue { reason = "increased_complexity" }
+            else { reason = "active_task" }
+            let kind = reason == "increased_complexity" ? raw : task.kind
+            let active = reportedFailure || testFailure != nil || (task.active && reason != "task_closed")
+            let pendingFailure = reason == "retry_same_agent" ? testFailure : explanation ? task.testFailure : nil
+            return TurnDecision(task: .init(id: task.id, kind: kind, anchor: task.anchor, active: active, testFailure: pendingFailure),
+                                kind: kind, reason: reason)
+        }
+
+        let content = boundary.map { String(normalized.dropFirst($0.count)).trimmingCharacters(in: .whitespaces) } ?? text
+        let kind = boundary == nil ? classifyTurn(content, previous: previous) : classify(content)
+        let reason = boundary == nil && inherited == nil ? "initial_task" : "new_task"
+        let greeting = isGreeting(content)
+        if kind == .unclear || (greeting && reason == "initial_task") { return .init(task: nil, kind: kind, reason: reason) }
+        return .init(task: .init(id: UUID(), kind: kind, anchor: String(text.prefix(1500)), active: !greeting),
+                     kind: kind, reason: reason)
+    }
+
+    static func minimumQuality(_ decision: TurnDecision, current: Quality?) -> Int {
+        guard decision.escalates, let current else { return decision.escalates ? Quality.standard.rawValue : 0 }
+        return current.rawValue + 1
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    static func isGreeting(_ text: String) -> Bool {
+        text.utf8.count <= 100 && [
+            "привет", "привет как дела", "здравствуй", "здравствуйте", "добрый день",
+            "hi", "hello", "hey", "hi how are you", "hello how are you", "hey how are you"
+        ].contains(words(text).joined(separator: " "))
+    }
+
+    static func codexModel(_ requested: String, account: Bool, automatic: Bool, available: Set<String>) -> String {
+        guard account else { return requested }
+        return automatic || !available.contains(requested) ? "" : requested
+    }
+
+    static func routeChanged(from previous: (Engine, String)?, to provider: Engine, model: String) -> Bool {
+        guard let previous else { return false }
+        return previous.0 != provider || previous.1.caseInsensitiveCompare(model) != .orderedSame
+    }
+
+    static func geminiFamily(_ model: String) -> String {
+        let name = model.lowercased().split(separator: "·", maxSplits: 1).first ?? ""
+        return name.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "-")
+            .replacingOccurrences(of: #"-?\(?(?:none|minimal|low|medium|high|xhigh|max|extra)\)?$"#,
+                                  with: "", options: .regularExpression)
+    }
+
+    static func retiredGeminiModel(_ id: String, label: String = "") -> Bool {
+        geminiFamily(id) == "gemini-4-argon" || geminiFamily(label) == "gemini-4-argon"
+    }
+
+    static func quality(provider: Engine, id: String, label: String = "") -> Quality? {
+        if provider == .gemini {
+            guard !retiredGeminiModel(id, label: label) else { return nil }
+            for name in [id, label] {
+                switch geminiFamily(name) {
+                case "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash": return .economical
+                case "gemini-4-hydrogen": return .standard
+                case "gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro": return .premium
+                default: continue
+                }
+            }
+        }
+        if provider == .claude || provider == .router || provider == .gemini {
+            for name in [id, label] {
+                let selector = name.lowercased().replacingOccurrences(of: " (thinking)", with: "")
+                    .replacingOccurrences(of: " ", with: "-")
+                if let line = selector.wholeMatch(of: #/^(?:~?anthropic\/)?(?:claude-)?(haiku|sonnet|opus|fable|mythos)(?:-(?:latest|[0-9]+(?:[.-][0-9]+)*))?$/#)?.1 {
+                    switch line {
+                    case "haiku": return .economical
+                    case "sonnet": return .standard
+                    default: return .premium
+                    }
+                }
+            }
+        }
+        switch (provider, id.lowercased()) {
+        case (.deepseek, "deepseek-flash"), (.codex, "gpt-5.4-mini"), (.router, "openai/gpt-5.4-mini"): return .economical
+        case (.codex, "gpt-5.4"), (.router, "openai/gpt-5.4"): return .standard
+        case (.deepseek, "deepseek-v4-pro"): return .premium
+        default: return nil
+        }
+    }
+
+    // Standard public USD per million tokens. See AUTO-ROUTING.md for the tariff sources.
+    static func referenceCost(provider: Engine, id: String, date: Date = Date()) -> Double? {
+        let rates: (input: Double, output: Double)
+        switch (provider, id.lowercased()) {
+        case (.deepseek, "deepseek-flash"): rates = (0.30, 1.20)
+        case (.deepseek, "deepseek-v4-pro"): rates = (1.32, 3.96)
+        case (.codex, "gpt-5.4-mini"): rates = (0.75, 4.50)
+        case (.codex, "gpt-5.4"): rates = (2.50, 15.00)
+        case (.claude, "haiku"), (.claude, "claude-haiku-5-5"): rates = (0.10, 0.50)
+        case (.claude, "sonnet"), (.claude, "claude-sonnet-5-5"): rates = (2.00, 10.00)
+        case (.claude, "opus"), (.claude, "claude-opus-5-5"): rates = (4.00, 20.00)
+        case (.gemini, _) where geminiFamily(id) == "gemini-4-neon": rates = (3.00, 15.00)
+        case (.gemini, _) where geminiFamily(id) == "gemini-4-carbon": rates = (4.00, 20.00)
+        case (.gemini, _) where geminiFamily(id) == "gemini-3.8-flash":
+            let newYear = Date(timeIntervalSince1970: 1_798_761_600) // 2027-01-01 UTC
+            rates = date < newYear ? (0.75, 3.75) : (1.50, 7.50)
+        default: return nil
+        }
+        return (1000 * rates.input + 300 * rates.output) / 1_000_000
+    }
+
+    static func tier(for kind: TaskClass, quality: Quality, escalating: Bool = false) -> Int {
+        if escalating { return quality.rawValue }
+        switch kind {
+        case .working:
+            return quality == .standard ? 0 : quality == .economical ? 1 : 2
+        case .complex:
+            return quality == .economical ? 1 : 0
+        case .simple, .unclear:
+            return quality.rawValue
+        }
+    }
+
+    static func prefers(_ candidate: (Engine, String, Quality), over other: (Engine, String, Quality),
+                        for kind: TaskClass, current: Engine, candidatePrice: Double? = nil,
+                        otherPrice: Double? = nil, escalating: Bool = false, repeatedTests: Bool = false) -> Bool {
+        let firstTier = tier(for: kind, quality: candidate.2, escalating: escalating)
+        let secondTier = tier(for: kind, quality: other.2, escalating: escalating)
+        if firstTier != secondTier { return firstTier < secondTier }
+        let firstCost = candidatePrice ?? referenceCost(provider: candidate.0, id: candidate.1) ?? .infinity
+        let secondCost = otherPrice ?? referenceCost(provider: other.0, id: other.1) ?? .infinity
+        if firstCost != secondCost { return firstCost < secondCost }
+        if repeatedTests, (candidate.0 == .codex) != (other.0 == .codex) { return candidate.0 == .codex }
+        if (candidate.0 == current) != (other.0 == current) { return candidate.0 == current }
+        return (candidate.0.rawValue, candidate.1) < (other.0.rawValue, other.1)
+    }
+
+    static func providerOrder(economy: Bool, coding: Bool) -> [Engine] {
+        if economy { return [.deepseek, .gemini, .codex, .claude, .router] }
+        if coding { return [.codex, .claude, .gemini, .deepseek, .router] }
+        return [.gemini, .claude, .codex, .deepseek, .router]
+    }
+
+    static func isCoding(_ prompt: String) -> Bool {
+        let prefixes = ["код", "рефактор", "отлад", "реализ", "скрипт", "тест", "приложен",
+                        "code", "refactor", "debug", "implement", "script", "test", "app"]
+        return prompt.lowercased().split { !$0.isLetter }.contains { word in
+            prefixes.contains { word.hasPrefix($0) }
+        }
+    }
+
+    static func prefersEconomy(_ prompt: String, codingProfile: Bool) -> Bool {
+        let words = prompt.lowercased().split { !$0.isLetter }
+        guard !codingProfile, prompt.utf8.count <= 1600, words.count <= 110,
+              !prompt.contains("```") else { return false }
+        let demanding = [
+            "рефактор", "отлад", "исправ", "реализ", "архитектур", "миграц", "докаж", "аудит", "проанализ",
+            "refactor", "debug", "fix", "implement", "architect", "migrat", "prove", "audit", "analyz", "analys"
+        ]
+        if words.contains(where: { word in demanding.contains(where: { word.hasPrefix($0) }) }) { return false }
+        if words.count <= 18 { return true }
+        let simple = ["translate", "summarize", "explain", "переведи", "объясни", "резюмируй"]
+        return words.first.map { simple.contains(String($0)) } == true
+    }
+}
+
+/// Evidence from the result of the exact CLI test command, rather than the model's reply.
+struct PytestRun: Codable, Equatable {
+    let failed: [String]
+
+    static func command(in folder: String) -> String? {
+        let workspace = SavedSession.workspace(folder)
+        let files = FileManager.default
+        let tests = URL(fileURLWithPath: workspace).appendingPathComponent("tests")
+        var directory: ObjCBool = false
+        let target: String
+        if files.fileExists(atPath: tests.path, isDirectory: &directory), directory.boolValue,
+           SavedSession.workspace(tests.path).hasPrefix(workspace + "/") {
+            target = " tests/"
+        } else if files.fileExists(atPath: workspace + "/pytest.ini") {
+            target = ""
+        } else {
+            return nil
+        }
+        let python = files.isExecutableFile(atPath: workspace + "/.venv/bin/python") ? ".venv/bin/python" : "python3"
+        return python + " -m pytest" + target + " -q"
+    }
+
+    static func parse(_ output: String) -> Self? {
+        let cleaned = output.replacingOccurrences(of: "\u{001B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        let lines = cleaned.split(whereSeparator: \.isNewline)
+        guard let summary = lines.last?.lowercased(),
+              summary.firstMatch(of: /\bin [0-9.]+s\b/) != nil,
+              summary.firstMatch(of: /\b(error|errors|interrupted|deselected)\b/) == nil else { return nil }
+        if let count = summary.firstMatch(of: /\b([1-9][0-9]*) failed\b/).flatMap({ Int($0.1) }) {
+            let nodes = Set(lines.compactMap { line in
+                line.firstMatch(of: #/^FAILED[ \t]+([a-zA-Z0-9_./:-]+(?:::[a-zA-Z0-9_.-]+)(?:\[[a-zA-Z0-9_.-]+\])?)(?:[ \t]+-|$)/#)
+                    .map { String($0.1) }
+            })
+            guard nodes.count == count, count <= 64 else { return nil }
+            return .init(failed: nodes.sorted())
+        }
+        guard summary.firstMatch(of: /\b[1-9][0-9]* passed\b/) != nil else { return nil }
+        return .init(failed: [])
+    }
+
+    static func repeatedFailure(_ runs: [Self]) -> Self? {
+        guard let recent = runs.last, !recent.failed.isEmpty, runs.dropLast().last == recent else { return nil }
+        return recent
+    }
+}
+
+enum Engine: String, CaseIterable {
+    case gemini = "Antigravity", claude = "Claude Code", codex = "Codex", router = "OpenRouter", deepseek = "DeepSeek"
+
+    var supportsAccount: Bool { self != .router && self != .deepseek }
 
     var accountCommand: String {
         switch self {
         case .gemini: return "agy"
         case .claude: return "claude auth login"
         case .codex: return "codex login"
-        case .router: return ""
+        case .router, .deepseek: return ""
         }
     }
 
-    var supportsSessions: Bool { self == .gemini || self == .codex }
+    var supportsSessions: Bool { true }
 
     var symbol: String {
         switch self {
         case .gemini: return "sparkles"
         case .claude: return "asterisk"
         case .codex: return "chevron.left.forwardslash.chevron.right"
-        case .router: return "arrow.triangle.branch"
+        case .router, .deepseek: return "arrow.triangle.branch"
         }
     }
 
@@ -38,7 +368,7 @@ enum Engine: String, CaseIterable {
         switch self {
         case .gemini: return "agy"
         case .codex: return "codex"
-        case .claude, .router: return "claude"
+        case .claude, .router, .deepseek: return "claude"
         }
     }
     var keyName: String {
@@ -47,6 +377,7 @@ enum Engine: String, CaseIterable {
         case .claude: return "ANTHROPIC_API_KEY"
         case .codex: return "CODEX_API_KEY"
         case .router: return "OPENROUTER_API_KEY"
+        case .deepseek: return "DEEPSEEK_API_KEY"
         }
     }
     var presets: [String] {
@@ -54,21 +385,15 @@ enum Engine: String, CaseIterable {
         case .gemini: return []
         case .claude: return ["sonnet", "haiku", "opus"]
         case .codex: return []
+        case .deepseek: return ["deepseek-flash", "deepseek-v4-pro"]
         case .router: return ["~anthropic/claude-sonnet-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest"]
-        }
-    }
-    var efforts: [String] {
-        switch self {
-        case .gemini: return ["minimal", "low", "medium", "high", "xhigh", "max"]
-        case .codex: return ["minimal", "low", "medium", "high", "xhigh"]
-        case .claude, .router: return ["low", "medium", "high", "xhigh", "max"]
         }
     }
     var installer: (url: String, shell: String) {
         switch self {
         case .gemini: return ("https://antigravity.google/cli/install.sh", "/bin/bash")
         case .codex: return ("https://chatgpt.com/codex/install.sh", "/bin/sh")
-        case .claude, .router: return ("https://claude.ai/install.sh", "/bin/bash")
+        case .claude, .router, .deepseek: return ("https://claude.ai/install.sh", "/bin/bash")
         }
     }
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -87,20 +412,26 @@ enum Engine: String, CaseIterable {
     func environment(key: String, account: Bool = false) -> [String: String] {
         var env = Self.inherited
         for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                     "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY",
+                     "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
                      "CODEX_ACCESS_TOKEN", "AGY_ADC_AUTH", "OPENAI_IDENTITY_TOKEN_FILE", "GOOGLE_GEMINI_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL",
                      "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
             env.removeValue(forKey: name)
         }
         env["PATH"] = Self.searchPath
-        if self == .router {
+        if self == .router || self == .deepseek {
             env["ANTHROPIC_AUTH_TOKEN"] = key
-            env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
+            env["ANTHROPIC_BASE_URL"] = self == .deepseek ? "https://api.deepseek.com/anthropic" : "https://openrouter.ai/api"
+            if self == .deepseek {
+                for variable in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                                 "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
+                    env[variable] = "deepseek-flash"
+                }
+            }
             env["ANTHROPIC_API_KEY"] = ""
         } else if !account {
             env[keyName] = key
         }
-        if self == .claude || self == .router {
+        if binary == "claude" {
             env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
         }
         return env
@@ -127,7 +458,8 @@ enum Engine: String, CaseIterable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false) -> [String] {
+    func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false,
+                   pytestCommand: String? = nil) -> [String] {
         let selection = model.isEmpty ? [] : ["--model", model]
         let thinking = effort.isEmpty ? [] : ["--effort", effort]
         let folders = allFolders && !catalog && mode != "plan" ? ["--add-dir", "/"] : []
@@ -138,7 +470,7 @@ enum Engine: String, CaseIterable {
             return catalog ? setting + ["models"] : setting + [
                 "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
                 sandbox ? "--sandbox" : "--sandbox=false", "--mode", mode
-            ] + folders + selection + thinking + (sessionID.map { ["--conversation", $0] } ?? [])
+            ] + folders + selection + (sessionID.map { ["--conversation", $0] } ?? [])
         case .codex:
             let reasoning = effort.isEmpty ? [] : ["-c", "model_reasoning_effort=\"\(effort)\""]
             let sandbox = mode == "plan" ? "read-only" : "workspace-write"
@@ -146,11 +478,25 @@ enum Engine: String, CaseIterable {
                     "-c", #"model_provider="openai""#,
                     "-c", #"shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]"#]
                 + folders + selection + reasoning + (sessionID.map { ["resume", $0, "-"] } ?? ["-"])
-        case .claude, .router:
-            let commandSettings = #"{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#
-            return ["-p", "--verbose", "--output-format", "stream-json", "--no-session-persistence",
-                    "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
-                    "--settings", commandSettings] + folders + selection + thinking
+        case .claude, .router, .deepseek:
+            let sandbox = #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}"#
+            var allow = mode == "accept-edits" ? ["Edit(./**)"] : []
+            let test = self == .deepseek && mode != "plan" ? pytestCommand : nil
+            if let test { allow.append("Bash(\(test))") }
+            let rules = (try? JSONEncoder().encode(allow)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+            let commandSettings = #"{"sandbox":"# + sandbox + #","permissions":{"allow":"# + rules + "}}"
+            let testInstruction = test.map { ["--append-system-prompt",
+                "To verify Python tests in this workspace, run exactly `\($0)` in Bash without pipes or extra arguments. Follow the user's request about when to run tests. Report the real result."] } ?? []
+            var arguments = ["-p", "--verbose", "--output-format", "stream-json",
+                             "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
+                             "--settings", commandSettings]
+            arguments += folders
+            arguments += selection
+            arguments += thinking
+            if let sessionID { arguments += ["--resume", sessionID] }
+            arguments += testInstruction
+            if allowWeb { arguments += ["--allowedTools", "WebFetch,WebSearch"] }
+            return arguments
         }
     }
 }
