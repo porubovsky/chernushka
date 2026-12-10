@@ -731,6 +731,13 @@ struct Panel: View {
         launch(prompt, routed: choice, scopedRetry: true, autoConsent: true, routingID: routingID)
     }
 
+    private struct PytestOffer {
+        let conversation: UUID
+        let task: LocalRouting.TaskState
+        let tests: PytestRun
+        let model: UnifiedModel
+    }
+
     private struct TaskResume {
         let route: HistoryEntry
         let turns: [HistoryEntry]
@@ -738,7 +745,7 @@ struct Panel: View {
 
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
                         scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false,
-                        routingID: UUID? = nil, taskState: LocalRouting.TaskState? = nil, escalation: Bool = false, taskResume: TaskResume? = nil) {
+                        routingID: UUID? = nil, taskState: LocalRouting.TaskState? = nil, escalation: Bool = false, taskResume: TaskResume? = nil, pytestOffer: PytestOffer? = nil) {
         if !imageMode, prompt != nil, loadingConversation { return }
         if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
             let task = [prompt, scope].joined(separator: "\n")
@@ -747,9 +754,11 @@ struct Panel: View {
             let firstTurns = firstID.map { id in turns.filter { $0.routingTask?.id == id } } ?? []
             let target = firstTurns.last
             let resume = target.map { TaskResume(route: $0, turns: firstTurns) }
-            let decision = LocalRouting.taskDecision(task, state: turns.reversed().compactMap(\.routingTask).first,
-                                                     previous: Array(turns.suffix(12)).map(\.prompt),
-                                                     firstTask: target?.routingTask)
+            let decision = pytestOffer.map { offer in
+                LocalRouting.TurnDecision(task: offer.task, kind: offer.task.kind, reason: "repeated_pytest_output")
+            } ?? LocalRouting.taskDecision(task, state: turns.reversed().compactMap(\.routingTask).first,
+                                           previous: Array(turns.suffix(12)).map(\.prompt),
+                                           firstTask: target?.routingTask)
             let kind = decision.kind
             let id = UUID()
             var classification: [String: Any] = ["taskClass": String(describing: kind),
@@ -780,7 +789,7 @@ struct Panel: View {
                 runner.status = tr("Авто · подключи провайдера первой задачи.", "Auto · reconnect the provider for the first task.")
                 return
             }
-            let failureEscalation = decision.reason == "reported_failure" || decision.reason == "repeated_test_failure"
+            let failureEscalation = ["reported_failure", "repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)
             let quality: LocalRouting.Quality? = previous.flatMap { route in
                 route.0 == .codex && codexCLIAccount ? .standard :
                     LocalRouting.quality(provider: route.0, id: route.1)
@@ -825,7 +834,7 @@ struct Panel: View {
                                                       simple: kind == .simple, canShare: canShare && !quick && !decision.resetsContext,
                                                       current: current.0.rawValue + " · " + current.1,
                                                       restoreTask: resume != nil,
-                                                      repeatedFailure: decision.reason == "repeated_test_failure") else {
+                                                      repeatedFailure: ["repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)) else {
                     RoutingLog.write(id, "cancelled")
                     return
                 }
@@ -934,6 +943,7 @@ struct Panel: View {
                         originalTask: (escalation || taskResume != nil) && shareContext && resumedID == nil ? taskState?.anchor : nil)
                 }
                 if let prompt {
+                    pendingPytestOffer = nil
                     ensureConversation(prompt: prompt)
                     if resumedID == nil { preserveConversation() }
                 }
@@ -1144,6 +1154,7 @@ struct Panel: View {
     @State private var sentModel: String?
     @State private var runningRoutingID: UUID?
     @State private var runningTaskState: LocalRouting.TaskState?
+    @State private var pendingPytestOffer: PytestOffer?
     @State private var conversationID: UUID?
     @State private var conversationWorkspace: String?
     @State private var conversationTitle: String?
@@ -1406,7 +1417,7 @@ struct Panel: View {
         if !Task.isCancelled { unifiedRouterModels = ids }
     }
 
-    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID, minimumQuality: Int) -> UnifiedModel? {
+    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID?, minimumQuality: Int) -> UnifiedModel? {
         var excluded: [String: Int] = [:]
         var rejected: [[String: Any]] = []
         let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality, Double?)? in
@@ -1637,6 +1648,69 @@ struct Panel: View {
                         "The CLI denied execution. Check the Bash or PowerShell permissions and sandbox in the project's Claude Code settings, then retry."))
                 Button(tr("Повторить исходный запрос", "Retry original request")) { repeatLast?() }
                     .disabled(runner.working || repeatLast == nil)
+            }.font(.caption)
+        }
+    }
+
+    private func recordCompletedRun(_ completed: HistoryEntry) {
+        var entry = completed
+        if entry.pytestRuns != nil || (!entry.response.isEmpty && (runner.finishedSession != nil || entry.status == tr("Завершено", "Done"))) {
+            if let task = runningTaskState {
+                let anchor = routingSecrets.filter { !$0.isEmpty }.reduce(task.anchor) { $0.replacingOccurrences(of: $1, with: "[redacted]") }
+                entry.routingTask = .init(id: task.id, kind: task.kind, anchor: anchor, active: task.active, testFailure: task.testFailure)
+            }
+        }
+        runningTaskState = nil
+        if !entry.isImage { entry.conversationID = runningConversationID }
+        runningConversationID = nil
+        history.insert(entry)
+        var result: [String: Any] = ["status": entry.status, "provider": entry.engine,
+                                     "model": RoutingLog.model(entry.model), "durationSeconds": entry.duration as Any? ?? NSNull()]
+        result.merge(RoutingLog.text(entry.response, secrets: routingSecrets)) { first, _ in first }
+        RoutingLog.write(runningRoutingID, "finished", result)
+        if let tests = entry.pytestRuns {
+            RoutingLog.write(runningRoutingID, "pytest_results", ["runs": tests.map { ["failedCount": $0.failed.count] }])
+            offerPytestEscalation(after: entry, tests: tests)
+        }
+        runningRoutingID = nil
+        if !entry.isImage, !entry.response.isEmpty,
+           SavedSession.workspace(entry.folder) == SavedSession.workspace(folder),
+           entry.sessionID != selectedSession?.id || entry.sessionID == nil {
+            transferredTurns = Array((transferredTurns + [entry]).suffix(150))
+        }
+        if pendingAutoRun == nil { currentPrompt = "" }
+    }
+
+    private func offerPytestEscalation(after entry: HistoryEntry, tests: [PytestRun]) {
+        guard automaticModel, entry.engine == Engine.deepseek.rawValue,
+              let group = entry.conversationID, group == conversationID,
+              let task = entry.routingTask,
+              let quality = LocalRouting.quality(provider: .deepseek, id: entry.model) else { return }
+        let priorRuns = chatTurns.reversed().filter { $0.id != entry.id && $0.routingTask?.id == task.id }
+            .prefix { $0.engine == entry.engine && $0.model == entry.model }.reversed()
+            .flatMap { $0.pytestRuns ?? [] }
+        guard let failure = PytestRun.repeatedFailure(priorRuns + tests) else { return }
+        guard let candidate = localModel(for: task.kind, routingID: nil, minimumQuality: quality.rawValue + 1) else {
+            RoutingLog.write(runningRoutingID, "pytest_escalation_unavailable")
+            return
+        }
+        pendingPytestOffer = .init(conversation: group, task: task, tests: failure, model: candidate)
+        RoutingLog.write(runningRoutingID, "pytest_escalation_offered", ["provider": candidate.provider.rawValue,
+                          "model": RoutingLog.model(candidate.id), "taskID": task.id.uuidString])
+    }
+
+    @ViewBuilder
+    private var pytestEscalationView: some View {
+        if let offer = pendingPytestOffer, automaticModel, conversationID == offer.conversation, !runner.working {
+            HStack {
+                Text(tr("Те же тесты упали дважды.", "The same tests failed twice."))
+                Button(tr("Продолжить с \(offer.model.provider.rawValue)…", "Continue with \(offer.model.provider.rawValue)…")) {
+                    let names = offer.tests.failed.joined(separator: ", ")
+                    let prompt = "The same pytest tests failed in two actual runs: " + names +
+                        ". Continue the current task. Reproduce the failures, fix the cause and verify the result."
+                    launch(prompt, pytestOffer: offer)
+                }
+                Button(tr("Скрыть", "Dismiss")) { pendingPytestOffer = nil }
             }.font(.caption)
         }
     }
@@ -2045,6 +2119,7 @@ struct Panel: View {
                         }
                         .disabled(runner.working)
                     }
+                    if !imageMode { pytestEscalationView }
                     if editedPrompt != nil {
                         Text(tr("Будет отправлен изменённый текст. «Повторить» использует предыдущую отправку.",
                                 "The edited text will be sent. Repeat uses the previous submission."))
@@ -2231,29 +2306,7 @@ struct Panel: View {
             }
             .onChange(of: path.wrappedValue) { _ in repeatLast = nil }
             .onChange(of: runner.finishedSession) { if let session = $0 { rememberSession(session) } }
-            .onChange(of: runner.completedEntry) { if var entry = $0 {
-                if !entry.response.isEmpty, runner.finishedSession != nil || entry.status == tr("Завершено", "Done") {
-                    if let task = runningTaskState {
-                        let anchor = routingSecrets.filter { !$0.isEmpty }.reduce(task.anchor) { $0.replacingOccurrences(of: $1, with: "[redacted]") }
-                        entry.routingTask = .init(id: task.id, kind: task.kind, anchor: anchor, active: task.active, testFailure: task.testFailure)
-                    }
-                }
-                runningTaskState = nil
-                if !entry.isImage { entry.conversationID = runningConversationID }
-                runningConversationID = nil
-                history.insert(entry)
-                var result: [String: Any] = ["status": entry.status, "provider": entry.engine,
-                                             "model": RoutingLog.model(entry.model), "durationSeconds": entry.duration as Any? ?? NSNull()]
-                result.merge(RoutingLog.text(entry.response, secrets: routingSecrets)) { first, _ in first }
-                RoutingLog.write(runningRoutingID, "finished", result)
-                runningRoutingID = nil
-                if !entry.isImage, !entry.response.isEmpty,
-                   SavedSession.workspace(entry.folder) == SavedSession.workspace(folder),
-                   entry.sessionID != selectedSession?.id || entry.sessionID == nil {
-                    transferredTurns = Array((transferredTurns + [entry]).suffix(150))
-                }
-                if pendingAutoRun == nil { currentPrompt = "" }
-            } }
+            .onChange(of: runner.completedEntry) { if let entry = $0 { recordCompletedRun(entry) } }
             .sheet(isPresented: $showRunHistory, onDismiss: {
                 if browseCodexAfterHistory {
                     browseCodexAfterHistory = false

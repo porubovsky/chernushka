@@ -69,7 +69,7 @@ enum LocalRouting {
         let kind: TaskClass
         let reason: String
         var resetsContext: Bool { reason == "new_task" }
-        var escalates: Bool { reason == "reported_failure" || reason == "repeated_test_failure" || reason == "increased_complexity" }
+        var escalates: Bool { reason == "reported_failure" || reason == "repeated_test_failure" || reason == "repeated_pytest_output" || reason == "increased_complexity" }
         var keepsRoute: Bool { ["active_task", "explanation", "task_closed", "retry_same_agent", "return_to_task"].contains(reason) }
     }
 
@@ -257,6 +257,52 @@ enum LocalRouting {
     }
 }
 
+/// Evidence from the result of the exact CLI test command, rather than the model's reply.
+struct PytestRun: Codable, Equatable {
+    let failed: [String]
+
+    static func command(in folder: String) -> String? {
+        let workspace = SavedSession.workspace(folder)
+        let files = FileManager.default
+        let tests = URL(fileURLWithPath: workspace).appendingPathComponent("tests")
+        var directory: ObjCBool = false
+        let target: String
+        if files.fileExists(atPath: tests.path, isDirectory: &directory), directory.boolValue,
+           SavedSession.workspace(tests.path).hasPrefix(workspace + "/") {
+            target = " tests/"
+        } else if files.fileExists(atPath: workspace + "/pytest.ini") {
+            target = ""
+        } else {
+            return nil
+        }
+        let python = files.isExecutableFile(atPath: workspace + "/.venv/bin/python") ? ".venv/bin/python" : "python3"
+        return python + " -m pytest" + target + " -q"
+    }
+
+    static func parse(_ output: String) -> Self? {
+        let cleaned = output.replacingOccurrences(of: "\u{001B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        let lines = cleaned.split(whereSeparator: \.isNewline)
+        guard let summary = lines.last?.lowercased(),
+              summary.firstMatch(of: /\bin [0-9.]+s\b/) != nil,
+              summary.firstMatch(of: /\b(error|errors|interrupted|deselected)\b/) == nil else { return nil }
+        if let count = summary.firstMatch(of: /\b([1-9][0-9]*) failed\b/).flatMap({ Int($0.1) }) {
+            let nodes = Set(lines.compactMap { line in
+                line.firstMatch(of: #/^FAILED[ \t]+([a-zA-Z0-9_./:-]+(?:::[a-zA-Z0-9_.-]+)(?:\[[a-zA-Z0-9_.-]+\])?)(?:[ \t]+-|$)/#)
+                    .map { String($0.1) }
+            })
+            guard nodes.count == count, count <= 64 else { return nil }
+            return .init(failed: nodes.sorted())
+        }
+        guard summary.firstMatch(of: /\b[1-9][0-9]* passed\b/) != nil else { return nil }
+        return .init(failed: [])
+    }
+
+    static func repeatedFailure(_ runs: [Self]) -> Self? {
+        guard let recent = runs.last, !recent.failed.isEmpty, runs.dropLast().last == recent else { return nil }
+        return recent
+    }
+}
+
 enum Engine: String, CaseIterable {
     case gemini = "Antigravity", claude = "Claude Code", codex = "Codex", router = "OpenRouter", deepseek = "DeepSeek"
 
@@ -376,7 +422,8 @@ enum Engine: String, CaseIterable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false) -> [String] {
+    func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false,
+                   pytestCommand: String? = nil) -> [String] {
         let selection = model.isEmpty ? [] : ["--model", model]
         let thinking = effort.isEmpty ? [] : ["--effort", effort]
         let folders = allFolders && !catalog && mode != "plan" ? ["--add-dir", "/"] : []
@@ -397,13 +444,18 @@ enum Engine: String, CaseIterable {
                 + folders + selection + reasoning + (sessionID.map { ["resume", $0, "-"] } ?? ["-"])
         case .claude, .router, .deepseek:
             let sandbox = #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}"#
-            let edits = mode == "accept-edits" ? #","permissions":{"allow":["Edit(./**)"]}"# : ""
-            let commandSettings = #"{"sandbox":"# + sandbox + edits + "}"
+            var allow = mode == "accept-edits" ? ["Edit(./**)"] : []
+            let test = self == .deepseek && mode != "plan" ? pytestCommand : nil
+            if let test { allow.append("Bash(\(test))") }
+            let rules = (try? JSONEncoder().encode(allow)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+            let commandSettings = #"{"sandbox":"# + sandbox + #","permissions":{"allow":"# + rules + "}}"
+            let testInstruction = test.map { ["--append-system-prompt",
+                "To verify Python tests in this workspace, run exactly `\($0)` in Bash without pipes or extra arguments. Follow the user's request about when to run tests. Report the real result."] } ?? []
             return ["-p", "--verbose", "--output-format", "stream-json",
                     "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
                     "--settings", commandSettings] + folders + selection + thinking
                 + (sessionID.map { ["--resume", $0] } ?? [])
-                + (allowWeb ? ["--allowedTools", "WebFetch,WebSearch"] : [])
+                + testInstruction + (allowWeb ? ["--allowedTools", "WebFetch,WebSearch"] : [])
         }
     }
 }

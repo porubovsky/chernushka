@@ -16,6 +16,7 @@ struct HistoryEntry: Codable, Equatable, Identifiable {
     var imagePath: String? = nil
     var routingTask: LocalRouting.TaskState? = nil
     var conversationID: UUID? = nil
+    var pytestRuns: [PytestRun]? = nil
 
     static func conversationTurns(_ entries: [Self], id: UUID, workspace: String, segmentKeys: Set<String>) -> [Self] {
         entries.filter { entry in

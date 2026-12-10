@@ -414,13 +414,14 @@ final class Runner: ObservableObject {
             task.currentDirectoryURL = URL(fileURLWithPath: folder)
         }
         task.environment = engine.environment(key: key, account: account)
-        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb)
+        let pytest = engine == .deepseek && prompt != nil && mode != "plan" ? PytestRun.command(in: folder) : nil
+        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb, pytestCommand: pytest)
         run(task, engine: engine, key: key, prompt: prompt, timeout: prompt == nil ? 25 : timeout,
-            model: model, resumedSessionID: sessionID, historyPrompt: historyPrompt)
+            model: model, resumedSessionID: sessionID, historyPrompt: historyPrompt, pytestCommand: pytest)
     }
 
     private func run(_ task: Process, engine: Engine, key: String, prompt: String?, timeout: Int?,
-                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil, historyPrompt: String? = nil) {
+                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil, historyPrompt: String? = nil, pytestCommand: String? = nil) {
         if prompt != nil { fileChanges = []; deniedCommands = [] }
         let installing = installerCompletion != nil
         let output = Pipe()
@@ -499,6 +500,8 @@ final class Runner: ObservableObject {
             var edits: [FileChange] = []
             var deniedCommands: [String] = []
             var requestedCommands: [String: String] = [:]
+            var testCommandIDs = Set<String>()
+            var testRuns: [PytestRun] = []
 
             func publishEdits() {
                 let snapshot = edits
@@ -512,6 +515,7 @@ final class Runner: ObservableObject {
                 if ["Bash", "PowerShell"].contains(tool), let command = input["command"] as? String,
                    requestedCommands.count < 100 {
                     requestedCommands[id] = String(redact(command).prefix(2000))
+                    if tool == "Bash" && command == pytestCommand { testCommandIDs.insert(id) }
                 }
                 guard ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(tool),
                       let path = input["file_path"] as? String ?? input["notebook_path"] as? String,
@@ -667,7 +671,14 @@ final class Runner: ObservableObject {
                             let rejected = block["is_error"] as? Bool == true
                             let reason = block["content"] as? String
                                 ?? (block["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: " ")
-                            finishEdit(id: id, rejected: rejected, reason: rejected ? reason : nil)
+                            if testCommandIDs.remove(id) != nil, let reason, let test = PytestRun.parse(reason) {
+                                testRuns.append(test)
+                                let count = test.failed.count
+                                report(count == 0 ? tr("Pytest прошёл", "Pytest passed") :
+                                    tr("Pytest · упали тесты: \(count)", "Pytest · tests failed: \(count)"))
+                            } else {
+                                finishEdit(id: id, rejected: rejected, reason: rejected ? reason : nil)
+                            }
                         }
                     }
                     if type == "assistant", let message = object["message"] as? [String: Any],
@@ -704,6 +715,7 @@ final class Runner: ObservableObject {
             let answer = redact(rawAnswer.isEmpty ? displayedResponse : rawAnswer)
             let pricedUsage = routerUsage
             let openAIUsage = codexUsage
+            let completedTestRuns = Array(testRuns.suffix(10))
             let valid = engine == .codex ? codexCompleted && codexError == nil
                 : engine == .gemini ? final?.status == "SUCCESS" : final?.is_error == false
             let log = [codexError, final?.error, final?.errors?.joined(separator: "\n")]
@@ -803,7 +815,8 @@ final class Runner: ObservableObject {
                             engine: engine.rawValue, model: redact(completedModel), folder: directory.path,
                             sessionID: completedID, prompt: String(redact(historyPrompt ?? prompt).prefix(131_072)),
                             thinking: finalThinking, response: String(answer.prefix(262_144)),
-                            status: self.status, duration: self.lastDuration)
+                            status: self.status, duration: self.lastDuration,
+                            pytestRuns: completedTestRuns.isEmpty ? nil : completedTestRuns)
                     }
                 }
             }

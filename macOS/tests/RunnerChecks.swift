@@ -165,6 +165,50 @@ struct RunnerChecks {
                          prompt: prompt, account: key.isEmpty)
         }
 
+        try files.createDirectory(at: folder.appendingPathComponent("tests"), withIntermediateDirectories: false)
+        let pytest = try requireValue(PytestRun.command(in: folder.path))
+        let pytestOutput = "Exit code 1\nFAILED tests/test_case.py::test_example - AssertionError\n1 failed, 1 passed in 0.10s"
+        let failedTest = try requireValue(PytestRun.parse(pytestOutput))
+        let passedTest = try requireValue(PytestRun.parse("2 passed in 0.10s"))
+        precondition(PytestRun.parse("Bash requires approval") == nil)
+        precondition(PytestRun.parse("ERROR collecting tests\n1 error in 0.10s") == nil)
+        precondition(PytestRun.parse("FAILED tests/test_case.py::test_example - AssertionError\n2 failed in 0.10s") == nil)
+        precondition(PytestRun.repeatedFailure([failedTest, failedTest]) == failedTest)
+        precondition(PytestRun.repeatedFailure([failedTest, passedTest, failedTest]) == nil)
+        let pytestArgs = Engine.deepseek.arguments(model: "deepseek-flash", effort: "", mode: "accept-edits", catalog: false,
+                                                   pytestCommand: pytest)
+        let settingsIndex = pytestArgs.firstIndex(of: "--settings")!
+        let parsed = try JSONSerialization.jsonObject(with: Data(pytestArgs[settingsIndex + 1].utf8)) as! [String: Any]
+        precondition((parsed["permissions"] as? [String: [String]])?["allow"] == ["Edit(./**)", "Bash(\(pytest))"])
+        precondition((parsed["sandbox"] as? [String: Bool])?["allowUnsandboxedCommands"] == false)
+        precondition(pytestArgs.contains { $0.contains("`" + pytest + "`") })
+        precondition(!Engine.deepseek.arguments(model: "", effort: "", mode: "plan", catalog: false,
+                                               pytestCommand: pytest).contains { $0.contains("Bash(") })
+
+        func toolRow(_ id: String, command: String) throws -> String {
+            let row: [String: Any] = ["type": "assistant", "message": ["content": [
+                ["type": "tool_use", "id": id, "name": "Bash", "input": ["command": command]]]]]
+            return String(decoding: try JSONSerialization.data(withJSONObject: row), as: UTF8.self)
+        }
+        func resultRow(_ id: String) throws -> String {
+            let row: [String: Any] = ["type": "user", "message": ["content": [
+                ["type": "tool_result", "tool_use_id": id, "content": pytestOutput, "is_error": true as Any]]]]
+            return String(decoding: try JSONSerialization.data(withJSONObject: row), as: UTF8.self)
+        }
+        let testsCLI = try fixture("pytest-cli", """
+            printf '%s\n' '\(try toolRow("test-one", command: pytest))' '\(try resultRow("test-one"))'
+            printf '%s\n' '\(try toolRow("unrelated", command: "cat something"))' '\(try resultRow("unrelated"))'
+            printf '%s\n' '\(try toolRow("test-two", command: pytest))' '\(try resultRow("test-two"))'
+            printf '%s\n' '{"type":"result","is_error":false,"result":"Verified result"}'
+            """)
+        let pytestRunner = Runner()
+        pytestRunner.start(engine: .deepseek, path: testsCLI, folder: folder.path, key: "fixture", model: "deepseek-flash",
+                           effort: "", mode: "accept-edits", timeout: 8, prompt: "Run pytest")
+        try await wait("read actual pytest tool result") { !pytestRunner.working }
+        precondition(pytestRunner.completedEntry?.pytestRuns == [failedTest, failedTest])
+        precondition(!pytestRunner.deniedCommands.contains(pytest))
+        print("PASS exact sandboxed pytest permission and consecutive matching tool results")
+
         let runner = Runner()
         let detachedOutput = try fixture("detached-output", """
             printf '%s\n' '{"type":"thread.started","thread_id":"\(id)"}'
@@ -346,6 +390,11 @@ struct RunnerChecks {
     }
 
     @MainActor
+    private static func requireValue<T>(_ value: T?) throws -> T {
+        guard let value else { throw CocoaError(.fileReadCorruptFile) }
+        return value
+    }
+
     private static func wait(_ description: String, seconds: TimeInterval = 2,
                              until condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(seconds)
