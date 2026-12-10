@@ -8,9 +8,11 @@
 
 **API key setup is built in.** Enter your provider's key in the app, or sign in with an account if the agent supports it.
 
-<p align="center"><a href="https://github.com/porubovsky/PoruBot-Agent/releases/latest"><strong>Download for macOS</strong></a> · <a href="https://github.com/porubovsky/PoruBot-Agent/releases/latest">Download for Windows x64</a></p>
+<p align="center"><strong>Chernushka 3.5.2</strong> · <a href="https://github.com/porubovsky/chernushka/releases/download/v3.5.2/Chernushka-3.5.2-macOS-universal.dmg">macOS DMG (Apple Silicon and Intel)</a> · <a href="https://github.com/porubovsky/chernushka/releases/download/v3.5.2/Chernushka-3.5.2-Windows-x64.zip">Windows x64 ZIP</a> · <a href="https://github.com/porubovsky/chernushka/releases/tag/v3.5.2">Release notes and SHA‑256</a></p>
 
 ![Chernushka on macOS showing a sample sales analysis](Artwork/screenshots/macos-agent.png)
+
+![Chernushka 3.5.2 on Windows in dark IDE mode with the Manrope font](Artwork/screenshots/windows-3.5.2-ide.png)
 
 ## Getting started
 
