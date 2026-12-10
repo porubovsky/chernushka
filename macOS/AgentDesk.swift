@@ -219,26 +219,42 @@ struct Panel: View {
     private var savedSessions: [SavedSession] {
         let entries = (try? JSONDecoder().decode([SavedSession].self, from: recentAgentSessions)) ?? []
         return entries.map { session in
-            guard isServiceTitle(session.title) else { return session }
-            let title = history.entries.first {
+            var row = session
+            let turns = history.entries.filter {
                 $0.sessionID == session.id && $0.engine == session.engine &&
-                SavedSession.workspace($0.folder) == session.folder && !isServiceTitle($0.prompt)
-            }?.prompt.split(whereSeparator: \.isNewline).first.map(String.init)
-            return SavedSession(id: session.id, engine: session.engine, folder: session.folder,
-                                title: title.map { String($0.prefix(84)) } ?? tr("Разговор", "Conversation"))
+                    SavedSession.workspace($0.folder) == session.folder
+            }
+            if row.conversationID == nil {
+                row.conversationID = turns.compactMap(\.conversationID).first ?? turns.compactMap { $0.routingTask?.id }.first
+            }
+            if isServiceTitle(row.title) {
+                let title = turns.last { !isServiceTitle($0.prompt) }?.prompt.split(whereSeparator: \.isNewline).first
+                row = SavedSession(id: row.id, engine: row.engine, folder: row.folder,
+                                   title: title.map { String($0.prefix(84)) } ?? tr("Разговор", "Conversation"),
+                                   conversationID: row.conversationID)
+            }
+            return row
         }
     }
+
     private var matchingSessions: [SavedSession] {
         guard !folder.isEmpty else { return [] }
         let workspace = SavedSession.workspace(folder)
-        return savedSessions.filter { $0.engine == engine.rawValue && $0.folder == workspace }
+        return SavedSession.projectRows(savedSessions.filter { $0.engine == engine.rawValue }, workspace: workspace,
+                                        hidden: Set(hiddenIDEConversations))
     }
 
-    private func selectSession(_ id: String?, title: String? = nil, model: String? = nil, loadConversation: Bool = true) {
+    private func selectSession(_ id: String?, title: String? = nil, model: String? = nil, loadConversation: Bool = true,
+                               group: UUID? = nil) {
         cancelConversationLoad()
         transferredTurns = []
         importedTurns = []
         repeatLast = nil
+        let workspace = SavedSession.workspace(folder)
+        let remembered = id.flatMap { native in savedSessions.first { $0.id == native && $0.engine == engine.rawValue && $0.folder == workspace } }
+        conversationID = remembered?.conversationID ?? group
+        conversationWorkspace = workspace
+        conversationTitle = remembered?.title ?? title
         selectedSession = id.map { SessionSelection(id: $0, workspace: SavedSession.workspace(folder), title: title,
                                                      provider: engine, model: model) }
         runner.clearResult(preserveModels: true)
@@ -302,9 +318,9 @@ struct Panel: View {
         importedTurns = []
         selectedSession = nil
         repeatLast = nil
-        if !entry.isImage, engine.supportsSessions,
-           let id = entry.sessionID, UUID(uuidString: id) != nil {
-            selectSession(id, model: entry.model, loadConversation: false)
+        if !entry.isImage {
+            selectSession(entry.sessionID, title: nil, model: entry.model, loadConversation: false,
+                          group: entry.conversationID ?? entry.routingTask?.id)
         }
         // Keep the saved outgoing prompt as-is, including any template present at the time.
         profile = .free
@@ -320,10 +336,12 @@ struct Panel: View {
         var all = savedSessions
         let existing = all.first { $0.id == session.id && $0.engine == session.engine && $0.folder == session.folder }
         all.removeAll { $0.id == session.id && $0.engine == session.engine && $0.folder == session.folder }
-        let selectedTitle = selectedSessionID == session.id ? selectedSession?.title : nil
+        let selectedTitle = conversationTitle ?? (selectedSessionID == session.id ? selectedSession?.title : nil)
         let saved = SavedSession(id: session.id, engine: session.engine, folder: session.folder,
                                  title: [selectedTitle, existing?.title, session.title].compactMap { $0 }
-                                    .first { !isServiceTitle($0) } ?? tr("Разговор", "Conversation"))
+                                    .first { !isServiceTitle($0) } ?? tr("Разговор", "Conversation"),
+                                 conversationID: runningConversationID ?? existing?.conversationID)
+        conversationTitle = saved.title
         all.insert(saved, at: 0)
         if let stored = try? JSONEncoder().encode(Array(all.prefix(200))) { recentAgentSessions = stored }
         if engine.rawValue == session.engine && SavedSession.workspace(folder) == session.folder {
@@ -790,6 +808,7 @@ struct Panel: View {
                 consent = decision == .withContext
             }
             if candidate.provider != engine {
+                ensureConversation(prompt: prompt)
                 pendingAutoRun = (prompt, candidate, mode, consent, quick, id, decision.task, decision.escalates)
                 switchAgentProvider(to: candidate.provider)
                 return
@@ -885,7 +904,10 @@ struct Panel: View {
                     return ConversationHandoff.prompt(original, turns: priorTurns,
                         originalTask: escalation && shareContext && resumedID == nil ? taskState?.anchor : nil)
                 }
-                if prompt != nil, resumedID == nil { preserveConversation() }
+                if let prompt {
+                    ensureConversation(prompt: prompt)
+                    if resumedID == nil { preserveConversation() }
+                }
                 sentModel = selectedModel
                 runningRoutingID = id
                 runningTaskState = taskState
@@ -1093,6 +1115,10 @@ struct Panel: View {
     @State private var sentModel: String?
     @State private var runningRoutingID: UUID?
     @State private var runningTaskState: LocalRouting.TaskState?
+    @State private var conversationID: UUID?
+    @State private var conversationWorkspace: String?
+    @State private var conversationTitle: String?
+    @State private var runningConversationID: UUID?
     private var routingSecrets: [String] { Array(keys.values) + Engine.allCases.compactMap { Engine.inherited[$0.keyName] } }
     @AppStorage("allowAgentWeb") private var allowAgentWeb = false
 
@@ -1107,9 +1133,38 @@ struct Panel: View {
         importedTurns = []
     }
 
+    private func ensureConversation(prompt: String) {
+        let workspace = SavedSession.workspace(folder)
+        if conversationID == nil || conversationWorkspace != workspace { conversationID = UUID() }
+        conversationWorkspace = workspace
+        conversationTitle = conversationTitle ?? prompt.split(whereSeparator: \.isNewline).first.map { String($0.prefix(84)) }
+        runningConversationID = conversationID
+        bindSelectedSessionToConversation()
+    }
+
+    private func bindSelectedSessionToConversation() {
+        guard let group = conversationID, let session = selectedSession else { return }
+        var saved = savedSessions
+        let segment = SavedSession(id: session.id, engine: session.provider.rawValue, folder: session.workspace,
+                                   title: conversationTitle ?? session.title ?? tr("Разговор", "Conversation"), conversationID: group)
+        if let index = saved.firstIndex(where: { $0.nativeKey == segment.nativeKey }) {
+            guard saved[index].conversationID != group else { return }
+            saved[index] = segment
+        } else {
+            saved.insert(segment, at: 0)
+        }
+        if let data = try? JSONEncoder().encode(Array(saved.prefix(200))) { recentAgentSessions = data }
+    }
+
     private func switchAgentProvider(to provider: Engine) {
         guard provider != agentEngine, !loadingConversation else { return }
         preserveConversation()
+        if conversationID == nil, let session = selectedSession {
+            conversationID = UUID()
+            conversationWorkspace = session.workspace
+            conversationTitle = session.title
+        }
+        bindSelectedSessionToConversation()
         selectedSession = nil
         agentEngine = provider
     }
@@ -1127,7 +1182,7 @@ struct Panel: View {
     }
 
     private func sessionKey(_ session: SavedSession) -> String {
-        session.engine + "/" + session.folder + "/" + session.id
+        session.projectKey
     }
 
     private func hideProjectSession(_ session: SavedSession) {
@@ -1136,7 +1191,7 @@ struct Panel: View {
            let data = try? JSONEncoder().encode(hiddenIDEConversations + [key]) {
             hiddenIDEConversationData = data
         }
-        if selectedSessionID == session.id && engine.rawValue == session.engine {
+        if isOpenProjectSession(session) {
             selectSession(nil)
             currentPrompt = ""
         }
@@ -1144,15 +1199,48 @@ struct Panel: View {
 
     private var projectSessionList: [SavedSession] {
         let root = SavedSession.workspace(folder)
-        var seen = Set<String>()
-        return (savedSessions + importedConversations).filter {
-            $0.folder == root && !hiddenIDEConversations.contains(sessionKey($0)) && seen.insert(sessionKey($0)).inserted
+        let saved = savedSessions
+        let synthetic = projectConversations.compactMap { entry -> SavedSession? in
+            guard let group = entry.conversationID, !saved.contains(where: { $0.conversationID == group && $0.folder == root }) else { return nil }
+            return SavedSession(id: entry.id.uuidString, engine: entry.engine, folder: root,
+                                title: String(entry.prompt.prefix(84)), conversationID: group)
         }
+        let byGroup = Dictionary(grouping: projectConversations) { entry in
+            entry.conversationID ?? entry.routingTask?.id ?? entry.id
+        }
+        let localRows = (saved + synthetic).enumerated().sorted { lhs, rhs in
+            let first = lhs.element.conversationID.flatMap { byGroup[$0]?.first?.timestamp } ?? .distantPast
+            let second = rhs.element.conversationID.flatMap { byGroup[$0]?.first?.timestamp } ?? .distantPast
+            return first == second ? lhs.offset < rhs.offset : first > second
+        }.map(\.element)
+        return SavedSession.projectRows(localRows + importedConversations, workspace: root, hidden: Set(hiddenIDEConversations))
+    }
+
+    private func isOpenProjectSession(_ session: SavedSession) -> Bool {
+        if let group = session.conversationID { return group == conversationID }
+        return selectedSessionID == session.id && engine.rawValue == session.engine
+    }
+
+    private func entriesForConversation(_ id: UUID, workspace: String) -> [HistoryEntry] {
+        let segmentKeys = Set(savedSessions.filter { $0.conversationID == id && $0.folder == workspace }.map(\.nativeKey))
+        return HistoryEntry.conversationTurns(history.entries, id: id, workspace: workspace, segmentKeys: segmentKeys)
+    }
+
+    private func newestProjectEntry(_ session: SavedSession) -> HistoryEntry? {
+        if let group = session.conversationID {
+            if let latest = projectConversations.first(where: { $0.conversationID == group && !$0.response.isEmpty }) { return latest }
+            let turns = entriesForConversation(group, workspace: session.folder)
+            return turns.first { !$0.response.isEmpty } ?? turns.first
+        }
+        return projectConversations.first { $0.sessionID == session.id && $0.engine == session.engine }
     }
 
     private var chatTurns: [HistoryEntry] {
         let workspace = SavedSession.workspace(folder)
         var entries = transferredTurns + importedTurns
+        if let group = conversationID, conversationWorkspace == workspace {
+            entries += entriesForConversation(group, workspace: workspace)
+        }
         if let selection = selectedSession, selection.workspace == workspace {
             entries += history.entries.filter {
                 $0.sessionID == selection.id && $0.engine == selection.provider.rawValue &&
@@ -1165,7 +1253,7 @@ struct Panel: View {
 
     private func openProjectSession(_ session: SavedSession) {
         guard !editorDirty, !runner.working, let provider = Engine(rawValue: session.engine) else { return }
-        if let local = projectConversations.first(where: { $0.sessionID == session.id && $0.engine == session.engine }) {
+        if let local = newestProjectEntry(session) {
             openHistory(local, conversationOnly: true)
         } else {
             let previous = engineContext
@@ -1173,7 +1261,7 @@ struct Panel: View {
             folder = session.folder
             request = ""
             currentPrompt = ""
-            if previous == engineContext { selectSession(session.id, title: session.title) }
+            if previous == engineContext { selectSession(session.id, title: session.title, group: session.conversationID) }
             else { pendingImported = session }
         }
     }
@@ -1691,14 +1779,15 @@ struct Panel: View {
                                 if !hiddenIDEConversations.isEmpty {
                                     Button(tr("Вернуть скрытые", "Restore hidden")) { hiddenIDEConversationData = Data() }
                                 }
-                                ForEach(projectSessionList, id: \.self.id) { session in
+                                ForEach(projectSessionList, id: \.projectKey) { session in
                                     HStack {
                                     Button { openProjectSession(session) } label: {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(session.title).lineLimit(1)
-                                                .fontWeight(selectedSessionID == session.id && engine.rawValue == session.engine ? .semibold : .regular)
-                                            let model = projectConversations.first { $0.sessionID == session.id && $0.engine == session.engine }?.model ?? ""
-                                            Text(model.isEmpty ? session.engine : session.engine + " · " + model)
+                                                .fontWeight(isOpenProjectSession(session) ? .semibold : .regular)
+                                            let latest = newestProjectEntry(session)
+                                            let label = latest?.engine ?? session.engine
+                                            Text((latest?.model ?? "").isEmpty ? label : label + " · " + (latest?.model ?? ""))
                                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                         }.frame(maxWidth: .infinity, alignment: .leading)
                                     }.buttonStyle(.plain)
@@ -2093,6 +2182,11 @@ struct Panel: View {
             .onChange(of: folder) { value in
                 transferredTurns = []
                 importedTurns = []
+                if conversationWorkspace != SavedSession.workspace(value) {
+                    conversationID = nil
+                    conversationTitle = nil
+                    conversationWorkspace = nil
+                }
                 cancelConversationLoad()
                 UserDefaults.standard.set(value, forKey: "folder")
                 var folders = UserDefaults.standard.dictionary(forKey: "engineProjectFolders") ?? [:]
@@ -2116,6 +2210,8 @@ struct Panel: View {
                     }
                 }
                 runningTaskState = nil
+                if !entry.isImage { entry.conversationID = runningConversationID }
+                runningConversationID = nil
                 history.insert(entry)
                 var result: [String: Any] = ["status": entry.status, "provider": entry.engine,
                                              "model": RoutingLog.model(entry.model), "durationSeconds": entry.duration as Any? ?? NSNull()]
@@ -2200,7 +2296,7 @@ struct Panel: View {
                 restorePendingHistory()
                 if let session = pendingImported {
                     pendingImported = nil
-                    selectSession(session.id, title: session.title)
+                    selectSession(session.id, title: session.title, group: session.conversationID)
                 }
                 if !accountMode { loadKeychain(for: engine) }
                 if let pending = pendingAutoRun, pending.model.provider == engine {

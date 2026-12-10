@@ -15,6 +15,16 @@ struct HistoryEntry: Codable, Equatable, Identifiable {
     let duration: Int?
     var imagePath: String? = nil
     var routingTask: LocalRouting.TaskState? = nil
+    var conversationID: UUID? = nil
+
+    static func conversationTurns(_ entries: [Self], id: UUID, workspace: String, segmentKeys: Set<String>) -> [Self] {
+        entries.filter { entry in
+            guard !entry.isImage, SavedSession.workspace(entry.folder) == workspace else { return false }
+            if let group = entry.conversationID { return group == id }
+            if entry.routingTask?.id == id { return true }
+            return entry.sessionID.map { segmentKeys.contains(entry.engine + "/" + workspace + "/" + $0) } ?? false
+        }
+    }
 
     var isImage: Bool { imagePath != nil }
 }

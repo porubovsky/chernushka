@@ -80,6 +80,19 @@ sealed partial class WorkspaceWindow
             !scopedHandoff.Contains("Question 5") || !scopedHandoff.Contains("Answer 6"))
             throw new InvalidOperationException("Active task routing or escalation handoff lost its context.");
 
+        var conversation = Guid.NewGuid();
+        var firstSegment = new SavedSession("claude-segment", "DeepSeek", directory, "One conversation", conversation);
+        var latestSegment = new SavedSession("codex-segment", "Codex", directory, "One conversation", conversation);
+        var independent = new SavedSession("unrelated", "Codex", directory, "Another chat");
+        SavedSession[] segments = [latestSegment, firstSegment, independent];
+        var segmentTurns = segments.Reverse().Select(item =>
+            new LocalTurn(item.Folder, item.Engine, "", item.Id, item.Title, "Reply", ""));
+        if (!SavedSession.ProjectRows(segments, directory, []).SequenceEqual([latestSegment, independent]) ||
+            !SavedSession.ProjectRows(segments, directory, [latestSegment.ProjectKey]).SequenceEqual([independent]) ||
+            !SavedSession.ConversationTurns(segmentTurns, latestSegment, segments).Select(turn => turn.Session)
+                .SequenceEqual([firstSegment.Id, latestSegment.Id]))
+            throw new InvalidOperationException("Switching providers split the project conversation.");
+
         var routeId = Guid.NewGuid();
         var logPath = Path.Combine(Path.GetTempPath(), routeId + ".jsonl");
         try

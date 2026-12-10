@@ -100,14 +100,19 @@ sealed partial class WorkspaceWindow
         if (entries.Length == 0 || conversation != chatId || running is not null) return;
         chats[(engine.Name, folder.ToUpperInvariant(), id)] = conversation;
         turns[conversation] = entries.Select(turn => (Control)StoredTurn(turn)).ToList();
-        context[conversation] = entries.Select(turn => (turn.Question, turn.Answer)).ToList();
+        context[conversation] = entries.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
+        settings = settings with { Transcript = (settings.Transcript ?? []).Concat(entries.Select(entry =>
+            entry with { ConversationId = conversation })).TakeLast(120).ToArray() };
+        Save();
+        RefreshHistory();
         ShowConversation();
     }
 
     private void HideConversation()
     {
-        if (session is not { } id) return;
-        settings = settings with { HiddenSessions = (settings.HiddenSessions ?? []).Append(id).Distinct().ToArray() };
+        var row = history.SelectedItem as SavedSession;
+        if (row is null) return;
+        settings = settings with { HiddenSessions = (settings.HiddenSessions ?? []).Append(row.ProjectKey).Distinct().ToArray() };
         session = null;
         chatId = Guid.NewGuid();
         lastPrompt = null;

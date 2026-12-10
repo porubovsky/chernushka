@@ -660,28 +660,38 @@ sealed partial class WorkspaceWindow : Window
         }
     }
 
+    private SavedSession[] ConversationSessions()
+    {
+        var groups = (settings.Transcript ?? []).Where(turn => turn.ConversationId is not null || turn.Task is not null)
+            .GroupBy(turn => (turn.Provider, turn.Folder.ToUpperInvariant(), turn.Session))
+            .ToDictionary(group => group.Key, group => group.Last().ConversationId ?? group.Last().Task?.Id);
+        return (settings.Sessions ?? []).Select(item => item.ConversationId is not null ? item :
+            item with { ConversationId = groups.GetValueOrDefault((item.Engine, item.Folder.ToUpperInvariant(), item.Id)) }).ToArray();
+    }
+
     private async Task OpenSession(SavedSession? picked)
     {
         ClearPromptOverride();
         if (picked is not null && Engine.All.FirstOrDefault(item => item.Name == picked.Engine) is { } savedProvider)
             provider.SelectedItem = savedProvider;
-        session = picked?.Id;
-        chatId = session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid();
-        if (session is not null && !routes.ContainsKey(chatId))
+        session = string.IsNullOrEmpty(picked?.Id) ? null : picked.Id;
+        chatId = picked?.ConversationId ??
+            (session is not null && chats.TryGetValue(SessionKey, out var existing) ? existing : Guid.NewGuid());
+        if (picked is not null && !routes.ContainsKey(chatId))
         {
-            var savedTurns = (settings.Transcript ?? []).Where(turn => turn.Provider == Engine.Name &&
-                turn.Session == session && turn.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase)).ToArray();
-            routes[chatId] = (Engine.Name, savedTurns.LastOrDefault()?.Model ?? "", session);
+            var savedTurns = SavedSession.ConversationTurns(settings.Transcript ?? [], picked, ConversationSessions());
+            routes[chatId] = (Engine.Name, savedTurns.LastOrDefault(turn => turn.Provider == Engine.Name &&
+                turn.Session == (session ?? ""))?.Model ?? "", session);
+            if (session is not null) chats[SessionKey] = chatId;
             if (savedTurns.Length > 0)
             {
-                chats[SessionKey] = chatId;
                 if (savedTurns.LastOrDefault(turn => turn.Task is not null)?.Task is { } savedTask)
                     routingTasks[chatId] = savedTask;
                 context[chatId] = savedTurns.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
                 turns[chatId] = savedTurns.Select(turn => (Control)StoredTurn(turn)).ToList();
             }
         }
-        if (routes.TryGetValue(chatId, out var savedRoute) && savedRoute.Model.Length > 0)
+        if (routes.TryGetValue(chatId, out var savedRoute))
         {
             model.SelectedIndex = -1;
             model.Text = savedRoute.Model;
@@ -742,11 +752,10 @@ sealed partial class WorkspaceWindow : Window
         try
         {
             history.IsVisible = !image;
-            var available = (settings.Sessions ?? []).Where(item =>
-                string.Equals(item.Folder, settings.Folder, StringComparison.OrdinalIgnoreCase) &&
-                !(settings.HiddenSessions ?? []).Contains(item.Id)).ToArray();
+            var available = SavedSession.ProjectRows(ConversationSessions(), settings.Folder, settings.HiddenSessions ?? []);
             history.ItemsSource = new object[] { T("Новый разговор", "New conversation") }.Concat(available);
-            history.SelectedIndex = session is null ? 0 : Math.Max(0, 1 + Array.FindIndex(available, item => item.Id == session && item.Engine == selected.Name));
+            history.SelectedIndex = Math.Max(0, 1 + Array.FindIndex(available, item =>
+                item.ConversationId is { } group ? group == chatId : item.Id == session && item.Engine == selected.Name));
         }
         finally { updatingHistory = false; }
     }
@@ -1082,17 +1091,25 @@ sealed partial class WorkspaceWindow : Window
                     if (priorTurns.Count > 5) priorTurns.RemoveAt(0);
                     routes[source] = (selected.Name, modelName, reply.SessionId ?? resume);
                 }
-                if (reply.Success && (reply.SessionId ?? resume) is { } id)
+                if (reply.Success)
                 {
-                    session = id;
-                    chats[SessionKey] = source;
-                    var title = Redact(text).Split('\n')[0].Trim();
-                    settings = settings with { Sessions = (settings.Sessions ?? []).Append(
-                        new SavedSession(id, selected.Name, settings.Folder, title[..Math.Min(title.Length, 84)]))
-                        .DistinctBy(item => (item.Engine, item.Id)).ToArray() };
+                    session = reply.SessionId ?? resume;
+                    if (session is not null) chats[SessionKey] = source;
+                    var id = session ?? "";
+                    var old = ConversationSessions();
+                    var related = old.Where(item => item.Folder.Equals(requestData.Folder, StringComparison.OrdinalIgnoreCase) &&
+                        (item.ConversationId == source || (item.ConversationId is null &&
+                            chats.GetValueOrDefault((item.Engine, item.Folder.ToUpperInvariant(), item.Id)) == source))).ToArray();
+                    var title = related.LastOrDefault()?.Title ?? Redact(text).Split('\n')[0].Trim();
+                    var latest = new SavedSession(id, selected.Name, requestData.Folder, title[..Math.Min(title.Length, 84)], source);
+                    settings = settings with { Sessions = new[] { latest }.Concat(old
+                        .Where(item => !(item.Engine == latest.Engine && item.Id == latest.Id &&
+                            item.Folder.Equals(latest.Folder, StringComparison.OrdinalIgnoreCase) &&
+                            (id.Length > 0 || item.ConversationId == source)))
+                        .Select(item => related.Contains(item) ? item with { ConversationId = source } : item)).ToArray() };
                     settings = settings with { Transcript = (settings.Transcript ?? []).Append(new LocalTurn(
-                        settings.Folder, selected.Name, modelName, id, Redact(text), Redact(reply.Answer), thinking.Text ?? "", Task: taskForSave))
-                        .TakeLast(120).ToArray() };
+                        requestData.Folder, selected.Name, modelName, id, Redact(text), Redact(reply.Answer), thinking.Text ?? "",
+                        Task: taskForSave, ConversationId: source)).TakeLast(120).ToArray() };
                     Save();
                     RefreshHistory();
                 }
@@ -1109,7 +1126,7 @@ sealed partial class WorkspaceWindow : Window
                 model = RoutingLog.Model(modelName), durationSeconds = (int)stopwatch.Elapsed.TotalSeconds });
             running = null;
             settings = settings with { RunLog = (settings.RunLog ?? []).Append(new LocalTurn(
-                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? "", image, status.Text))
+                requestData.Folder, selected.Name, modelName, session ?? "", Redact(text), Redact(message.Text ?? ""), thinking.Text ?? "", image, status.Text, ConversationId: image ? null : source))
                 .TakeLast(120).ToArray() };
             Save();
             stopwatch.Stop();

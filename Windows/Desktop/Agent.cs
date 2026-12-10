@@ -40,12 +40,33 @@ record Engine(string Name, string Binary, string Key, string Installer, string[]
     }
 }
 
-record SavedSession(string Id, string Engine, string Folder, string Title)
+record SavedSession(string Id, string Engine, string Folder, string Title, Guid? ConversationId = null)
 {
+    public string ProjectKey => ConversationId is { } id ? "conversation/" + id : Engine + "/" + Folder + "/" + Id;
     public override string ToString() => Title;
+
+    internal static SavedSession[] ProjectRows(IEnumerable<SavedSession> sessions, string folder, IEnumerable<string> hidden)
+    {
+        var hiddenKeys = hidden.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return sessions.Where(item => item.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase) &&
+            !hiddenKeys.Contains(item.Id) && !hiddenKeys.Contains(item.ProjectKey))
+            .DistinctBy(item => item.ProjectKey).ToArray();
+    }
+
+    internal static LocalTurn[] ConversationTurns(IEnumerable<LocalTurn> transcript, SavedSession picked,
+        IEnumerable<SavedSession> sessions)
+    {
+        bool InProject(string folder) => folder.Equals(picked.Folder, StringComparison.OrdinalIgnoreCase);
+        var members = sessions.Where(item => InProject(item.Folder) && item.ProjectKey == picked.ProjectKey)
+            .Select(item => (item.Engine, item.Id)).ToHashSet();
+        return transcript.Where(turn => InProject(turn.Folder) && !turn.IsImage &&
+            (picked.ConversationId is { } group && turn.ConversationId is not null
+                ? turn.ConversationId == group : members.Contains((turn.Provider, turn.Session)))).ToArray();
+    }
+
 }
 record RoutingTask(Guid Id, int Kind, string Anchor, bool Active);
-record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null);
+record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null);
 
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
     SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null)

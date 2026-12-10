@@ -78,8 +78,8 @@ struct RunnerChecks {
         let failed = LocalRouting.taskDecision("Решение неверное", state: puzzle.task, previous: [])
         precondition(failed.escalates && LocalRouting.minimumQuality(failed, current: .standard) == 2)
         let closed = LocalRouting.taskDecision("Задача решена", state: puzzle.task, previous: [])
-        let reopened = LocalRouting.taskDecision("Решение неверное", state: closed.task, previous: [])
-        precondition(closed.task?.active == false && reopened.task?.active == true && reopened.task?.id == puzzle.task?.id)
+        let reopenedTask = LocalRouting.taskDecision("Решение неверное", state: closed.task, previous: [])
+        precondition(closed.task?.active == false && reopenedTask.task?.active == true && reopenedTask.task?.id == puzzle.task?.id)
         let newTask = LocalRouting.taskDecision("Новая задача: переведи слово security", state: puzzle.task, previous: [])
         precondition(newTask.resetsContext && newTask.kind == .simple && newTask.task?.id != puzzle.task?.id)
         let handoffOnFailure = ConversationHandoff.prompt("Решение неверное", turns: exchanges, originalTask: "Original problem")
@@ -108,6 +108,22 @@ struct RunnerChecks {
         #endif
         let logPermissions = try files.attributesOfItem(atPath: routingFile.path)[.posixPermissions] as? NSNumber
         precondition(logPermissions?.intValue == 0o600)
+        let conversation = UUID()
+        let workspace = SavedSession.workspace(folder.path)
+        let firstSegment = SavedSession(id: "claude-segment", engine: Engine.deepseek.rawValue, folder: workspace,
+                                        title: "One conversation", conversationID: conversation)
+        let latestSegment = SavedSession(id: "codex-segment", engine: Engine.codex.rawValue, folder: workspace,
+                                         title: "One conversation", conversationID: conversation)
+        let independent = SavedSession(id: "unrelated", engine: Engine.codex.rawValue, folder: workspace, title: "Another chat")
+        let segments = [latestSegment, firstSegment, independent]
+        precondition(SavedSession.projectRows(segments, workspace: workspace, hidden: []) == [latestSegment, independent])
+        precondition(SavedSession.projectRows(segments, workspace: workspace, hidden: [latestSegment.projectKey]) == [independent])
+        let rows = segments.map { session in
+            HistoryEntry(id: UUID(), timestamp: Date(), engine: session.engine, model: "", folder: session.folder,
+                         sessionID: session.id, prompt: session.title, thinking: "", response: "Reply", status: "Done", duration: nil)
+        }
+        precondition(HistoryEntry.conversationTurns(rows, id: conversation, workspace: workspace,
+            segmentKeys: [latestSegment.nativeKey, firstSegment.nativeKey]).map(\.sessionID) == [latestSegment.id, firstSegment.id])
         let validPNG = folder.appendingPathComponent("valid.png")
         try Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")!.write(to: validPNG)
         let reference = try ImageGeneration.readReference(validPNG)

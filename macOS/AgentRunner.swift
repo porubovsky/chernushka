@@ -173,6 +173,19 @@ struct SavedSession: Codable, Equatable {
     let folder: String
     let title: String
 
+    var conversationID: UUID? = nil
+
+    var nativeKey: String { engine + "/" + folder + "/" + id }
+    var projectKey: String { conversationID.map { "conversation/" + $0.uuidString } ?? nativeKey }
+
+    static func projectRows(_ sessions: [Self], workspace: String, hidden: Set<String>) -> [Self] {
+        var seen = Set<String>()
+        return sessions.filter {
+            $0.folder == workspace && !hidden.contains($0.nativeKey) && !hidden.contains($0.projectKey)
+                && seen.insert($0.projectKey).inserted
+        }
+    }
+
     static func workspace(_ path: String) -> String {
         URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
     }

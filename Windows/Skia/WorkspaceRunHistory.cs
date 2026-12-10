@@ -24,9 +24,12 @@ sealed partial class WorkspaceWindow
             if (!entry.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase)) SetFolder(entry.Folder);
             if (!entry.IsImage)
             {
-                var saved = (settings.Sessions ?? []).FirstOrDefault(session =>
-                    session.Id == entry.Session && session.Engine == entry.Provider &&
-                    session.Folder.Equals(entry.Folder, StringComparison.OrdinalIgnoreCase));
+                var sessions = ConversationSessions();
+                var saved = entry.ConversationId is { } group
+                    ? sessions.FirstOrDefault(session => session.ConversationId == group &&
+                        session.Folder.Equals(entry.Folder, StringComparison.OrdinalIgnoreCase))
+                    : sessions.FirstOrDefault(session => session.Id == entry.Session && session.Engine == entry.Provider &&
+                        session.Folder.Equals(entry.Folder, StringComparison.OrdinalIgnoreCase));
                 await OpenSession(saved);
             }
             request.Text = entry.Question;
