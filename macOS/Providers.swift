@@ -487,11 +487,16 @@ enum Engine: String, CaseIterable {
             let commandSettings = #"{"sandbox":"# + sandbox + #","permissions":{"allow":"# + rules + "}}"
             let testInstruction = test.map { ["--append-system-prompt",
                 "To verify Python tests in this workspace, run exactly `\($0)` in Bash without pipes or extra arguments. Follow the user's request about when to run tests. Report the real result."] } ?? []
-            return ["-p", "--verbose", "--output-format", "stream-json",
-                    "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
-                    "--settings", commandSettings] + folders + selection + thinking
-                + (sessionID.map { ["--resume", $0] } ?? [])
-                + testInstruction + (allowWeb ? ["--allowedTools", "WebFetch,WebSearch"] : [])
+            var arguments = ["-p", "--verbose", "--output-format", "stream-json",
+                             "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
+                             "--settings", commandSettings]
+            arguments += folders
+            arguments += selection
+            arguments += thinking
+            if let sessionID { arguments += ["--resume", sessionID] }
+            arguments += testInstruction
+            if allowWeb { arguments += ["--allowedTools", "WebFetch,WebSearch"] }
+            return arguments
         }
     }
 }
