@@ -1,7 +1,7 @@
 name: Chernushka builds
 on:
   push:
-    branches: [preview/windows-avalonia, preview/windows-parity, release/v3.5.0, release/windows-v3.5.2]
+    branches: [preview/windows-avalonia, preview/windows-parity, release/v3.5.0, release/windows-v3.5.2, release/v3.5.2]
   workflow_dispatch:
 
 concurrency:
@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref != 'refs/heads/release/v3.5.2'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,8 +148,10 @@ jobs:
           NOTES
 
   macos:
-    if: github.ref == 'refs/heads/release/v3.5.0'
+    if: github.ref == 'refs/heads/release/v3.5.0' || github.ref == 'refs/heads/release/v3.5.2'
     runs-on: macos-15
+    env:
+      RELEASE_VERSION: ${{ github.ref == 'refs/heads/release/v3.5.2' && '3.5.2' || '3.5.0' }}
     steps:
       - uses: actions/checkout@v4
       - name: Test agent runner
@@ -170,12 +173,24 @@ jobs:
           codesign --force --sign - package/Chernushka.app
           codesign --verify --strict package/Chernushka.app
           ln -s /Applications package/Applications
-          hdiutil create -volname Chernushka -srcfolder package -format UDZO Chernushka-3.5.0-macOS-universal.dmg
-          hdiutil verify Chernushka-3.5.0-macOS-universal.dmg
+          dmg="Chernushka-$RELEASE_VERSION-macOS-universal.dmg"
+          hdiutil create -volname Chernushka -srcfolder package -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+      - name: Verify the packaged macOS app
+        if: github.ref == 'refs/heads/release/v3.5.2'
+        run: |
+          mount="$(mktemp -d)"
+          hdiutil attach "Chernushka-$RELEASE_VERSION-macOS-universal.dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/Chernushka.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$RELEASE_VERSION"
+          test "$(readlink "$mount/Applications")" = /Applications
+          lipo "$app/Contents/MacOS/Chernushka" -verify_arch arm64 x86_64
+          codesign --verify --strict "$app"
       - uses: actions/upload-artifact@v4
         with:
           name: Chernushka-macOS-universal
-          path: Chernushka-3.5.0-macOS-universal.dmg
+          path: Chernushka-${{ env.RELEASE_VERSION }}-macOS-universal.dmg
 
   release-350:
     if: github.ref == 'refs/heads/release/v3.5.0'
@@ -200,3 +215,36 @@ jobs:
           if gh release view v3.5.0 --json isDraft --jq .isDraft | grep -Fxq false; then exit 0; fi
           gh release create v3.5.0 --target "$GITHUB_SHA" --latest --title 'Chernushka 3.5.0' --notes-file .github/release-3.5.md \
             Chernushka-3.5.0-Windows-x64.zip Chernushka-3.5.0-macOS-universal.dmg SHA256SUMS.txt
+
+  release-352:
+    if: github.ref == 'refs/heads/release/v3.5.2'
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Chernushka-macOS-universal
+      - name: Publish stable Chernushka 3.5.2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v3.5.2
+          zip=Chernushka-3.5.2-Windows-x64.zip
+          dmg=Chernushka-3.5.2-macOS-universal.dmg
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/$GH_REPO/releases/download/v3.5.2-windows/$zip" --output "$zip"
+          printf '%s  %s\n' 4fa4d7fdd002a5cb1d7d6fb14082dae44f3dcd11b33ddad4d638ed10b6001e52 "$zip" | sha256sum --check
+          unzip -tq "$zip"
+          sha256sum "$zip" "$dmg" > SHA256SUMS.txt
+          if gh release view "$tag" --json isDraft --jq .isDraft > is-draft; then
+            if grep -Fxq false is-draft; then exit 0; fi
+            gh release upload "$tag" "$zip" "$dmg" SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" "$zip" "$dmg" SHA256SUMS.txt --target "$GITHUB_SHA" --draft \
+              --title 'Chernushka 3.5.2' --notes-file .github/release-3.5.2.md
+          fi
+          gh release edit "$tag" --draft=false --latest
