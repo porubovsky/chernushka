@@ -85,6 +85,21 @@ struct RunnerChecks {
         let handoffOnFailure = ConversationHandoff.prompt("Решение неверное", turns: exchanges, originalTask: "Original problem")
         precondition(handoffOnFailure.contains("Original problem") && !handoffOnFailure.contains("Question 4"))
         precondition(handoffOnFailure.contains("Question 5") && handoffOnFailure.contains("Answer 6"))
+        let testReport = "Упали test_boundary_is_half_open и test_retry_after_exact. Вывод: AssertionError"
+        let firstTestReport = LocalRouting.taskDecision(testReport, state: puzzle.task, previous: [])
+        let sameReport = LocalRouting.taskDecision("FAILED test_retry_after_exact and test_boundary_is_half_open",
+                                                  state: firstTestReport.task, previous: [])
+        let differentReport = LocalRouting.taskDecision("Упал test_keys_are_independent", state: firstTestReport.task, previous: [])
+        precondition(firstTestReport.reason == "retry_same_agent" && firstTestReport.keepsRoute)
+        precondition(sameReport.reason == "repeated_test_failure" && sameReport.escalates && sameReport.task?.testFailure == nil)
+        precondition(differentReport.reason == "retry_same_agent")
+        precondition(LocalRouting.testFailureSignature("401 Unauthorized while test_boundary_is_half_open failed") == nil)
+        let readme = LocalRouting.taskDecision("Ок, новая задача: напиши README модуля, 20 строк", state: puzzle.task, previous: [])
+        let restoredTask = LocalRouting.taskDecision("Вернись к первой задаче: добавь счётчик отказов",
+                                                     state: readme.task, previous: [], firstTask: puzzle.task)
+        precondition(readme.resetsContext && readme.task?.id != puzzle.task?.id)
+        precondition(restoredTask.keepsRoute && restoredTask.reason == "return_to_task" && restoredTask.task?.id == puzzle.task?.id)
+        precondition(LocalRouting.taskDecision("Вернись к первой задаче", state: nil, previous: []).reason == "task_not_found")
         let oldChat = LocalRouting.taskDecision("А почему?", state: nil, previous: ["Проверь безопасность авторизации"])
         precondition(oldChat.keepsRoute && oldChat.kind == .complex)
         print("PASS shared economy-routing fixtures")

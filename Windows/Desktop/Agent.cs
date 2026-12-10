@@ -65,7 +65,7 @@ record SavedSession(string Id, string Engine, string Folder, string Title, Guid?
     }
 
 }
-record RoutingTask(Guid Id, int Kind, string Anchor, bool Active);
+record RoutingTask(Guid Id, int Kind, string Anchor, bool Active, string? TestFailure = null);
 record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null);
 
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",

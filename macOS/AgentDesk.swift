@@ -677,10 +677,10 @@ struct Panel: View {
     private enum RouteDecision { case currentRequest, withContext, keepCurrent }
 
     private func confirmAutoRoute(_ provider: Engine, model: String, simple: Bool, canShare: Bool,
-                                  current: String) -> RouteDecision? {
+                                  current: String, restoreTask: Bool = false, repeatedFailure: Bool = false) -> RouteDecision? {
         let alert = NSAlert()
         alert.messageText = tr("Авто · подбор модели", "Auto · model selection")
-        let upgrade = simple && LocalRouting.quality(provider: provider, id: model) != .economical
+        let upgrade = simple && !repeatedFailure && !restoreTask && LocalRouting.quality(provider: provider, id: model) != .economical
             ? tr("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
                  "An economy model is unavailable. A higher-tier model was selected.\n\n") : ""
         let label = model.isEmpty ? tr("По умолчанию", "Default") : model
@@ -689,20 +689,23 @@ struct Panel: View {
             return tr("Ориентир за 1 000 входных и 300 выходных токенов: \(dollars).\n",
                       "Reference for 1,000 input and 300 output tokens: \(dollars).\n")
         } ?? ""
-        alert.informativeText = provider.rawValue + " · " + label + "\n\n" + upgrade + estimate +
+        let rationale = repeatedFailure
+            ? tr("Те же тесты упали повторно. Предлагаю более сильную модель.\n\n",
+                 "The same tests failed again. A stronger model is available.\n\n") : ""
+        alert.informativeText = provider.rawValue + " · " + label + "\n\n" + rationale + upgrade + estimate +
             tr("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
                "The task cost is unknown. The CLI may call the model more than once during a task.") +
             (canShare ? "\n" + tr("Выбери, приложить ли контекст разговора.",
                                  "Choose whether to include conversation context.") : "")
-        alert.addButton(withTitle: canShare ? tr("Только текущий запрос", "Current request only")
-            : tr("Запустить задачу", "Run task"))
+        alert.addButton(withTitle: restoreTask ? tr("Возобновить первую задачу", "Resume first task")
+            : canShare ? tr("Только текущий запрос", "Current request only") : tr("Запустить задачу", "Run task"))
         alert.addButton(withTitle: tr("Отмена", "Cancel"))
         let keep = alert.addButton(withTitle: tr("Остаться на текущей модели", "Keep current model"))
         keep.toolTip = current
-        if canShare { alert.addButton(withTitle: tr("Запустить с контекстом", "Run with context")) }
+        if canShare && !restoreTask { alert.addButton(withTitle: tr("Запустить с контекстом", "Run with context")) }
         let result = alert.runModal()
         switch result {
-        case .alertFirstButtonReturn: return .currentRequest
+        case .alertFirstButtonReturn: return restoreTask ? .withContext : .currentRequest
         case .alertThirdButtonReturn: return .keepCurrent
         default:
             let withContext = NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1
@@ -720,7 +723,7 @@ struct Panel: View {
         automaticModel = false
         let choice = UnifiedModel(provider: route.0, name: route.1, id: route.1)
         if route.0 != engine {
-            pendingAutoRun = (prompt, choice, mode, true, false, routingID, nil, false)
+            pendingAutoRun = (prompt, choice, mode, true, false, routingID, nil, false, nil)
             switchAgentProvider(to: route.0)
             return
         }
@@ -728,34 +731,56 @@ struct Panel: View {
         launch(prompt, routed: choice, scopedRetry: true, autoConsent: true, routingID: routingID)
     }
 
+    private struct TaskResume {
+        let route: HistoryEntry
+        let turns: [HistoryEntry]
+    }
+
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
                         scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false,
-                        routingID: UUID? = nil, taskState: LocalRouting.TaskState? = nil, escalation: Bool = false) {
+                        routingID: UUID? = nil, taskState: LocalRouting.TaskState? = nil, escalation: Bool = false, taskResume: TaskResume? = nil) {
         if !imageMode, prompt != nil, loadingConversation { return }
         if !imageMode, !scopedRetry, automaticModel, routed == nil, let prompt {
             let task = [prompt, scope].joined(separator: "\n")
             let turns = chatTurns
+            let firstID = LocalRouting.returnsToFirstTask(task) ? turns.first(where: { $0.routingTask != nil })?.routingTask?.id : nil
+            let firstTurns = firstID.map { id in turns.filter { $0.routingTask?.id == id } } ?? []
+            let target = firstTurns.last
+            let resume = target.map { TaskResume(route: $0, turns: firstTurns) }
             let decision = LocalRouting.taskDecision(task, state: turns.reversed().compactMap(\.routingTask).first,
-                                                     previous: Array(turns.suffix(12)).map(\.prompt))
+                                                     previous: Array(turns.suffix(12)).map(\.prompt),
+                                                     firstTask: target?.routingTask)
             let kind = decision.kind
             let id = UUID()
             var classification: [String: Any] = ["taskClass": String(describing: kind),
                                                  "inputBytes": task.utf8.count, "availableTurns": turns.count,
                                                  "reason": decision.reason]
             classification["taskID"] = decision.task?.id.uuidString
+            if decision.reason == "retry_same_agent" || decision.reason == "repeated_test_failure" {
+                classification["attempt"] = decision.reason == "retry_same_agent" ? 1 : 2
+            }
             classification.merge(RoutingLog.text(prompt, secrets: routingSecrets)) { first, _ in first }
             RoutingLog.write(id, "classified", classification)
             guard kind != .unclear else {
                 RoutingLog.write(id, "needs_clarification")
-                runner.status = tr("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?")
+                runner.status = decision.reason == "task_not_found"
+                    ? tr("Авто · в этой переписке нет сохранённой первой задачи.", "Auto · there is no saved first task in this conversation.")
+                    : tr("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?")
                 return
             }
-            let previous = lastConversationRoute
+            let previous = resume.flatMap { saved in Engine(rawValue: saved.route.engine).map { ($0, saved.route.model) } }
+                ?? lastConversationRoute
             let current = previous.flatMap { route -> UnifiedModel? in
                 guard isConnected(route.0) else { return nil }
                 let id = route.0 == .codex && codexCLIAccount ? "" : route.1
                 return .init(provider: route.0, name: id, id: id)
             }
+            if resume != nil && current == nil {
+                RoutingLog.write(id, "restore_unavailable")
+                runner.status = tr("Авто · подключи провайдера первой задачи.", "Auto · reconnect the provider for the first task.")
+                return
+            }
+            let failureEscalation = decision.reason == "reported_failure" || decision.reason == "repeated_test_failure"
             let quality: LocalRouting.Quality? = previous.flatMap { route in
                 route.0 == .codex && codexCLIAccount ? .standard :
                     LocalRouting.quality(provider: route.0, id: route.1)
@@ -768,12 +793,12 @@ struct Panel: View {
                 ranked = current
                 RoutingLog.write(id, "ranking_skipped", ["reason": decision.reason])
             } else if decision.escalates, current != nil, quality == nil {
-                ranked = decision.reason == "reported_failure" ? nil : current
+                ranked = failureEscalation ? nil : current
                 RoutingLog.write(id, "ranking_skipped", ["reason": "unrated_current_model"])
             } else {
                 ranked = localModel(for: kind, routingID: id, minimumQuality: minimum)
             }
-            if ranked == nil && decision.reason == "reported_failure" {
+            if ranked == nil && failureEscalation {
                 RoutingLog.write(id, "escalation_unavailable")
                 runner.status = tr("Авто · нет доступной модели более высокого класса.", "Auto · no higher-tier model is available.")
                 return
@@ -798,7 +823,9 @@ struct Panel: View {
                LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
                 guard let decision = confirmAutoRoute(candidate.provider, model: candidate.id,
                                                       simple: kind == .simple, canShare: canShare && !quick && !decision.resetsContext,
-                                                      current: current.0.rawValue + " · " + current.1) else {
+                                                      current: current.0.rawValue + " · " + current.1,
+                                                      restoreTask: resume != nil,
+                                                      repeatedFailure: decision.reason == "repeated_test_failure") else {
                     RoutingLog.write(id, "cancelled")
                     return
                 }
@@ -809,12 +836,12 @@ struct Panel: View {
             }
             if candidate.provider != engine {
                 ensureConversation(prompt: prompt)
-                pendingAutoRun = (prompt, candidate, mode, consent, quick, id, decision.task, decision.escalates)
+                pendingAutoRun = (prompt, candidate, mode, consent, quick, id, decision.task, decision.escalates, resume)
                 switchAgentProvider(to: candidate.provider)
                 return
             }
             launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick, routingID: id,
-                   taskState: decision.task, escalation: decision.escalates)
+                   taskState: decision.task, escalation: decision.escalates, taskResume: resume)
             return
         }
         if prompt != nil, !accountMode, rememberAPIKeys, changedKeys.contains(engine) { saveCurrentKey() }
@@ -839,7 +866,9 @@ struct Panel: View {
         let selectedAutomatically = routed?.id
         let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosen = engine
-        let existingSession = !selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil
+        let existingSession = taskResume == nil
+            ? (!selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil)
+            : taskResume?.route.sessionID
         let protectedAuto = automaticModel && prompt != nil
         let selectedMode = quickGreeting ? "plan" : preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
@@ -866,7 +895,7 @@ struct Panel: View {
             entry.isImage || entry.response.isEmpty || localTurns.contains(where: { $0.id == entry.id })
                 || SavedSession.workspace(entry.folder) != SavedSession.workspace(folder) ? nil : entry
         }
-        let recentTurns = localTurns + (completed.map { [$0] } ?? [])
+        let recentTurns = taskResume?.turns ?? (localTurns + (completed.map { [$0] } ?? []))
         let canShare = existingSession != nil || !recentTurns.isEmpty
         func confirm() -> Bool? {
             guard protectedAuto, let current = lastConversationRoute,
@@ -884,7 +913,7 @@ struct Panel: View {
         }
         guard let initialConsent = autoConsent ?? confirm() else { return }
         if prompt != nil { cancelConversationLoad() }
-        let previousModel = selectedSession?.model
+        let previousModel = taskResume != nil ? selectedModel : selectedSession?.model
         let run: (String) -> Void = { executable in
             let runTask = { (shareContext: Bool, id: UUID?) in
                 let resumedID = ConversationHandoff.resumeID(existingSession, previousModel: previousModel,
@@ -902,7 +931,7 @@ struct Panel: View {
                         return original + tr("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.")
                     }
                     return ConversationHandoff.prompt(original, turns: priorTurns,
-                        originalTask: escalation && shareContext && resumedID == nil ? taskState?.anchor : nil)
+                        originalTask: (escalation || taskResume != nil) && shareContext && resumedID == nil ? taskState?.anchor : nil)
                 }
                 if let prompt {
                     ensureConversation(prompt: prompt)
@@ -914,7 +943,7 @@ struct Panel: View {
                 RoutingLog.write(id, "launch", ["provider": chosen.rawValue, "model": RoutingLog.model(selectedModel),
                                                "connection": account ? "account" : "api_key",
                                                "context": resumedID != nil ? "native_session" : priorTurns.isEmpty ? "none" : "excerpt",
-                                               "excerptTurns": min(escalation && taskState != nil ? 2 : 5, priorTurns.count)])
+                                               "excerptTurns": min((escalation || taskResume != nil) && taskState != nil ? 2 : 5, priorTurns.count)])
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
@@ -1313,7 +1342,7 @@ struct Panel: View {
     @State private var showFallbackSettings = false
     @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
     @AppStorage("shareFallbackContext") private var shareFallbackContext = false
-    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool, routingID: UUID?, taskState: LocalRouting.TaskState?, escalation: Bool)?
+    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool, routingID: UUID?, taskState: LocalRouting.TaskState?, escalation: Bool, taskResume: TaskResume?)?
     @State private var showUnifiedModels = false
     @FocusState private var modelButtonFocused: Bool
     @State private var modelSearch = ""
@@ -2206,7 +2235,7 @@ struct Panel: View {
                 if !entry.response.isEmpty, runner.finishedSession != nil || entry.status == tr("Завершено", "Done") {
                     if let task = runningTaskState {
                         let anchor = routingSecrets.filter { !$0.isEmpty }.reduce(task.anchor) { $0.replacingOccurrences(of: $1, with: "[redacted]") }
-                        entry.routingTask = .init(id: task.id, kind: task.kind, anchor: anchor, active: task.active)
+                        entry.routingTask = .init(id: task.id, kind: task.kind, anchor: anchor, active: task.active, testFailure: task.testFailure)
                     }
                 }
                 runningTaskState = nil
@@ -2304,7 +2333,7 @@ struct Panel: View {
                     if !automaticModel { model = pending.model.id }
                     launch(pending.prompt, routed: pending.model, preservedMode: pending.mode, scopedRetry: !automaticModel,
                            autoConsent: pending.consent, quickGreeting: pending.quick, routingID: pending.routingID,
-                           taskState: pending.taskState, escalation: pending.escalation)
+                           taskState: pending.taskState, escalation: pending.escalation, taskResume: pending.taskResume)
                 }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {

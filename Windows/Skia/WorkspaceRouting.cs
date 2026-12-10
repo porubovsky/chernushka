@@ -196,13 +196,40 @@ sealed partial class WorkspaceWindow
     internal sealed record TurnDecision(RoutingTask? Task, TaskClass Kind, string Reason)
     {
         public bool ResetsContext => Reason == "new_task";
-        public bool Escalates => Reason is "reported_failure" or "increased_complexity";
-        public bool KeepsRoute => Reason is "active_task" or "explanation" or "task_closed";
+        public bool Escalates => Reason is "reported_failure" or "repeated_test_failure" or "increased_complexity";
+        public bool KeepsRoute => Reason is "active_task" or "explanation" or "task_closed" or "retry_same_agent" or "return_to_task";
     }
 
-    internal static TurnDecision TaskDecision(string text, RoutingTask? existing, IEnumerable<string> previous)
+    private static string RoutingWords(string text)
     {
-        var normalized = string.Join(' ', Words(text));
+        var words = Words(text);
+        return string.Join(' ', words.Length > 0 && words[0] is "ок" or "окей" or "хорошо" or "okay" or "ok" ? words[1..] : words);
+    }
+
+    internal static bool ReturnsToFirstTask(string text)
+    {
+        var normalized = RoutingWords(text);
+        string[] phrases = ["вернись к первой задаче", "вернемся к первой задаче", "вернёмся к первой задаче",
+            "return to the first task", "go back to the first task"];
+        return phrases.Any(phrase => normalized == phrase || normalized.StartsWith(phrase + " ", StringComparison.Ordinal));
+    }
+
+    internal static string? TestFailureSignature(string text)
+    {
+        var lower = text.ToLowerInvariant();
+        if (Regex.IsMatch(lower, @"\b(401|403|429|unauthorized|quota|timeout|rate limit|invalid api key)\b|неверный ключ|таймаут|квота") ||
+            !Regex.IsMatch(lower, "упал|провал|failed|failure|assertionerror")) return null;
+        var names = Regex.Matches(lower, @"\btest_[a-z0-9_]+\b(?!\.py)").Select(match => match.Value)
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        return names.Length == 0 ? null : string.Join(',', names);
+    }
+
+    internal static TurnDecision TaskDecision(string text, RoutingTask? existing, IEnumerable<string> previous, RoutingTask? firstTask = null)
+    {
+        var normalized = RoutingWords(text);
+        if (ReturnsToFirstTask(text))
+            return firstTask is null ? new(null, TaskClass.Unclear, "task_not_found") :
+                new(firstTask with { Active = true }, (TaskClass)firstTask.Kind, "return_to_task");
         string[] boundaries = ["новая задача", "другая задача", "давай про другое", "сменим тему", "new task", "new topic"];
         var boundary = boundaries.FirstOrDefault(StartsWith);
         string[] explanations = ["ничего не понял", "не понял", "не поняла", "объясни проще", "поясни", "почему",
@@ -219,17 +246,21 @@ sealed partial class WorkspaceWindow
             : null;
         var inherited = existing ?? (anchor is null ? null : new RoutingTask(Guid.NewGuid(), (int)ClassifyTask(anchor), Clip(anchor), true));
         bool explanation = explanations.Any(StartsWith) || normalized is "во блин ничего не понял" or "блин ничего не понял";
+        string? testFailure = TestFailureSignature(text);
         bool reportedFailure = failures.Any(StartsWith);
-        if (boundary is null && inherited is { } task && (task.Active || explanation || reportedFailure))
+        if (boundary is null && inherited is { } task && (task.Active || explanation || reportedFailure || testFailure is not null))
         {
             var raw = ClassifyTask(text, 1);
             var reason = closing.Contains(normalized) ? "task_closed"
                 : explanation ? "explanation"
+                : testFailure is not null ? (testFailure == task.TestFailure ? "repeated_test_failure" : "retry_same_agent")
                 : reportedFailure ? "reported_failure"
                 : raw != TaskClass.Unclear && (int)raw > task.Kind ? "increased_complexity"
                 : "active_task";
             var kind = reason == "increased_complexity" ? raw : (TaskClass)task.Kind;
-            return new(task with { Kind = (int)kind, Active = reportedFailure || (task.Active && reason != "task_closed") }, kind, reason);
+            var pendingFailure = reason == "retry_same_agent" ? testFailure : explanation ? task.TestFailure : null;
+            return new(task with { Kind = (int)kind, Active = reportedFailure || testFailure is not null ||
+                (task.Active && reason != "task_closed"), TestFailure = pendingFailure }, kind, reason);
         }
 
         var content = boundary is null ? text : normalized[boundary.Length..].Trim();
@@ -305,12 +336,13 @@ sealed partial class WorkspaceWindow
     private enum RouteDecision { CurrentRequest, WithContext, KeepCurrent }
 
     private async Task<RouteDecision?> ConfirmEconomyRun(Engine provider, string modelId, bool upgrade, bool canShare,
-                                                         string current)
+                                                         string current, bool restoreTask = false, bool repeatedFailure = false)
     {
         confirmingEconomyRun = true;
         var dialog = Dialog(T("Авто · подбор модели", "Auto · model selection"), 475);
-        var start = new Button { Content = canShare ? T("Только запрос", "Current request only") : T("Запустить задачу", "Run task") };
-        start.Click += (_, _) => dialog.Close(RouteDecision.CurrentRequest);
+        var start = new Button { Content = restoreTask ? T("Возобновить первую задачу", "Resume first task") :
+            canShare ? T("Только запрос", "Current request only") : T("Запустить задачу", "Run task") };
+        start.Click += (_, _) => dialog.Close(restoreTask ? RouteDecision.WithContext : RouteDecision.CurrentRequest);
         var cancel = new Button { Content = T("Отмена", "Cancel") };
         cancel.Click += (_, _) => dialog.Close();
         var keep = new Button { Content = T("Остаться на текущей модели", "Keep current model") };
@@ -318,7 +350,7 @@ sealed partial class WorkspaceWindow
         keep.Click += (_, _) => dialog.Close(RouteDecision.KeepCurrent);
         var actions = new StackPanel { Spacing = 6 };
         actions.Children.AddRange([start, keep, cancel]);
-        if (canShare)
+        if (canShare && !restoreTask)
         {
             var share = new Button { Content = T("Запустить с контекстом", "Run with context") };
             share.Click += (_, _) => dialog.Close(RouteDecision.WithContext);
@@ -330,7 +362,9 @@ sealed partial class WorkspaceWindow
         dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 9,
             Children = { Heading(provider.Name + " · " + (modelId.Length == 0 ? T("По умолчанию", "Default") : modelId)),
                 new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Text =
-                    (upgrade ? T("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
+                    (repeatedFailure ? T("Те же тесты упали повторно. Предлагаю более сильную модель.\n\n",
+                                         "The same tests failed again. A stronger model is available.\n\n") : "") +
+                    (upgrade && !repeatedFailure && !restoreTask ? T("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
                                  "An economy model is unavailable. A higher-tier model was selected.\n\n") : "") + estimate +
                     T("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
                       "The task cost is unknown. The CLI may call the model more than once during a task.") +

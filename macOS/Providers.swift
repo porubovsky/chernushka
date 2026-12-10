@@ -61,6 +61,7 @@ enum LocalRouting {
         let kind: TaskClass
         let anchor: String
         let active: Bool
+        var testFailure: String? = nil
     }
 
     struct TurnDecision {
@@ -68,12 +69,41 @@ enum LocalRouting {
         let kind: TaskClass
         let reason: String
         var resetsContext: Bool { reason == "new_task" }
-        var escalates: Bool { reason == "reported_failure" || reason == "increased_complexity" }
-        var keepsRoute: Bool { reason == "active_task" || reason == "explanation" || reason == "task_closed" }
+        var escalates: Bool { reason == "reported_failure" || reason == "repeated_test_failure" || reason == "increased_complexity" }
+        var keepsRoute: Bool { ["active_task", "explanation", "task_closed", "retry_same_agent", "return_to_task"].contains(reason) }
     }
 
-    static func taskDecision(_ text: String, state: TaskState?, previous: [String]) -> TurnDecision {
-        let normalized = words(text).joined(separator: " ")
+    private static func routingWords(_ text: String) -> String {
+        var tokens = words(text)
+        if let first = tokens.first, ["ок", "окей", "хорошо", "okay", "ok"].contains(first) { tokens.removeFirst() }
+        return tokens.joined(separator: " ")
+    }
+
+    static func returnsToFirstTask(_ text: String) -> Bool {
+        let normalized = routingWords(text)
+        return ["вернись к первой задаче", "вернемся к первой задаче", "вернёмся к первой задаче",
+                "return to the first task", "go back to the first task"].contains {
+            normalized == $0 || normalized.hasPrefix($0 + " ")
+        }
+    }
+
+    static func testFailureSignature(_ text: String) -> String? {
+        let lower = text.lowercased()
+        let infrastructure = /(?i)\b(401|403|429|unauthorized|quota|timeout|rate limit|invalid api key)\b|неверный ключ|таймаут|квота/
+        guard lower.firstMatch(of: infrastructure) == nil,
+              lower.firstMatch(of: /упал|провал|failed|failure|assertionerror/) != nil else { return nil }
+        let names = Set(lower.matches(of: /\btest_[a-z0-9_]+\b(?!\.py)/).map { String($0.output) })
+        return names.isEmpty ? nil : names.sorted().joined(separator: ",")
+    }
+
+    static func taskDecision(_ text: String, state: TaskState?, previous: [String], firstTask: TaskState? = nil) -> TurnDecision {
+        let normalized = routingWords(text)
+        if returnsToFirstTask(text) {
+            guard let firstTask else { return .init(task: nil, kind: .unclear, reason: "task_not_found") }
+            let restored = TaskState(id: firstTask.id, kind: firstTask.kind, anchor: firstTask.anchor,
+                                     active: true, testFailure: firstTask.testFailure)
+            return .init(task: restored, kind: firstTask.kind, reason: "return_to_task")
+        }
         let boundaries = ["новая задача", "другая задача", "давай про другое", "сменим тему", "new task", "new topic"]
         let boundary = boundaries.first { normalized == $0 || normalized.hasPrefix($0 + " ") }
         let explanations = ["ничего не понял", "не понял", "не поняла", "объясни проще", "поясни", "почему",
@@ -90,18 +120,21 @@ enum LocalRouting {
             return kind == .working || kind == .complex
         }).map { TaskState(id: UUID(), kind: classify($0), anchor: String($0.prefix(1500)), active: true) }
         let explanation = matches(explanations) || ["во блин ничего не понял", "блин ничего не понял"].contains(normalized)
+        let testFailure = testFailureSignature(text)
         let reportedFailure = matches(failures)
-        if boundary == nil, let task = inherited, task.active || explanation || reportedFailure {
+        if boundary == nil, let task = inherited, task.active || explanation || reportedFailure || testFailure != nil {
             let raw = classify(text, historyCharacters: 1)
             let reason: String
             if closing.contains(normalized) { reason = "task_closed" }
             else if explanation { reason = "explanation" }
+            else if let testFailure { reason = task.testFailure == testFailure ? "repeated_test_failure" : "retry_same_agent" }
             else if reportedFailure { reason = "reported_failure" }
             else if raw != .unclear && raw.rawValue > task.kind.rawValue { reason = "increased_complexity" }
             else { reason = "active_task" }
             let kind = reason == "increased_complexity" ? raw : task.kind
-            let active = reportedFailure || (task.active && reason != "task_closed")
-            return TurnDecision(task: .init(id: task.id, kind: kind, anchor: task.anchor, active: active),
+            let active = reportedFailure || testFailure != nil || (task.active && reason != "task_closed")
+            let pendingFailure = reason == "retry_same_agent" ? testFailure : explanation ? task.testFailure : nil
+            return TurnDecision(task: .init(id: task.id, kind: kind, anchor: task.anchor, active: active, testFailure: pendingFailure),
                                 kind: kind, reason: reason)
         }
 

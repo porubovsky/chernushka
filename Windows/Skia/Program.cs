@@ -862,16 +862,32 @@ sealed partial class WorkspaceWindow : Window
             return;
         }
         context.TryGetValue(source, out var historyTurns);
-        var decision = TaskDecision(task, routingTasks.GetValueOrDefault(source),
-            historyTurns?.Select(turn => turn.Question) ?? []);
-        var kind = decision.Kind;
         var hasRoute = routes.TryGetValue(source, out var previousRoute);
+        LocalTurn[] firstTaskTurns = [];
+        if (protectedAuto && ReturnsToFirstTask(task))
+        {
+            var sessions = ConversationSessions();
+            var active = sessions.FirstOrDefault(item => item.Folder.Equals(settings.Folder, StringComparison.OrdinalIgnoreCase) &&
+                (item.ConversationId == source || (hasRoute && item.Engine == previousRoute.Provider && item.Id == previousRoute.Session)));
+            if (active is not null)
+            {
+                var saved = SavedSession.ConversationTurns(settings.Transcript ?? [], active, sessions);
+                var firstTask = saved.FirstOrDefault(turn => turn.Task is not null)?.Task?.Id;
+                if (firstTask is not null) firstTaskTurns = saved.Where(turn => turn.Task?.Id == firstTask).ToArray();
+            }
+        }
+        var taskResume = firstTaskTurns.LastOrDefault();
+        var decision = TaskDecision(task, routingTasks.GetValueOrDefault(source),
+            historyTurns?.Select(turn => turn.Question) ?? [], taskResume?.Task);
+        var kind = decision.Kind;
+        var failureEscalation = decision.Reason is "reported_failure" or "repeated_test_failure";
         if (protectedAuto)
         {
             routingId ??= Guid.NewGuid();
             RoutingLog.Write(routingId, previous is null && !scopedRetry ? "classified" : "repeat",
                 new { taskClass = kind.ToString().ToLowerInvariant(), inputBytes = System.Text.Encoding.UTF8.GetByteCount(task),
-                      availableTurns = historyTurns?.Count ?? 0, reason = decision.Reason, taskID = decision.Task?.Id });
+                      availableTurns = historyTurns?.Count ?? 0, reason = decision.Reason, taskID = decision.Task?.Id,
+                      attempt = decision.Reason == "retry_same_agent" ? 1 : decision.Reason == "repeated_test_failure" ? 2 : (int?)null });
         }
         ModelChoice? proposed = null;
         if (protectedAuto && !scopedRetry && previous is null)
@@ -879,17 +895,27 @@ sealed partial class WorkspaceWindow : Window
             if (kind == TaskClass.Unclear)
             {
                 RoutingLog.Write(routingId, "needs_clarification");
-                status.Text = T("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?");
+                status.Text = decision.Reason == "task_not_found"
+                    ? T("Авто · в этой переписке нет сохранённой первой задачи.", "Auto · there is no saved first task in this conversation.")
+                    : T("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?");
                 return;
             }
-            var currentProvider = hasRoute ? Engine.All.FirstOrDefault(item => item.Name == previousRoute.Provider) : null;
+            var routeProvider = taskResume?.Provider ?? (hasRoute ? previousRoute.Provider : null);
+            var routeModel = taskResume?.Model ?? (hasRoute ? previousRoute.Model : "");
+            var currentProvider = Engine.All.FirstOrDefault(item => item.Name == routeProvider);
             ModelChoice? current = currentProvider is not null && Credential(currentProvider) is not null
                 ? new ModelChoice(currentProvider,
-                    currentProvider.Codex && UsesCliAccount(currentProvider) ? "" : previousRoute.Model, previousRoute.Model)
+                    currentProvider.Codex && UsesCliAccount(currentProvider) ? "" : routeModel, routeModel)
                 : null;
+            if (taskResume is not null && current is null)
+            {
+                RoutingLog.Write(routingId, "restore_unavailable");
+                status.Text = T("Авто · подключите провайдера первой задачи.", "Auto · reconnect the provider for the first task.");
+                return;
+            }
             int? quality = currentProvider is null ? null :
                 currentProvider.Codex && UsesCliAccount(currentProvider) ? 1 :
-                Quality(new ModelChoice(currentProvider, previousRoute.Model, previousRoute.Model));
+                Quality(new ModelChoice(currentProvider, routeModel, routeModel));
             var minimum = decision.KeepsRoute && hasRoute ? quality ?? (kind == TaskClass.Simple ? 0 : 1)
                 : MinimumQuality(decision, quality);
             if (decision.KeepsRoute && current is not null)
@@ -900,14 +926,14 @@ sealed partial class WorkspaceWindow : Window
             else if (decision.Escalates && current is not null && quality is null)
             {
                 RoutingLog.Write(routingId, "ranking_skipped", new { reason = "unrated_current_model" });
-                if (decision.Reason != "reported_failure") proposed = current;
+                if (!failureEscalation) proposed = current;
             }
             else
                 proposed = AutomaticModel(kind, routingId, minimum);
             if (decision.Escalates && proposed is null)
             {
                 RoutingLog.Write(routingId, "escalation_unavailable");
-                if (decision.Reason == "reported_failure")
+                if (failureEscalation)
                 {
                     status.Text = T("Авто · нет доступной модели более высокого класса.", "Auto · no higher-tier model is available.");
                     return;
@@ -944,8 +970,9 @@ sealed partial class WorkspaceWindow : Window
             return;
         }
 
-        var nativeSession = !image && hasRoute
-            ? NativeSession(previousRoute.Session, previousRoute.Provider == selected.Name, previousRoute.Model, modelName)
+        var nativeSession = taskResume is not null
+            ? (string.IsNullOrEmpty(taskResume.Session) ? null : taskResume.Session)
+            : !image && hasRoute ? NativeSession(previousRoute.Session, previousRoute.Provider == selected.Name, previousRoute.Model, modelName)
             : null;
         var quick = !decision.KeepsRoute && proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
         var resetsContext = proposed is not null && decision.ResetsContext;
@@ -958,7 +985,8 @@ sealed partial class WorkspaceWindow : Window
             var consent = await ConfirmEconomyRun(selected, modelName,
                 kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
                 !quick && !resetsContext && (nativeSession is not null || historyTurns is { Count: > 0 }),
-                previousRoute.Provider + " · " + previousRoute.Model);
+                previousRoute.Provider + " · " + previousRoute.Model, restoreTask: taskResume is not null,
+                repeatedFailure: decision.Reason == "repeated_test_failure");
             if (consent is null) { RoutingLog.Write(routingId, "cancelled"); return; }
             RoutingLog.Write(routingId, "switch_decision", new { choice = consent.ToString(),
                 previousProvider = previousRoute.Provider, previousModel = RoutingLog.Model(previousRoute.Model) });
@@ -984,9 +1012,11 @@ sealed partial class WorkspaceWindow : Window
 
         var resume = share ? nativeSession : null;
         var payload = quick ? text + T("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.") : text;
-        var originalTask = proposed is not null && decision.Escalates ? decision.Task?.Anchor : null;
+        var originalTask = proposed is not null && (decision.Escalates || taskResume is not null) ? decision.Task?.Anchor : null;
+        var handoffTurns = taskResume is null ? historyTurns ?? [] :
+            firstTaskTurns.Select(turn => (turn.Question, turn.Answer)).ToList();
         if (share && resume is null)
-            payload = HandoffPrompt(text, historyTurns ?? [], originalTask);
+            payload = HandoffPrompt(text, handoffTurns, originalTask);
         var taskForSave = proposed is not null && decision.Task is { } chosenTask
             ? chosenTask with { Anchor = Redact(chosenTask.Anchor) } : routingTasks.GetValueOrDefault(source);
         var requestAccess = scopedRetry || protectedAuto || keepAutoAccess
@@ -998,7 +1028,7 @@ sealed partial class WorkspaceWindow : Window
         RoutingLog.Write(routingId, "launch", new { provider = selected.Name, model = RoutingLog.Model(modelName),
             connection = useAccount ? "account" : "api_key", context = resume is not null ? "native_session" :
                 payload != text && share ? "excerpt" : "none",
-            excerptTurns = share && resume is null ? Math.Min(originalTask is null ? 5 : 2, historyTurns?.Count ?? 0) : 0 });
+            excerptTurns = share && resume is null ? Math.Min(originalTask is null ? 5 : 2, handoffTurns.Count) : 0 });
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));

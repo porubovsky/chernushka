@@ -80,6 +80,19 @@ sealed partial class WorkspaceWindow
             !scopedHandoff.Contains("Question 5") || !scopedHandoff.Contains("Answer 6"))
             throw new InvalidOperationException("Active task routing or escalation handoff lost its context.");
 
+        var firstTestReport = TaskDecision("Упали test_boundary_is_half_open и test_retry_after_exact. Вывод: AssertionError", puzzle.Task, []);
+        var sameReport = TaskDecision("FAILED test_retry_after_exact and test_boundary_is_half_open", firstTestReport.Task, []);
+        var differentReport = TaskDecision("Упал test_keys_are_independent", firstTestReport.Task, []);
+        var readme = TaskDecision("Ок, новая задача: напиши README модуля, 20 строк", puzzle.Task, []);
+        var restoredTask = TaskDecision("Вернись к первой задаче: добавь счётчик отказов", readme.Task, [], puzzle.Task);
+        if (!firstTestReport.KeepsRoute || firstTestReport.Reason != "retry_same_agent" ||
+            !sameReport.Escalates || sameReport.Reason != "repeated_test_failure" || sameReport.Task?.TestFailure is not null ||
+            differentReport.Reason != "retry_same_agent" || TestFailureSignature("401 Unauthorized while test_boundary_is_half_open failed") is not null ||
+            !readme.ResetsContext || readme.Task?.Id == puzzle.Task?.Id ||
+            !restoredTask.KeepsRoute || restoredTask.Reason != "return_to_task" || restoredTask.Task?.Id != puzzle.Task?.Id ||
+            TaskDecision("Вернись к первой задаче", null, []).Reason != "task_not_found")
+            throw new InvalidOperationException("DeepSeek's repeated test, task boundary, or restore case did not pass.");
+
         var conversation = Guid.NewGuid();
         var firstSegment = new SavedSession("claude-segment", "DeepSeek", directory, "One conversation", conversation);
         var latestSegment = new SavedSession("codex-segment", "Codex", directory, "One conversation", conversation);
