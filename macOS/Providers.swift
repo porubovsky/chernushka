@@ -73,10 +73,20 @@ enum LocalRouting {
         var keepsRoute: Bool { ["active_task", "explanation", "task_closed", "retry_same_agent", "return_to_task"].contains(reason) }
     }
 
+    private static let routingAcknowledgements: Set<String> = ["ок", "окей", "хорошо", "okay", "ok"]
+
     private static func routingWords(_ text: String) -> String {
         var tokens = words(text)
-        if let first = tokens.first, ["ок", "окей", "хорошо", "okay", "ok"].contains(first) { tokens.removeFirst() }
+        if let first = tokens.first, routingAcknowledgements.contains(first) { tokens.removeFirst() }
         return tokens.joined(separator: " ")
+    }
+
+    private static func taskContent(_ text: String, after boundary: String) -> String {
+        let tokens = text.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        let acknowledgement = tokens.first.map { routingAcknowledgements.contains($0.lowercased()) } == true
+        let prefixLength = boundary.split(separator: " ").count + (acknowledgement ? 1 : 0)
+        guard let lastPrefixWord = tokens.prefix(prefixLength).last else { return text }
+        return String(text[lastPrefixWord.endIndex...].drop(while: { $0.isWhitespace || ":,.–—-".contains($0) }))
     }
 
     static func returnsToFirstTask(_ text: String) -> Bool {
@@ -138,7 +148,7 @@ enum LocalRouting {
                                 kind: kind, reason: reason)
         }
 
-        let content = boundary.map { String(normalized.dropFirst($0.count)).trimmingCharacters(in: .whitespaces) } ?? text
+        let content = boundary.map { taskContent(text, after: $0) } ?? text
         let kind = boundary == nil ? classifyTurn(content, previous: previous) : classify(content)
         let reason = boundary == nil && inherited == nil ? "initial_task" : "new_task"
         let greeting = isGreeting(content)
@@ -323,7 +333,7 @@ struct PytestRun: Codable, Equatable {
               summary.firstMatch(of: /\b(error|errors|interrupted|deselected)\b/) == nil else { return nil }
         if let count = summary.firstMatch(of: /\b([1-9][0-9]*) failed\b/).flatMap({ Int($0.1) }) {
             let nodes = Set(lines.compactMap { line in
-                line.firstMatch(of: #/^FAILED[ \t]+([a-zA-Z0-9_./:-]+(?:::[a-zA-Z0-9_.-]+)(?:\[[a-zA-Z0-9_.-]+\])?)(?:[ \t]+-|$)/#)
+                line.firstMatch(of: #/^FAILED[ \t]+([^\[\r\n]+?::[^\[\s]+?(?:\[.*?\])?)(?:[ \t]+-[ \t]+|$)/#)
                     .map { String($0.1) }
             })
             guard nodes.count == count, count <= 64 else { return nil }
