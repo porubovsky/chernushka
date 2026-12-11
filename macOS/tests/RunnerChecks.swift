@@ -191,8 +191,11 @@ struct RunnerChecks {
 
         try files.createDirectory(at: folder.appendingPathComponent("tests"), withIntermediateDirectories: false)
         let pytest = try requireValue(PytestRun.command(in: folder.path))
-        let pytestOutput = "Exit code 1\nFAILED tests/test_case.py::test_example - AssertionError\n1 failed, 1 passed in 0.10s"
+        let nodeID = "tests/test_case.py::TestExamples::test_example[случай - 1: a/b [x]]"
+        let pytestOutput = "Exit code 1\nFAILED \(nodeID) - AssertionError\n1 failed, 1 passed in 0.10s"
         let failedTest = try requireValue(PytestRun.parse(pytestOutput))
+        precondition(failedTest.failed == [nodeID])
+        precondition(PytestRun.parse("FAILED tests/test_case.py::test_example\n1 failed in 0.10s")?.failed == ["tests/test_case.py::test_example"])
         let passedTest = try requireValue(PytestRun.parse("2 passed in 0.10s"))
         precondition(PytestRun.parse("Bash requires approval") == nil)
         precondition(PytestRun.parse("ERROR collecting tests\n1 error in 0.10s") == nil)
@@ -232,6 +235,7 @@ struct RunnerChecks {
         precondition(pytestRunner.completedEntry?.pytestRuns == [failedTest, failedTest])
         precondition(!pytestRunner.deniedCommands.contains(pytest))
         print("PASS exact sandboxed pytest permission and consecutive matching tool results")
+        try checkRoutingJourney(runs: try requireValue(pytestRunner.completedEntry?.pytestRuns), passed: passedTest)
 
         let runner = Runner()
         let detachedOutput = try fixture("detached-output", """
@@ -411,6 +415,79 @@ struct RunnerChecks {
         let markdown = ResponseBlock.parse("> Quote\n> More\n\n````swift\nlet value = 1\n```\n````")
         precondition(markdown == [.quote("Quote\nMore"), .code("swift", "let value = 1\n```")])
         print("PASS rendered quotes and matching Markdown code fences")
+    }
+
+    @MainActor
+    private static func checkRoutingJourney(runs: [PytestRun], passed: PytestRun) throws {
+        typealias Route = (Engine, String, LocalRouting.Quality)
+        func select(_ catalog: [(Engine, String)], decision: LocalRouting.TurnDecision,
+                    current: Route?, repeatedTests: Bool = false) -> Route? {
+            let minimum = LocalRouting.minimumQuality(decision, current: current?.2)
+            let eligible: [Route] = catalog.compactMap { provider, model in
+                let quality = provider == .codex && model.isEmpty
+                    ? LocalRouting.Quality.standard : LocalRouting.quality(provider: provider, id: model)
+                guard let quality, quality.rawValue >= minimum else { return nil }
+                return (provider, model, quality)
+            }
+            return eligible.min { lhs, rhs in
+                LocalRouting.prefers(lhs, over: rhs, for: decision.kind, current: current?.0 ?? .deepseek,
+                                     escalating: decision.escalates, repeatedTests: repeatedTests)
+            }
+        }
+
+        let catalog: [(Engine, String)] = [
+            (.gemini, "gemini-4-carbon-medium"), (.gemini, "gemini-4-argon-medium"),
+            (.gemini, "gemini-4-hydrogen-medium"), (.gemini, "gemini-4-neon-medium"),
+            (.gemini, "gemini-3.8-flash-low"), (.deepseek, "deepseek-flash"), (.codex, "")
+        ]
+        let anchor = "Ограничь запросы до пяти в минуту на клиента. Проверь точную границу окна и независимость ключей."
+        let start = LocalRouting.taskDecision(anchor, state: nil, previous: [])
+        let first = try requireValue(select(catalog, decision: start, current: nil))
+        precondition(start.kind == .simple && first.0 == .deepseek && first.1 == "deepseek-flash")
+        let explanation = LocalRouting.taskDecision("Поясни, почему граница полуоткрытая", state: start.task, previous: [anchor])
+        precondition(explanation.keepsRoute && explanation.task?.id == start.task?.id)
+        let report = LocalRouting.taskDecision("Упал test_window_boundary", state: explanation.task, previous: [anchor])
+        precondition(report.keepsRoute && !report.escalates)
+        let quota = LocalRouting.taskDecision("429 quota exceeded while test_window_boundary failed", state: report.task, previous: [anchor])
+        precondition(!quota.escalates)
+
+        precondition(runs.count == 2 && PytestRun.repeatedFailure([runs[0], passed, runs[1]]) == nil)
+        precondition(PytestRun.repeatedFailure(runs) != nil)
+        let escalation = LocalRouting.TurnDecision(task: report.task, kind: report.kind, reason: "repeated_pytest_output")
+        let standard = try requireValue(select(catalog, decision: escalation, current: first, repeatedTests: true))
+        precondition(standard.0 == .codex && standard.1.isEmpty)
+        precondition(LocalRouting.routeChanged(from: (first.0, first.1), to: standard.0, model: standard.1))
+        let codexArgs = Engine.codex.arguments(model: standard.1, effort: "", mode: "plan", catalog: false, account: true)
+        precondition(!codexArgs.contains("--model") && !codexArgs.contains("resume"))
+
+        let continued = "Продолжай с проверкой граничного значения"
+        let conversation = UUID()
+        let entries = [anchor, "СТАРАЯ РЕПЛИКА", "Проверь независимость ключей", "Проверь границу окна"].map { prompt in
+            HistoryEntry(id: UUID(), timestamp: Date(), engine: first.0.rawValue, model: first.1,
+                         folder: "/tmp", sessionID: id, prompt: prompt, thinking: "ВНУТРЕННИЙ ТЕКСТ",
+                         response: "Проверка выполнена", status: "Done", duration: nil,
+                         routingTask: start.task, conversationID: conversation)
+        }
+        let handoff = ConversationHandoff.prompt(continued, turns: entries, originalTask: report.task?.anchor)
+        precondition(handoff.contains(anchor) && handoff.contains("Проверь независимость ключей") && handoff.contains("Проверь границу окна"))
+        precondition(!handoff.contains("ВНУТРЕННИЙ ТЕКСТ") && !handoff.contains("СТАРАЯ РЕПЛИКА"))
+        precondition(handoff.hasSuffix(continued))
+        precondition(ConversationHandoff.resumeID(id, previousModel: first.1, model: standard.1, share: true) == nil)
+        precondition(ConversationHandoff.resumeID(id, previousModel: first.1, model: first.1, share: false) == nil)
+
+        let failure = LocalRouting.taskDecision("Решение неверное", state: report.task, previous: [anchor])
+        let premium = try requireValue(select(catalog, decision: failure, current: standard))
+        precondition(premium.0 == .gemini && premium.1 == "gemini-4-neon-medium")
+        precondition(select(catalog, decision: failure, current: premium) == nil)
+        let separate = LocalRouting.taskDecision("Ок, новая задача: переведи hello\nИсправь файл",
+                                                 state: failure.task, previous: [anchor])
+        precondition(separate.resetsContext && separate.task?.id != start.task?.id)
+        precondition(separate.kind == .working, "A new multiline task must retain its original line breaks")
+        let restored = LocalRouting.taskDecision("Вернись к первой задаче: проверь границу окна",
+                                                 state: separate.task, previous: [anchor], firstTask: failure.task)
+        precondition(restored.keepsRoute && restored.task?.id == start.task?.id && restored.task?.anchor == anchor)
+        precondition(ConversationHandoff.resumeID(id, previousModel: first.1, model: first.1, share: true) == id)
+        print("PASS multi-turn routing: DeepSeek → Codex account default → Gemini Neon → separate task → restore")
     }
 
     @MainActor
