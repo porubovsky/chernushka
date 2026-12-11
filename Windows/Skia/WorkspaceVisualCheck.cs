@@ -5,6 +5,78 @@ using Avalonia.Threading;
 
 sealed partial class WorkspaceWindow
 {
+    private static void CheckRoutingJourney()
+    {
+        static void Check(bool condition, string step)
+        {
+            if (!condition) throw new InvalidOperationException($"Windows Auto routing journey: {step}");
+        }
+
+        (string Provider, string Model)[] catalog =
+        [
+            ("Antigravity", "gemini-4-carbon-medium"), ("Antigravity", "gemini-4-argon-medium"),
+            ("Antigravity", "gemini-4-hydrogen-medium"), ("Antigravity", "gemini-4-neon-medium"),
+            ("Antigravity", "gemini-3.8-flash-low"), ("DeepSeek", "deepseek-flash"), ("Codex", "")
+        ];
+        var candidates = catalog.Select(entry =>
+        {
+            var provider = Engine.All.Single(engine => engine.Name == entry.Provider);
+            return (new ModelChoice(provider, entry.Model, entry.Model),
+                provider.Codex && entry.Model.Length == 0 ? 1 : ModelQuality(entry.Provider, entry.Model),
+                ReferenceCost(entry.Provider, entry.Model));
+        }).ToArray();
+        var deepSeek = Engine.All.Single(engine => engine.DeepSeek);
+        const string anchor = "Ограничь запросы до пяти в минуту на клиента. Проверь точную границу окна и независимость ключей.";
+        var start = TaskDecision(anchor, null, []);
+        var initial = RankCandidates(candidates, start.Kind, MinimumQuality(start, null), false, false, deepSeek).First();
+        Check(start.Kind == TaskClass.Simple && initial.Option.Provider.DeepSeek && initial.Option.Id == "deepseek-flash",
+            "simple task should start with DeepSeek Flash");
+
+        const string boundary = "tests/test_limit.py::TestLimits::test_window[случай - 1 [x]]";
+        const string independent = "tests/test_limit.py::TestLimits::test_keys[user/2]";
+        const string report = "FAILED " + boundary + " - AssertionError\r\nFAILED " + independent + " - AssertionError\r\n2 failed in 0.1s";
+        const string reversed = "\u001b[31mFAILED\u001b[0m " + independent + " - AssertionError\r\nFAILED " + boundary + " - AssertionError\r\n2 failed in 0.1s";
+        var firstFailure = TaskDecision(report, start.Task, [anchor]);
+        var explanation = TaskDecision("Поясни, почему граница полуоткрытая", firstFailure.Task, [anchor]);
+        var changedParameter = TaskDecision(report.Replace("случай - 1", "случай - 2", StringComparison.Ordinal), explanation.Task, [anchor]);
+        var quota = TaskDecision("429 quota exceeded while test_window failed", explanation.Task, [anchor]);
+        var passed = TaskDecision("2 passed in 0.1s", explanation.Task, [anchor]);
+        Check(firstFailure.KeepsRoute && explanation.KeepsRoute && explanation.Task?.Id == start.Task?.Id,
+            "first test failure and follow-up should keep the active route");
+        Check(changedParameter.KeepsRoute && !changedParameter.Escalates, "a different parameter is a different failure");
+        Check(!quota.Escalates && !TaskDecision(report, passed.Task, [anchor]).Escalates,
+            "a quota error must not escalate and a successful run must break the failure streak");
+
+        var repeated = TaskDecision(reversed, explanation.Task, [anchor]);
+        Check(repeated.Reason == "repeated_test_failure" && repeated.Escalates, "matching pytest reports should escalate");
+        var standard = RankCandidates(candidates, repeated.Kind, MinimumQuality(repeated, initial.Quality),
+            repeated.Escalates, true, initial.Option.Provider).First();
+        Check(standard.Option.Provider.Codex && standard.Option.Id == "" &&
+            CodexModel("gpt-5.4", true, true, ["gpt-5.4"]) == "" &&
+            RouteChanged(initial.Option.Provider.Name, initial.Option.Id, standard.Option.Provider.Name, standard.Option.Id),
+            "Codex account default should win at the next tier and require confirmation");
+        var handoff = HandoffPrompt("Продолжай", [("Старая реплика", "Старый ответ"), ("Граница", "Проверена"),
+            ("Ключи", "Проверены")], repeated.Task?.Anchor);
+        Check(handoff.Contains(anchor) && handoff.Contains("Граница") && handoff.Contains("Ключи") &&
+            !handoff.Contains("Старая реплика") && handoff.EndsWith("Current request:\nПродолжай") &&
+            NativeSession("first-session", false, initial.Option.Id, standard.Option.Id) is null,
+            "switching providers should send only the task and two recent turns, without the prior session ID");
+
+        var failure = TaskDecision("Решение неверное", repeated.Task, [anchor]);
+        var premium = RankCandidates(candidates, failure.Kind, MinimumQuality(failure, standard.Quality),
+            failure.Escalates, false, standard.Option.Provider).First();
+        Check(premium.Option.Id == "gemini-4-neon-medium" && RankCandidates(candidates, failure.Kind,
+            MinimumQuality(failure, premium.Quality), true, false, premium.Option.Provider).Length == 0,
+            "Neon should beat Carbon and escalation should stop at the highest tier");
+        var separate = TaskDecision("Ок, новая задача: переведи hello\r\nИсправь файл", failure.Task, [anchor]);
+        var restored = TaskDecision("Вернись к первой задаче: проверь границу окна", separate.Task, [anchor], failure.Task);
+        Check(separate.ResetsContext && separate.Kind == TaskClass.Working && separate.Task?.Id != start.Task?.Id,
+            "a new multiline task should retain its working classification");
+        Check(restored.KeepsRoute && restored.Task?.Id == start.Task?.Id && restored.Task?.Anchor == anchor &&
+            NativeSession("neon-session", true, premium.Option.Id, premium.Option.Id) == "neon-session",
+            "returning to the first task should restore its ID, anchor and compatible session");
+    }
+
     internal async Task CaptureVisualCheck(string directory)
     {
         if (!PrefersEconomy("Привет, как дела?", false) || PrefersEconomy("Исправь ошибку запуска", false))
@@ -109,6 +181,8 @@ sealed partial class WorkspaceWindow
             !restoredTask.KeepsRoute || restoredTask.Reason != "return_to_task" || restoredTask.Task?.Id != puzzle.Task?.Id ||
             TaskDecision("Вернись к первой задаче", null, []).Reason != "task_not_found")
             throw new InvalidOperationException("DeepSeek's repeated test, task boundary, or restore case did not pass.");
+
+        CheckRoutingJourney();
 
         var conversation = Guid.NewGuid();
         var firstSegment = new SavedSession("claude-segment", "DeepSeek", directory, "One conversation", conversation);

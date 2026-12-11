@@ -207,7 +207,20 @@ sealed partial class WorkspaceWindow
     private static string RoutingWords(string text)
     {
         var words = Words(text);
-        return string.Join(' ', words.Length > 0 && words[0] is "ок" or "окей" or "хорошо" or "okay" or "ok" ? words[1..] : words);
+        return string.Join(' ', words.Length > 0 && IsRoutingAcknowledgement(words[0]) ? words[1..] : words);
+    }
+
+    private static bool IsRoutingAcknowledgement(string word) => word is "ок" or "окей" or "хорошо" or "okay" or "ok";
+
+    private static string TaskContent(string text, string boundary)
+    {
+        var tokens = Regex.Matches(text, @"[\p{L}\p{N}]+");
+        int prefixLength = boundary.Split(' ').Length +
+            (IsRoutingAcknowledgement(tokens[0].Value.ToLowerInvariant()) ? 1 : 0);
+        var lastPrefixWord = tokens[prefixLength - 1];
+        int start = lastPrefixWord.Index + lastPrefixWord.Length;
+        while (start < text.Length && (char.IsWhiteSpace(text[start]) || ":,.–—-".Contains(text[start]))) start++;
+        return text[start..];
     }
 
     internal static bool ReturnsToFirstTask(string text)
@@ -223,6 +236,11 @@ sealed partial class WorkspaceWindow
         var lower = text.ToLowerInvariant();
         if (Regex.IsMatch(lower, @"\b(401|403|429|unauthorized|quota|timeout|rate limit|invalid api key)\b|неверный ключ|таймаут|квота") ||
             !Regex.IsMatch(lower, "упал|провал|failed|failure|assertionerror")) return null;
+        var output = Regex.Replace(text, @"\x1B\[[0-9;]*m", "");
+        var nodes = Regex.Matches(output, @"^FAILED[ \t]+([^\[\r\n]+?::[^\[\s]+?(?:\[[^\r\n]*?\])?)(?:[ \t]+-[ \t]+|\r?$)",
+                RegexOptions.Multiline | RegexOptions.CultureInvariant)
+            .Select(match => match.Groups[1].Value).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        if (nodes.Length > 0) return "pytest:" + JsonSerializer.Serialize(nodes);
         var names = Regex.Matches(lower, @"\btest_[a-z0-9_]+\b(?!\.py)").Select(match => match.Value)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         return names.Length == 0 ? null : string.Join(',', names);
@@ -267,7 +285,7 @@ sealed partial class WorkspaceWindow
                 (task.Active && reason != "task_closed"), TestFailure = pendingFailure }, kind, reason);
         }
 
-        var content = boundary is null ? text : normalized[boundary.Length..].Trim();
+        var content = boundary is null ? text : TaskContent(text, boundary);
         var classification = boundary is null ? ClassifyTurn(content, previous) : ClassifyTask(content);
         var fresh = boundary is null && inherited is null ? "initial_task" : "new_task";
         bool greeting = IsGreeting(content);
@@ -327,13 +345,28 @@ sealed partial class WorkspaceWindow
         };
     }
 
+    private static (ModelChoice Option, int Quality, double? Price)[] RankCandidates(
+        IEnumerable<(ModelChoice Option, int? Quality, double? Price)> candidates, TaskClass kind, int minimumQuality,
+        bool escalating, bool repeatedTests, Engine current)
+    {
+        return candidates.Where(candidate => candidate.Quality >= minimumQuality &&
+                (kind != TaskClass.Complex || candidate.Quality > 0))
+            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
+            .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
+            .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
+            .ThenBy(candidate => candidate.Option.Provider == current ? 0 : 1)
+            .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
+            .Select(candidate => (candidate.Option, candidate.Quality!.Value, candidate.Price))
+            .ToArray();
+    }
+
     private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality, bool escalating, bool repeatedTests)
     {
         var excluded = new Dictionary<string, int>();
         void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
 
         var rejected = new List<object>();
-        var choices = AvailableModels().Select(option => option.Provider.Gemini
+        var candidates = AvailableModels().Select(option => option.Provider.Gemini
                 ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
             .Select(option =>
             {
@@ -353,20 +386,13 @@ sealed partial class WorkspaceWindow
                     rejected.Add(new { provider = option.Provider.Name, model = RoutingLog.Model(option.Id),
                         reason = quality < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex", referenceUSD = price });
                 return (Option: option, Quality: quality, Price: price);
-            })
-            .Where(candidate => candidate.Quality >= minimumQuality &&
-                (kind != TaskClass.Complex || candidate.Quality > 0))
-            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
-            .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
-            .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
-            .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
-            .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
-            .ToArray();
+            });
+        var choices = RankCandidates(candidates, kind, minimumQuality, escalating, repeatedTests, Engine);
         var ranked = choices.Select(candidate => new
         {
             provider = candidate.Option.Provider.Name, model = RoutingLog.Model(candidate.Option.Id),
             quality = candidate.Quality switch { 0 => "economical", 1 => "standard", _ => "premium" },
-            tier = RouteTier(kind, candidate.Quality!.Value, escalating), referenceUSD = candidate.Price
+            tier = RouteTier(kind, candidate.Quality, escalating), referenceUSD = candidate.Price
         });
         RoutingLog.Write(routingId, "ranking", new { ranked, excluded, rejected,
             unavailableProviders = Engine.All.Where(provider => Credential(provider) is null).Select(provider => provider.Name),
