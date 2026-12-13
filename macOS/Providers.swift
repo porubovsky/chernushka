@@ -580,10 +580,16 @@ enum Engine: String, CaseIterable {
         case .codex:
             let reasoning = effort.isEmpty ? [] : ["-c", "model_reasoning_effort=\"\(effort)\""]
             let sandbox = mode == "plan" ? "read-only" : "workspace-write"
-            return Self.codexHostOptions + ["exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox,
+            var args = Self.codexHostOptions
+            args += ["exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox,
                     "-c", #"model_provider="openai""#,
                     "-c", #"shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]"#]
-                + folders + selection + reasoning + approval.options + (sessionID.map { ["resume", $0, "-"] } ?? ["-"])
+            args += folders
+            args += selection
+            args += reasoning
+            args += approval.options
+            args += sessionID.map { ["resume", $0, "-"] } ?? ["-"]
+            return args
         case .claude, .router, .deepseek, .compatible:
             let sandbox = #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}"#
             var allow = mode == "accept-edits" ? ["Edit(./**)"] : []

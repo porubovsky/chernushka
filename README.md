@@ -27,8 +27,8 @@
 | Antigravity | Gemini из Google AI Studio | Аккаунт CLI |
 | Codex | OpenAI | ChatGPT на macOS, аккаунт CLI на Windows |
 | Claude Code | Anthropic | Аккаунт CLI |
-| [Gateway · Preview 4](Gateway/README.md) | Gemini и DeepSeek через Apps Script | Файлы проекта, тесты и сборка с подтверждением команд |
-| DeepSeek · Preview 4 | Прямое подключение без CLI | Требуется API-ключ |
+| [Gateway](Gateway/README.md) | Gemini и DeepSeek через Apps Script | Файлы проекта, тесты и сборка с подтверждением команд |
+| DeepSeek | Прямое подключение без CLI | Требуется API-ключ |
 | OpenRouter через Claude Code | OpenRouter | Требуется API-ключ |
 
 Для «Аккаунта CLI» кнопка «Как войти…» покажет команду входа. В режиме «ChatGPT» на macOS Chernushka использует текущую сессию Codex CLI. Если сессии ещё нет, кнопка «Войти через ChatGPT…» откроет вход в браузере.
@@ -82,11 +82,11 @@ Compress-Archive -Path 'artifacts/windows-x64/*' -DestinationPath 'artifacts/Che
 
 GitHub Actions собирает оба архива при обновлении [ветки `main`](https://github.com/porubovsky/chernushka/actions/workflows/windows-preview.yml?query=branch%3Amain).
 
-**Стабильный релиз.** Поставьте тег на нужный коммит в `main` и отправьте его на GitHub. Пример для версии 3.5.3:
+**Стабильный релиз.** Поставьте тег на нужный коммит в `main` и отправьте его на GitHub. Пример для версии 4.0.0:
 
 ```bash
-git tag -a v3.5.3 -m "Chernushka 3.5.3"
-git push origin v3.5.3
+git tag -a v4.0.0 -m "Chernushka 4.0.0"
+git push origin v4.0.0
 ```
 
 GitHub Actions подставит версию из тега в обе сборки и опубликует стабильный релиз с ZIP, DMG и `SHA256SUMS.txt` после успешных проверок.

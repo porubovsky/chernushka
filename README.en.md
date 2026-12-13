@@ -27,7 +27,7 @@
 | Antigravity | Gemini key from Google AI Studio | CLI account |
 | Codex | OpenAI | ChatGPT on macOS, CLI account on Windows |
 | Claude Code | Anthropic | CLI account |
-| DeepSeek · Preview 4 | Direct API without CLI | API key required |
+| DeepSeek | Direct API without CLI | API key required |
 | OpenRouter through Claude Code | OpenRouter | API key required |
 
 For a CLI account, **How to sign in…** shows the sign-in command. With **ChatGPT** on macOS, Chernushka uses your current Codex CLI session. If you need to sign in, **Sign in with ChatGPT…** opens the sign-in page in your browser.
@@ -81,11 +81,11 @@ Compress-Archive -Path 'artifacts/windows-x64/*' -DestinationPath 'artifacts/Che
 
 GitHub Actions builds both archives on updates to [the `main` branch](https://github.com/porubovsky/chernushka/actions/workflows/windows-preview.yml?query=branch%3Amain).
 
-**Stable release.** Tag the intended commit on `main` and push the tag to GitHub. For example, for version 3.5.3:
+**Stable release.** Tag the intended commit on `main` and push the tag to GitHub. For example, for version 4.0.0:
 
 ```bash
-git tag -a v3.5.3 -m "Chernushka 3.5.3"
-git push origin v3.5.3
+git tag -a v4.0.0 -m "Chernushka 4.0.0"
+git push origin v4.0.0
 ```
 
 GitHub Actions stamps both builds with the tag version and publishes a stable release with the ZIP, DMG, and `SHA256SUMS.txt` after verification passes.

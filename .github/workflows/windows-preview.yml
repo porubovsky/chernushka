@@ -143,12 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test agent runner
-        run: |
-          swiftc -swift-version 5 -enable-bare-slash-regex -parse-as-library \
-            macOS/Providers.swift macOS/AgentRunner.swift macOS/AgentResponseView.swift \
-            macOS/HistoryStore.swift macOS/CodexConnection.swift macOS/ImageGeneration.swift \
-            macOS/tests/RunnerChecks.swift -o runner-checks
-          ./runner-checks
+        run: bash macOS/tests/run.sh
       - name: Build universal macOS DMG
         run: bash macOS/package.sh
       - name: Verify the packaged macOS app

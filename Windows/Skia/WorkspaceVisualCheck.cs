@@ -351,6 +351,7 @@ sealed partial class WorkspaceWindow
         await Capture("ide-dark-green", "dark", "green", "settings", 850);
         await Capture("ide-light-orange", "light", "orange", "", 850);
         await Capture("ide-light-gray", "light", "gray", "", 850);
+        await Capture("ide-light-blue-wide", "light", "blue", "projects", 1280);
         await Capture("ide-dark-indigo", "dark", "indigo", "", 850);
 
         static void MustRejectImage(byte[] bytes, string extension)
