@@ -27,6 +27,7 @@
 | Antigravity | Gemini key from Google AI Studio | CLI account |
 | Codex | OpenAI | ChatGPT on macOS, CLI account on Windows |
 | Claude Code | Anthropic | CLI account |
+| DeepSeek · Preview 4 | Direct API without CLI | API key required |
 | OpenRouter through Claude Code | OpenRouter | API key required |
 
 For a CLI account, **How to sign in…** shows the sign-in command. With **ChatGPT** on macOS, Chernushka uses your current Codex CLI session. If you need to sign in, **Sign in with ChatGPT…** opens the sign-in page in your browser.

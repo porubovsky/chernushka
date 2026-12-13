@@ -7,6 +7,11 @@ using static L10n;
 sealed partial class WorkspaceWindow
 {
     private bool stopRequested;
+    private string[] gatewayModels = [];
+    private int catalogRevision;
+    private bool gatewayFiles;
+    private bool gatewayRetry=true;
+    private string gatewayModel="gemini-3.8-flash";
 
     private bool UsesCliAccount(Engine engine) => engine.SupportsAccount &&
         (settings.AccountModes?.GetValueOrDefault(engine.Name, settings.UseCliAccount) ?? settings.UseCliAccount);
@@ -34,7 +39,59 @@ sealed partial class WorkspaceWindow
         key.HorizontalAlignment = HorizontalAlignment.Stretch;
         panel.Children.AddRange([Heading(Engine.Name), account, key, save, help,
             Action(T("Готово", "Done"), () => dialog.Close())]);
+        if (Engine.Compatible)
+        {
+            var address = new TextBox { Text = apiBase, PlaceholderText = "https://api.example.com/v1" };
+            var id = new TextBox { Text = ModelId, PlaceholderText = T("ID модели", "Model ID") };
+            address.TextChanged += (_, _) => {
+                if (apiBase == address.Text) return;
+                apiBase = address.Text ?? "";
+                key.Text = "";
+                keys.Remove(Engine);
+            };
+            id.TextChanged += (_, _) => model.Text = id.Text;
+            panel.Children.Insert(1, address);
+            panel.Children.Insert(2, id);
+            var menu = new TextBlock();
+            var files = new CheckBox { Content=T("Gateway · файлы и команды с подтверждением", "Gateway · files and reviewed commands"), IsChecked=gatewayFiles };
+            address.TextChanged += (_,_)=>{ files.IsChecked=false; if(IsGateway(apiBase) && string.IsNullOrEmpty(id.Text)) id.Text=gatewayModel; };
+            var retry = new CheckBox { Content=T("Резерв для Antigravity API", "Antigravity API fallback"), IsChecked=gatewayRetry };
+            files.IsCheckedChanged += (_,_)=>gatewayFiles=files.IsChecked==true;
+            retry.IsCheckedChanged += (_,_)=>gatewayRetry=retry.IsChecked==true;
+
+            id.TextChanged += (_,_)=>{ if(IsGateway(apiBase) && id.Text?.StartsWith("gemini-")==true) gatewayModel=id.Text; };
+
+            async void Refresh(object? sender,TextChangedEventArgs? evt) {
+                int stamp=++catalogRevision;
+                gatewayModels=[]; menu.Text="";
+                if(!IsGateway(apiBase)||key.Text is not {Length:>=32} secret) return;
+                try {
+                    await Task.Delay(750);
+                    if(stamp!=catalogRevision) return;
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                    var data=await SendChat(apiBase,secret,new {action="models"},timeout.Token);
+                    if(stamp!=catalogRevision) return;
+                    gatewayModels=data.GetProperty("models").EnumerateArray().Select(x=>x.GetString()).OfType<string>().Where(x=>x.Length>0).Distinct().Order().ToArray();
+                    menu.Text=T("В общем списке моделей: ", "In model picker: ")+gatewayModels.Length;
+                    if(!gatewayModels.Contains(gatewayModel) && gatewayModels.Length>0) {
+                        gatewayModel=gatewayModels.FirstOrDefault(x=>GatewayQuality(x)==0) ?? gatewayModels[0];
+                        if(Engine.Compatible) id.Text=gatewayModel;
+                        Save();
+                    }
+                } catch { if(stamp==catalogRevision) help.Text=T("Проверьте секрет и обновите Code.gs для каталога.", "Check secret and update Code.gs for catalog."); }
+            }
+            key.TextChanged+=Refresh;
+            dialog.Closed+=(_,_)=>{key.TextChanged-=Refresh; Save();};
+            Refresh(null,null);
+            panel.Children.Insert(3,menu);
+            panel.Children.Insert(4,files);
+            panel.Children.Insert(5,retry);
+        }
         Update();
+        if (Engine.Compatible) {
+            save.IsVisible = false;
+            help.Text = T("Chat Completions · каждый запрос отдельно. Для Apps Script укажите URL /exec и секрет шлюза вместо ключа API.", "Chat Completions · independent requests. For Apps Script enter the /exec URL and gateway secret instead of an API key.");
+        }
         dialog.Content = panel;
         try { await dialog.ShowDialog(this); }
         finally

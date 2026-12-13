@@ -5,6 +5,182 @@ using Avalonia.Threading;
 
 sealed partial class WorkspaceWindow
 {
+    private static async Task CheckNativeTools()
+    {
+        var root = Directory.CreateTempSubdirectory("cher-native-").FullName;
+        try {
+            int reviews = 0;
+            var tools = new DeepSeekTools(root, true, _ => { reviews++; return Task.FromResult(true); });
+            var plan = new DeepSeekTools(root, false, _ => throw new Exception("plan requested an edit"));
+            var a = Path.Combine(root, "alpha.txt");
+            var b = Path.Combine(root, "beta.txt");
+            File.WriteAllText(a,"before");
+            static Task<string> Call(DeepSeekTools session, string name, string path, string old = "", string next = "") =>
+                session.Perform(name, System.Text.Json.JsonSerializer.SerializeToElement(new { path, old_text = old, new_text = next }), CancellationToken.None);
+            foreach (var path in new[] {"../other", "/etc/passwd", ".env", ".git/config", "C:/file", "file:stream"}) {
+                try { await Call(tools,"read_file",path); throw new Exception("path accepted"); } catch (IOException) {}
+            }
+            if (plan.Schema().Any(t => t.GetProperty("name").GetString() is "edit_file" or "run_tests" or "run_command")) throw new Exception("plan tools");
+            try { await Call(plan,"edit_file","beta.txt","","beta"); throw new Exception("plan edit"); } catch (IOException) {}
+            await Call(tools,"read_file","alpha.txt");
+            await Call(tools,"edit_file","alpha.txt","before","after");
+            await Call(tools,"edit_file","beta.txt","","beta");
+            if (reviews != 0 || File.Exists(b)) throw new Exception("premature write");
+            await tools.Flush(CancellationToken.None);
+            if (reviews != 1 || File.ReadAllText(a)!="after" || File.ReadAllText(b)!="beta") throw new Exception("batch");
+            await Call(tools,"edit_file","alpha.txt","after","agent");
+            File.WriteAllText(a,"external");
+            try { await tools.Flush(CancellationToken.None); throw new Exception("missed conflict"); } catch (IOException) {}
+            if (File.ReadAllText(a)!="external") throw new Exception("lost edit");
+            var denied = new DeepSeekTools(root,true,_ => Task.FromResult(false));
+            await Call(denied,"edit_file","no.txt","","x");
+            try { await denied.Flush(CancellationToken.None); throw new Exception("ignored refusal"); } catch (OperationCanceledException) {}
+            if (File.Exists(Path.Combine(root,"no.txt"))) throw new Exception("denied write");
+            var prefix = new string('ю',30000);
+            var big = Path.Combine(root,"large.txt");
+            File.WriteAllText(big,prefix+"tail");
+            var first = await Call(tools,"read_file","large.txt");
+            var last = await tools.Perform("read_file",System.Text.Json.JsonSerializer.SerializeToElement(new { path="large.txt", offset=49152 }),CancellationToken.None);
+            if (!first.EndsWith("[next_offset=24576]") || !last.EndsWith("tail")) throw new Exception("UTF-8 paging");
+            var writer = new DeepSeekTools(root,true,_ => Task.FromResult(true));
+            await Call(writer,"read_file","large.txt");
+            await Call(writer,"edit_file","large.txt","tail","done");
+            await writer.Flush(CancellationToken.None);
+            if (File.ReadAllText(big)!=prefix+"done") throw new Exception("large edit");
+            var command = System.Text.Json.JsonSerializer.SerializeToElement(new { program="git", arguments=new[]{"--version"} });
+            try { await plan.Perform("run_command",command,CancellationToken.None); throw new Exception("plan command"); } catch (IOException) {}
+            try { await denied.Perform("run_command",command,CancellationToken.None); throw new Exception("ignored refusal"); } catch (OperationCanceledException) {}
+        } finally { Directory.Delete(root,true); }
+    }
+
+    private static void CheckRoutingJourney()
+    {
+        CheckNativeTools().GetAwaiter().GetResult();
+        static void Check(bool condition, string step)
+        {
+            if (!condition) throw new InvalidOperationException($"Windows Auto routing journey: {step}");
+        }
+
+        (string Provider, string Model)[] catalog =
+        [
+            ("Antigravity", "gemini-4-carbon-medium"), ("Antigravity", "gemini-4-argon-medium"),
+            ("Antigravity", "gemini-4-hydrogen-medium"), ("Antigravity", "gemini-4-neon-medium"),
+            ("Antigravity", "gemini-3.8-flash-low"), ("DeepSeek", "deepseek-flash"), ("Codex", "")
+        ];
+        var candidates = catalog.Select(entry =>
+        {
+            var provider = Engine.All.Single(engine => engine.Name == entry.Provider);
+            return (new ModelChoice(provider, entry.Model, entry.Model),
+                provider.Codex && entry.Model.Length == 0 ? 1 : ModelQuality(entry.Provider, entry.Model),
+                ReferenceCost(entry.Provider, entry.Model));
+        }).ToArray();
+        var deepSeek = Engine.All.Single(engine => engine.DeepSeek);
+        Check(!AllowedInAuto("DeepSeek", "deepseek-v4-pro") &&
+              !AllowedInAuto("OpenRouter", "deepseek/deepseek-v4-pro") &&
+              AllowedInAuto("DeepSeek", "deepseek-flash") && !AllowedInAuto("Antigravity", "gemini-pro") && AllowedInAuto("Antigravity", "gemini-4-hydrogen"), "manual Pro only");
+        string[] families = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"];
+        foreach (var (kind, id) in new[] { TaskClass.Simple, TaskClass.Working, TaskClass.Complex }.Zip(families))
+        {
+            var best = families.MinBy(model => AccountTier(kind, SubscriptionQuality(model)!.Value, false));
+            Check(best == id && CodexModel(id, true, true, families) == id, "subscription " + id);
+        }
+        Check(SubscriptionQuality("other-sol") == null && CodexModel(families[2], true, true, []) == "", "absent model");
+        const string region="User location is not supported for the API use.";
+        Check(QuotaBeforeTools(new(3,"",region),true),"Gateway regional error");
+        Check(!QuotaBeforeTools(new(3,"{\"step_update\":{}}",region),true),"No Gateway retry after tool");
+        Check(IsGateway("https://script.google.com/macros/s/test-123/exec") && !IsGateway("https://script.google.com.bad.example/macros/s/test/exec"),"Gateway origin");
+        Check(!AllowedInAuto("Antigravity","gemini-3.1-pro-high"),"Gemini Pro manual only");
+        Check(GatewayQuality("gemini-3.8-flash-lite")==null && GatewayQuality("gemini-3.8-flash-low")==0 &&
+            GatewayQuality("gemini-4-hydrogen")==1 && GatewayQuality("gemini-4-neon-medium")==2 &&
+            GatewayQuality("gemini-3.8-pro")==null && GatewayQuality("gemini-3.8-flash-tts")==null,"gateway tiers");
+        foreach (var writable in new[] { false, true })
+        {
+            var projectTools = new DeepSeekTools(Path.GetTempPath(), writable, _ => Task.FromResult(false));
+            var names = projectTools.GatewaySchema().Select(item => item.GetProperty("name").GetString()).ToHashSet();
+            Check(names.SetEquals(writable ? new[] {"list_files","read_file","edit_file","git_status","run_tests","run_command"}
+                : new[] {"list_files","read_file"}), "Gateway permissions");
+        }
+        var quotaError = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"usage_limit_reached\"}}";
+        Check(QuotaBeforeTools(new(1, quotaError, "")), "subscription quota");
+        Check(!QuotaBeforeTools(new(1, "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}\n" + quotaError, "")), "quota after tool");
+        Check(!QuotaBeforeTools(new(1, "", "HTTP 401")), "auth error must not retry");
+        using var intents = System.Text.Json.JsonDocument.Parse(File.ReadAllText("tests/routing-intent.json"));
+        foreach (var item in intents.RootElement.EnumerateArray())
+        {
+            var text = item.GetProperty("text").GetString()!;
+            Check(DirectText(text) == item.GetProperty("direct").GetBoolean() &&
+                PrefersGemini(text) == item.GetProperty("visual").GetBoolean(), text);
+        }
+        Check(Agent.ApprovalOptions("automatic").Last().Contains("auto_review") &&
+            Agent.ApprovalOptions("manual").Last().Contains("user") &&
+            Agent.ApprovalOptions("never")[1].Contains("never"), "Codex approval options");
+        foreach (var (id, tier) in new[] { ("gemini-3.8-flash-low",0), ("gemini-4-hydrogen-medium",1), ("gemini-4-neon-medium",2) })
+            Check(ModelQuality("Antigravity", id) == tier, id);
+        using var journey = System.Text.Json.JsonDocument.Parse(File.ReadAllText("tests/routing-journey.json"));
+        RoutingTask? state = null, first = null;
+        int step = 0;
+        foreach (var item in journey.RootElement.EnumerateArray())
+        {
+            var decision = TaskDecision(item.GetProperty("prompt").GetString()!, state, [], first);
+            Check(decision.Reason == item.GetProperty("reason").GetString() &&
+                decision.Kind.ToString().ToLowerInvariant() == item.GetProperty("kind").GetString(),
+                $"step {++step}: {decision.Reason}, {decision.Kind}");
+            if (decision.ResetsContext) Check(decision.Task?.Id != state?.Id, "new task ID");
+            if (decision.Reason == "return_to_task") Check(decision.Task?.Id == first?.Id, "first task ID");
+            state = decision.Task;
+            if (first is null || first.Id == state?.Id) first = state;
+        }
+        const string anchor = "Ограничь запросы до пяти в минуту на клиента. Проверь точную границу окна и независимость ключей.";
+        var start = TaskDecision(anchor, null, []);
+        var initial = RankCandidates(candidates, start.Kind, MinimumQuality(start, null), false, false, deepSeek).First();
+        Check(start.Kind == TaskClass.Simple && initial.Option.Provider.DeepSeek && initial.Option.Id == "deepseek-flash",
+            "simple task should start with DeepSeek Flash");
+
+        const string boundary = "tests/test_limit.py::TestLimits::test_window[случай - 1 [x]]";
+        const string independent = "tests/test_limit.py::TestLimits::test_keys[user/2]";
+        const string report = "FAILED " + boundary + " - AssertionError\r\nFAILED " + independent + " - AssertionError\r\n2 failed in 0.1s";
+        const string reversed = "\u001b[31mFAILED\u001b[0m " + independent + " - AssertionError\r\nFAILED " + boundary + " - AssertionError\r\n2 failed in 0.1s";
+        var firstFailure = TaskDecision(report, start.Task, [anchor]);
+        var explanation = TaskDecision("Поясни, почему граница полуоткрытая", firstFailure.Task, [anchor]);
+        var changedParameter = TaskDecision(report.Replace("случай - 1", "случай - 2", StringComparison.Ordinal), explanation.Task, [anchor]);
+        var quota = TaskDecision("429 quota exceeded while test_window failed", explanation.Task, [anchor]);
+        var passed = TaskDecision("2 passed in 0.1s", explanation.Task, [anchor]);
+        Check(firstFailure.KeepsRoute && explanation.KeepsRoute && explanation.Task?.Id == start.Task?.Id,
+            "first test failure and follow-up should keep the active route");
+        Check(changedParameter.KeepsRoute && !changedParameter.Escalates, "a different parameter is a different failure");
+        Check(!quota.Escalates && !TaskDecision(report, passed.Task, [anchor]).Escalates,
+            "a quota error must not escalate and a successful run must break the failure streak");
+
+        var repeated = TaskDecision(reversed, explanation.Task, [anchor]);
+        Check(repeated.Reason == "repeated_test_failure" && repeated.Escalates, "matching pytest reports should escalate");
+        var standard = RankCandidates(candidates, repeated.Kind, MinimumQuality(repeated, initial.Quality),
+            repeated.Escalates, true, initial.Option.Provider).First();
+        Check(standard.Option.Provider.Codex && standard.Option.Id == "" &&
+            CodexModel("gpt-5.4", true, true, ["gpt-5.4"]) == "" &&
+            RouteChanged(initial.Option.Provider.Name, initial.Option.Id, standard.Option.Provider.Name, standard.Option.Id),
+            "Codex account default should win at the next tier and require confirmation");
+        var handoff = HandoffPrompt("Продолжай", [("Старая реплика", "Старый ответ"), ("Граница", "Проверена"),
+            ("Ключи", "Проверены")], repeated.Task?.Anchor);
+        Check(handoff.Contains(anchor) && handoff.Contains("Граница") && handoff.Contains("Ключи") &&
+            !handoff.Contains("Старая реплика") && handoff.EndsWith("Current request:\nПродолжай") &&
+            NativeSession("first-session", false, initial.Option.Id, standard.Option.Id) is null,
+            "switching providers should send only the task and two recent turns, without the prior session ID");
+
+        var failure = TaskDecision("Решение неверное", repeated.Task, [anchor]);
+        var premium = RankCandidates(candidates, failure.Kind, MinimumQuality(failure, standard.Quality),
+            failure.Escalates, false, standard.Option.Provider).First();
+        Check(premium.Option.Id == "gemini-4-neon-medium" && RankCandidates(candidates, failure.Kind,
+            MinimumQuality(failure, premium.Quality), true, false, premium.Option.Provider).Length == 0,
+            "Neon should beat Carbon and escalation should stop at the highest tier");
+        var separate = TaskDecision("Ок, новая задача: переведи hello\r\nИсправь файл", failure.Task, [anchor]);
+        var restored = TaskDecision("Вернись к первой задаче: проверь границу окна", separate.Task, [anchor], failure.Task);
+        Check(separate.ResetsContext && separate.Kind == TaskClass.Working && separate.Task?.Id != start.Task?.Id,
+            "a new multiline task should retain its working classification");
+        Check(restored.KeepsRoute && restored.Task?.Id == start.Task?.Id && restored.Task?.Anchor == anchor &&
+            NativeSession("neon-session", true, premium.Option.Id, premium.Option.Id) == "neon-session",
+            "returning to the first task should restore its ID, anchor and compatible session");
+    }
+
     internal async Task CaptureVisualCheck(string directory)
     {
         if (!PrefersEconomy("Привет, как дела?", false) || PrefersEconomy("Исправь ошибку запуска", false))
@@ -110,6 +286,8 @@ sealed partial class WorkspaceWindow
             TaskDecision("Вернись к первой задаче", null, []).Reason != "task_not_found")
             throw new InvalidOperationException("DeepSeek's repeated test, task boundary, or restore case did not pass.");
 
+        CheckRoutingJourney();
+
         var conversation = Guid.NewGuid();
         var firstSegment = new SavedSession("claude-segment", "DeepSeek", directory, "One conversation", conversation);
         var latestSegment = new SavedSession("codex-segment", "Codex", directory, "One conversation", conversation);
@@ -169,12 +347,11 @@ sealed partial class WorkspaceWindow
         Height = 722;
         directory = Path.GetFullPath(directory);
         Directory.CreateDirectory(directory);
-        await Capture("classic-light", "light", "blue", false, "settings", 900);
-        await Capture("ide-dark-blue", "dark", "blue", true, "projects", 900);
-        await Capture("ide-dark-green", "dark", "green", true, "settings", 850);
-        await Capture("ide-light-orange", "light", "orange", true, "", 850);
-        await Capture("ide-light-gray", "light", "gray", true, "", 850);
-        await Capture("ide-dark-indigo", "dark", "indigo", true, "", 850);
+        await Capture("ide-dark-blue", "dark", "blue", "projects", 900);
+        await Capture("ide-dark-green", "dark", "green", "settings", 850);
+        await Capture("ide-light-orange", "light", "orange", "", 850);
+        await Capture("ide-light-gray", "light", "gray", "", 850);
+        await Capture("ide-dark-indigo", "dark", "indigo", "", 850);
 
         static void MustRejectImage(byte[] bytes, string extension)
         {
@@ -183,12 +360,10 @@ sealed partial class WorkspaceWindow
             throw new InvalidOperationException("Invalid or mislabeled image was accepted.");
         }
 
-        async Task Capture(string name, string theme, string accent, bool chatView, string panel, int width)
+        async Task Capture(string name, string theme, string accent, string panel, int width)
         {
             settings = settings with { Theme = theme, Accent = accent };
             Width = width;
-            ide = chatView;
-            updateViewControls?.Invoke(ide);
             sidebarPage = panel;
             send.IsVisible = name != "ide-dark-green";
             stop.IsVisible = !send.IsVisible;

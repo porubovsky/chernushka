@@ -54,7 +54,7 @@ enum ConversationHandoff {
 @MainActor
 final class HistoryStore: ObservableObject {
     static let shared = HistoryStore(fileURL: FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/PoruBot/history.json"))
+        .appendingPathComponent("Library/Application Support/Chernushka Preview/history.json"))
 
     @Published private(set) var entries: [HistoryEntry] = []
     @Published private(set) var error: String?
@@ -114,7 +114,7 @@ enum RoutingLog {
     private static let filename = "routing.jsonl"
     #endif
     static let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/PoruBot").appendingPathComponent(filename)
+        .appendingPathComponent("Library/Application Support/Chernushka Preview").appendingPathComponent(filename)
     private static let limit: UInt64 = 2 * 1024 * 1024
     private static let lock = NSLock()
 

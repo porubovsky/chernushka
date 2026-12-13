@@ -15,13 +15,17 @@ record Engine(string Name, string Binary, string Key, string Installer, string[]
         new("Codex", "codex", "CODEX_API_KEY", "https://chatgpt.com/codex/install.ps1", ["gpt-5.4-mini", "gpt-5.4"]),
         new("DeepSeek", "claude", "DEEPSEEK_API_KEY", "https://claude.ai/install.cmd", ["deepseek-flash", "deepseek-v4-pro"]),
         new("OpenRouter", "claude", "OPENROUTER_API_KEY", "https://claude.ai/install.cmd",
-            ["~anthropic/claude-sonnet-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest"])
+            ["~anthropic/claude-sonnet-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest"]),
+#if WORKSPACE_PREVIEW
+        new("OpenAI Compatible", "", "CHERNUSHKA_CUSTOM_KEY", "", []),
+#endif
     ];
     public bool Gemini => Binary == "agy";
     public bool Codex => Binary == "codex";
     public string AccountCommand => Gemini ? "agy" : Codex ? "codex login" : "claude auth login";
     public bool DeepSeek => Name == "DeepSeek";
-    public bool SupportsAccount => !Router && !DeepSeek;
+    public bool Compatible => Name == "OpenAI Compatible";
+    public bool SupportsAccount => !Compatible && !Router && !DeepSeek;
     public bool Router => Name == "OpenRouter";
     public override string ToString() => Name;
 
@@ -69,10 +73,10 @@ record RoutingTask(Guid Id, int Kind, string Anchor, bool Active, string? TestFa
 record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null);
 
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
-    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = false, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null)
+    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = true, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null, bool AutomaticQuotaRetry = true, string CodexApproval = "automatic", bool PreferGemini = false, bool DirectShortText = false, string? GatewayUrl=null, string? GatewayModel=null, bool GatewayRetry=true)
 {
     private static readonly string DirectoryPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PoruBot Agent");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Chernushka 4 Preview");
     private static string Config => Path.Combine(DirectoryPath, "settings.json");
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     public static Settings Read()
@@ -113,6 +117,10 @@ record ProcessOutput(int Code, string Stdout, string Stderr);
 
 static class Agent
 {
+    internal static string[] ApprovalOptions(string mode) =>
+        ["-c", mode == "never" ? "approval_policy=\"never\"" : "approval_policy=\"on-request\"",
+         "-c", mode is "manual" or "never" ? "approvals_reviewer=\"user\"" : "approvals_reviewer=\"auto_review\""];
+
     private static readonly string[] RemovedEnvironment =
     [
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
@@ -123,6 +131,7 @@ static class Agent
 
     public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null)
     {
+        if (r.Engine.Compatible) throw new InvalidOperationException("Chat Completions only");
         string executable = r.Engine.Find() ?? await Install(r.Engine, status, token);
         var environment = new Dictionary<string, string>();
         if (!r.Account) environment[r.Engine.Key] = r.Key;
@@ -176,6 +185,7 @@ static class Agent
             args.AddRange(["exec", "--json", "--skip-git-repo-check", "--sandbox",
                 r.Plan ? "read-only" : "workspace-write", "-c", """model_provider="openai" """.TrimEnd(),
                 "-c", """shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]"""]);
+            args.AddRange(ApprovalOptions(r.Access.CodexApproval));
         }
         else
         {

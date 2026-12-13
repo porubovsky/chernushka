@@ -15,6 +15,8 @@ if [[ -n "${PORUBOT_RELEASE_VERSION:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $PORUBOT_RELEASE_VERSION" "$app/Contents/Info.plist"
 fi
 cp "$here/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp "$here"/../Artwork/Fonts/PTSerif-* "$app/Contents/Resources/"
+cp "$here/../Shared/deepseek-tools.json" "$app/Contents/Resources/"
 architecture="${PORUBOT_ARCH:-$(uname -m)}"
 case "$architecture" in
   arm64|x86_64) ;;
@@ -24,7 +26,7 @@ target="$architecture-apple-macos13.0"
 swift_flags=(-swift-version 5)
 if [[ "${PORUBOT_PRIVATE_ROUTING_TEXT:-0}" == "1" ]]; then swift_flags+=(-D PRIVATE_ROUTING_TEXT); fi
 swiftc "${swift_flags[@]}" -enable-bare-slash-regex -target "$target" -parse-as-library \
-  "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/AgentResponseView.swift" \
+  "$here/DeepSeekTools.swift" "$here/WorkspaceTools.swift" "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/AgentResponseView.swift" \
   "$here/Providers.swift" "$here/CodexConnection.swift" "$here/CodexHistoryView.swift" \
   "$here/HistoryStore.swift" "$here/RunHistoryView.swift" \
   "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \

@@ -64,6 +64,23 @@ enum CodexConnection {
         }
     }
 
+    // Check an existing registration without opening a desktop window or starting a model turn.
+    static func checkMacAX(executable: String) throws -> Bool {
+        try withServer(makeServer(executable), experimental: true) { server in
+            let list = try server.request("mcpServerStatus/list")
+            let servers = list["data"] as? [[String: Any]] ?? []
+            guard let tools = servers.first(where: { $0["name"] as? String == "macax" })?["tools"] as? [String: Any],
+                  ["status", "tree", "frame", "press", "set_text"].allSatisfy({ tools[$0] != nil }) else { return false }
+            let start = try server.request("thread/start", ["ephemeral": true])
+            guard let thread = start["thread"] as? [String: Any], let id = thread["id"] as? String else { return false }
+            let result = try server.request("mcpServer/tool/call", [
+                "threadId": id, "server": "macax", "tool": "status", "arguments": [String: String]()
+            ])
+            let blocks = result["content"] as? [[String: Any]] ?? []
+            return result["isError"] as? Bool != true && blocks.contains { $0["text"] as? String == "Accessibility OK" }
+        }
+    }
+
     static func sessions(executable: String) throws -> [Session] {
         try withServer(makeServer(executable)) { server in
             let sessions: [Session] = try server.list("thread/list", params: [
@@ -172,10 +189,10 @@ enum CodexConnection {
     }
 
     private static func makeServer(_ executable: String, arguments: [String] = []) -> Process {
-        makeProcess(executable, arguments: ["app-server", "-c", #"model_provider="openai""#] + arguments)
+        makeProcess(executable, arguments: Engine.codexHostOptions + ["app-server", "-c", #"model_provider="openai""#] + arguments)
     }
 
-    private static func withServer<T>(_ process: Process, timeout seconds: Int? = 25, body: (Server) throws -> T) throws -> T {
+    private static func withServer<T>(_ process: Process, timeout seconds: Int? = 25, experimental: Bool = false, body: (Server) throws -> T) throws -> T {
         let input = Pipe()
         let output = Pipe()
         process.standardInput = input
@@ -191,7 +208,7 @@ enum CodexConnection {
             if process.isRunning { process.terminate() }
         }
         let server = Server(writer: writer, reader: output.fileHandleForReading)
-        _ = try server.request("initialize", ["clientInfo": [
+        _ = try server.request("initialize", ["capabilities": ["experimentalApi": experimental], "clientInfo": [
             "name": "porubot_agent", "title": "Chernushka", "version":
                 Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
         ]])

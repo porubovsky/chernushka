@@ -13,14 +13,17 @@ sealed partial class WorkspaceWindow
             IsVisible = !string.IsNullOrWhiteSpace(turn.Thinking),
             Content = new SelectableTextBlock { Text = turn.Thinking, TextWrapping = TextWrapping.Wrap }
         };
-        return Card(new StackPanel
+        var panel = new StackPanel
         {
             Spacing = 8,
             Children = { Heading(T("Вы", "You")),
                 new SelectableTextBlock { Text = turn.Question, TextWrapping = TextWrapping.Wrap },
                 Heading(turn.Provider + (turn.Model.Length > 0 ? " · " + turn.Model : "")), thoughts,
                 new SelectableTextBlock { Text = ReadableResponse(turn.Answer), TextWrapping = TextWrapping.Wrap } }
-        });
+        };
+        var card = Card(panel);
+        panel.Children.Add(ReplyActions(card, turn));
+        return card;
     }
 
     private static string ReadableResponse(string text)

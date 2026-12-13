@@ -6,6 +6,61 @@ struct RunnerChecks {
 
     @MainActor
     static func main() async throws {
+        precondition(AppsGateway.valid("https://script.google.com/macros/s/test-123/exec"))
+        precondition(!AppsGateway.valid("https://script.google.com.bad.example/macros/s/test/exec"))
+        let totals = AppsGateway.accumulate(["prompt_tokens": 15,"completion_tokens":2,"prompt_tokens_details":["cached_tokens":5]],prior: AppsGateway.accumulate(["prompt_tokens":10,"completion_tokens":3],prior:nil))
+        precondition(totals.input_tokens == 20 && totals.cache_read_input_tokens == 5 && totals.output_tokens == 5 && totals.total_tokens == 30)
+        let cost = AppsGateway.estimate("gemini-3.8-flash", totals,date:Date(timeIntervalSince1970:1798761599))
+        precondition(cost == 0.000034125 && AppsGateway.estimate("unknown",totals) == nil)
+        print("PASS Gateway URL, multi-turn totals, cached input and paid rate")
+        precondition(LocalRouting.gatewayQuality("gemini-3.8-flash-lite") == nil)
+        precondition(LocalRouting.gatewayQuality("gemini-3.8-flash") == .economical)
+        precondition(LocalRouting.gatewayQuality("gemini-4-hydrogen-medium") == .standard)
+        precondition(LocalRouting.gatewayQuality("gemini-4-neon") == .premium)
+        precondition(LocalRouting.gatewayQuality("gemini-3.8-pro") == nil)
+        precondition(LocalRouting.gatewayQuality("gemini-3.8-flash-tts") == nil)
+        precondition(LocalRouting.gatewayMatch("gemini-3.8-flash-low", catalog: ["gemini-3.8-flash"]) == "gemini-3.8-flash")
+        precondition(LocalRouting.gatewayMatch("gemini-3.8-pro", catalog: ["gemini-3.8-flash"]) == nil)
+        precondition(!LocalRouting.allowedInAuto(.gemini, "gemini-3.1-pro-high"))
+        precondition(!LocalRouting.allowedInAuto(.deepseek, "deepseek-v4-pro"))
+        precondition(!LocalRouting.allowedInAuto(.router, "deepseek/deepseek-v4-pro"))
+        precondition(LocalRouting.allowedInAuto(.deepseek, "deepseek-flash"))
+        precondition(!LocalRouting.allowedInAuto(.gemini, "gemini-pro"))
+        precondition(LocalRouting.allowedInAuto(.gemini, "gemini-4-hydrogen"))
+        precondition(Runner.needsRecovery(text: " \n", hasCalls: false, truncated: false))
+        precondition(Runner.needsRecovery(text: "draft", hasCalls: true, truncated: true))
+        precondition(!Runner.needsRecovery(text: "", hasCalls: true, truncated: false))
+        precondition(!Runner.needsRecovery(text: "done", hasCalls: false, truncated: false))
+        UserDefaults.standard.register(defaults: ["UseMacAX": true])
+        precondition(Engine.codexHostOptions == ["--disable", "computer_use"])
+        precondition(Engine.gemini.environment(key: "fixture")["GEMINI_API_KEY"] == "fixture")
+        precondition(Engine.gemini.environment(key: "fixture")["CHERNUSHKA_MACAX"] == "1")
+        if Engine.macAXInstalled {
+            for engine in [Engine.claude, .router] {
+                precondition(engine.arguments(model: "", effort: "", mode: "accept-edits", catalog: false).contains("--mcp-config"))
+                precondition(!engine.arguments(model: "", effort: "", mode: "plan", catalog: false).contains("--mcp-config"))
+            }
+            if ProcessInfo.processInfo.environment["CHERNUSHKA_TEST_MACAX"] != nil {
+                let schema = try await DesktopBridge.schema()
+                let names = schema.compactMap { $0["name"] as? String }
+                precondition(names.contains("macax_read_text") && !names.contains("macax_shot"))
+                let status = try await DesktopBridge.send("macax_status")
+                precondition(String(decoding: status, as: UTF8.self).contains("Accessibility OK"))
+                print("PASS shared MacAX API adapter")
+            }
+        }
+        if let executable = ProcessInfo.processInfo.environment["CHERNUSHKA_TEST_MACAX"] {
+            let ready = try CodexConnection.checkMacAX(executable: executable)
+            precondition(ready)
+            print("PASS macax via Codex app-server · Accessibility OK")
+        }
+        UserDefaults.standard.register(defaults: ["UseMacAX": false])
+        precondition(Engine.codexHostOptions.contains("mcp_servers.macax.enabled=false"))
+        if let executable = ProcessInfo.processInfo.environment["CHERNUSHKA_TEST_MACAX"] {
+            let ready = try CodexConnection.checkMacAX(executable: executable)
+            precondition(!ready)
+            print("PASS macax disabled for Chernushka")
+        }
         precondition(blockedCommandLabel("python3 -c \"p.write_text('text')\"") == tr("Команда не выполнена", "Command did not run"))
         precondition(blockedCommandLabel("python3 -m pytest") == tr("Проверка не выполнена", "Verification did not run"))
         precondition(LocalRouting.providerOrder(economy: true, coding: false).first == .deepseek)
@@ -126,12 +181,62 @@ struct RunnerChecks {
         precondition(LocalRouting.taskDecision("Вернись к первой задаче", state: nil, previous: []).reason == "task_not_found")
         let oldChat = LocalRouting.taskDecision("А почему?", state: nil, previous: ["Проверь безопасность авторизации"])
         precondition(oldChat.keepsRoute && oldChat.kind == .complex)
+        struct Step: Decodable { let prompt, reason, kind: String }
+        let families = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]
+        for (index, kind) in [LocalRouting.TaskClass.simple, .working, .complex].enumerated() {
+            let best = families.min {
+                LocalRouting.subscriptionRank(LocalRouting.subscriptionQuality($0)!, kind: kind, escalating: false)
+                < LocalRouting.subscriptionRank(LocalRouting.subscriptionQuality($1)!, kind: kind, escalating: false)
+            }
+            precondition(best == families[index])
+            precondition(LocalRouting.codexModel(best!, account: true, automatic: true, available: Set(families)) == best)
+        }
+        precondition(LocalRouting.subscriptionQuality("other-sol") == nil)
+        precondition(LocalRouting.codexModel(families[1], account: true, automatic: true, available: []) == "")
+        for disabled in [false, true] {
+            UserDefaults.standard.register(defaults: ["DisableCodexComputerUse": disabled])
+            precondition(Engine.codex.arguments(model: families[1], effort: "", mode: "plan", catalog: false, account: true).contains("computer_use") == disabled)
+        }
+        UserDefaults.standard.register(defaults: ["DisableCodexComputerUse": false])
+        print("PASS subscription routing Luna / Sol / Astra")
+        struct Intent: Decodable { let text: String; let direct: Bool; let visual: Bool }
+        let intents = try Data(contentsOf: URL(fileURLWithPath: "tests/routing-intent.json"))
+        for item in try JSONDecoder().decode([Intent].self, from: intents) {
+            precondition(LocalRouting.directText(item.text) == item.direct && LocalRouting.prefersGemini(item.text) == item.visual, item.text)
+        }
+        for approval in CodexApproval.allCases {
+            for session in [nil, Self.id] {
+                let args = Engine.codex.arguments(model: "", effort: "", mode: "plan", catalog: false,
+                                                  sessionID: session, account: true, approval: approval)
+                precondition(args.contains("read-only") && args.contains("resume") == (session != nil))
+                precondition(args.contains(approval == .never ? #"approval_policy="never""# : #"approval_policy="on-request""#))
+                precondition(args.contains(approval == .automatic ? #"approvals_reviewer="auto_review""# : #"approvals_reviewer="user""#))
+            }
+        }
+        for (index, id) in ["gemini-3.8-flash-low","gemini-4-hydrogen-medium","gemini-4-neon-medium"].enumerated() {
+            precondition(LocalRouting.quality(provider: .gemini, id: id)?.rawValue == index)
+        }
+        print("PASS routing intent, Gemini tiers and Codex approvals")
+        let journey = try Data(contentsOf: URL(fileURLWithPath: "tests/routing-journey.json"))
+        var state: LocalRouting.TaskState?
+        var first: LocalRouting.TaskState?
+        for (index, step) in try JSONDecoder().decode([Step].self, from: journey).enumerated() {
+            let decision = LocalRouting.taskDecision(step.prompt, state: state, previous: [], firstTask: first)
+            precondition(decision.reason == step.reason && String(describing: decision.kind) == step.kind,
+                         "Routing step \(index + 1): \(decision.reason), \(decision.kind)")
+            if step.reason == "new_task" { precondition(decision.task?.id != state?.id) }
+            if step.reason == "return_to_task" { precondition(decision.task?.id == first?.id) }
+            state = decision.task
+            if first == nil || first?.id == state?.id { first = state }
+        }
+        print("PASS shared multi-turn routing journey")
         print("PASS shared economy-routing fixtures")
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent("porubot-tests-\(UUID().uuidString)")
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: folder) }
 
+        try await checkNativeTools(folder)
         let routingFile = folder.appendingPathComponent("routing.jsonl")
         let routingID = UUID()
         var routingFields: [String: Any] = ["taskClass": "simple", "model": "deepseek-flash"]
@@ -266,6 +371,7 @@ struct RunnerChecks {
         print("PASS refreshing models preserves the previous result")
 
         runner.clearResult(preserveModels: true)
+        precondition(runner.completedEntry == nil, "A new chat must not inherit the previous answer")
         precondition(runner.response.isEmpty && runner.thinking.isEmpty && runner.activity.isEmpty)
         precondition(runner.models.first?.id == "gemini-test-low")
         runner.showConversation(.init(response: "Selected conversation", thinking: "Selected thinking"))
@@ -285,14 +391,30 @@ struct RunnerChecks {
         precondition(runner.finishedSession == nil)
         print("PASS failed runs keep the partial answer and redact decoded secrets")
 
+        let region = try fixture("region", #"""
+            echo 'agent executor error: Error 400, Message: User location is not supported for the API use., Status: FAILED_PRECONDITION' >&2
+            exit 3
+            """#)
+        start(runner, at: region, engine: .gemini, key: "fixture")
+        try await wait("Gemini region") { !runner.working }
+        precondition(runner.regionBlocked && !runner.quotaBlocked)
+        print("PASS Gemini regional error with API key")
         let quota = try fixture("quota", #"""
             printf '%s\n' '{"type":"result","is_error":true,"result":"API Error: 429"}'
             exit 1
             """#)
         start(runner, at: quota, engine: .deepseek, key: "fixture")
         try await wait("quota failure") { !runner.working }
-        precondition(runner.canRetryWithAnotherProvider)
+        precondition(runner.canRetryWithAnotherProvider && !runner.regionBlocked)
 
+        precondition(!runner.quotaBlocked)
+        let accountQuota = try fixture("subscription-quota", #"""
+            printf '%s\n' '{"type":"turn.failed","error":{"message":"usage_limit_reached"}}'
+            exit 1
+            """#)
+        start(runner, at: accountQuota)
+        try await wait("subscription quota") { !runner.working }
+        precondition(runner.quotaBlocked)
         let quotaAfterTool = try fixture("quota-after-tool", #"""
             printf '%s\n' '{"type":"item.started","item":{"type":"command_execution"}}'
             printf '%s\n' '{"type":"turn.failed","error":{"message":"insufficient_quota"}}'
@@ -300,7 +422,7 @@ struct RunnerChecks {
             """#)
         start(runner, at: quotaAfterTool)
         try await wait("quota failure after tool") { !runner.working }
-        precondition(!runner.canRetryWithAnotherProvider)
+        precondition(!runner.canRetryWithAnotherProvider && !runner.quotaBlocked)
         print("PASS quota allows fallback only before tool activity")
 
         let editFile = folder.appendingPathComponent("total.py")
@@ -415,6 +537,69 @@ struct RunnerChecks {
         let markdown = ResponseBlock.parse("> Quote\n> More\n\n````swift\nlet value = 1\n```\n````")
         precondition(markdown == [.quote("Quote\nMore"), .code("swift", "let value = 1\n```")])
         print("PASS rendered quotes and matching Markdown code fences")
+    }
+
+    @MainActor
+    private static func checkNativeTools(_ folder: URL) async throws {
+        var reviews = 0
+        let tools = DeepSeekTools(folder: folder.path, writable: true) { _,_ in reviews += 1; return true }
+        let plan = DeepSeekTools(folder: folder.path, writable: false) { _,_ in fatalError() }
+        let names = try plan.schema().compactMap { $0["name"] as? String }
+        precondition(!names.contains("edit_file") && !names.contains("run_tests"))
+        let readOnly = try plan.gatewaySchema().compactMap { $0["name"] as? String }
+        let enabled = try tools.gatewaySchema().compactMap { $0["name"] as? String }
+        precondition(Set(readOnly) == ["list_files","read_file"])
+        precondition(Set(enabled) == ["list_files","read_file","edit_file","run_command","run_tests","git_status"])
+        var asked = false
+        let refused = DeepSeekTools(folder: folder.path, writable:true) { root, preview in
+            asked = root == folder.resolvingSymlinksInPath().path && preview.contains("printf")
+            return false
+        }
+        do {
+            _ = try await refused.perform("run_command", ["program":"printf","arguments":["hello"]])
+            fatalError("Command ran despite refusal")
+        } catch is CancellationError { precondition(asked) }
+        print("PASS Gateway command schema, plan isolation and refusal")
+        let a = folder.appendingPathComponent("alpha.txt")
+        let b = folder.appendingPathComponent("beta.txt")
+        try Data("before".utf8).write(to:a)
+        let link = folder.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: a)
+        for name in ["../other","/etc/passwd",".env","alias",".git/config"] {
+            precondition((try? tools.resolve(name)) == nil)
+        }
+        let edit = ["path":"alpha.txt","old_text":"before","new_text":"after"]
+        do { _ = try await plan.perform("edit_file",edit); fatalError() } catch {}
+        _ = try await tools.perform("read_file",["path":"alpha.txt"])
+        _ = try await tools.perform("edit_file",edit)
+        _ = try await tools.perform("edit_file",["path":"beta.txt","old_text":"","new_text":"beta"])
+        precondition(!FileManager.default.fileExists(atPath:b.path) && reviews == 0)
+        try tools.flush()
+        precondition(reviews == 1 && tools.changes.count == 2)
+        precondition((try? Data(contentsOf:a)) == Data("after".utf8))
+        _ = try await tools.perform("edit_file",["path":"alpha.txt","old_text":"after","new_text":"agent"])
+        try Data("external".utf8).write(to:a)
+        do { try tools.flush(); fatalError() } catch {}
+        precondition((try? Data(contentsOf:a)) == Data("external".utf8))
+        let denied = DeepSeekTools(folder: folder.path, writable: true) { _,_ in false }
+        _ = try await denied.perform("edit_file",["path":"no.txt","old_text":"","new_text":"x"])
+        do { try denied.flush(); fatalError() } catch is CancellationError {}
+        precondition(!FileManager.default.fileExists(atPath:folder.appendingPathComponent("no.txt").path))
+        let writer = DeepSeekTools(folder: folder.path, writable: true) { _,_ in true }
+        let big = folder.appendingPathComponent("large.txt")
+        let prefix = String(repeating:"ю", count: 30000)
+        try Data((prefix+"tail").utf8).write(to:big)
+        let first = try await writer.perform("read_file",["path":"large.txt"])
+        let last = try await writer.perform("read_file",["path":"large.txt","offset":49152])
+        precondition(first.hasSuffix("[next_offset=24576]") && last.hasSuffix("tail"))
+        _ = try await writer.perform("edit_file",["path":"large.txt","old_text":"tail","new_text":"done"])
+        try writer.flush()
+        precondition((try? Data(contentsOf:big)) == Data((prefix+"done").utf8))
+        precondition(!names.contains("run_command"))
+        let cmd = try await writer.perform("run_command",["program":"printf","arguments":["%s","literal *"]])
+        precondition(cmd.contains("literal *"))
+        print("PASS DeepSeek large UTF-8 files and literal arguments")
+        print("PASS native DeepSeek batch, read-only, path protection, refusal and conflict")
     }
 
     @MainActor

@@ -49,7 +49,7 @@ sealed partial class WorkspaceWindow
     private bool codexSignedIn;
     private bool refreshingCodex;
     private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
-    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null, string[]? Efforts = null, bool IsDefault = false)
+    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null, string[]? Efforts = null, bool IsDefault = false, bool Direct = false)
     {
         public override string ToString() => $"{Provider.Name} · {Label}";
     }
@@ -75,6 +75,8 @@ sealed partial class WorkspaceWindow
     {
         return Engine.All.Where(engine => Credential(engine) is not null).SelectMany(engine =>
         {
+            if(engine.Compatible && IsGateway(apiBase))
+                return gatewayModels.DefaultIfEmpty(gatewayModel).Select(id=>new ModelChoice(engine,id,"Gateway · "+id));
             IEnumerable<ModelChoice> options = engine.Models.Select(id => new ModelChoice(engine, id, id));
             if (engine.Codex && UsesCliAccount(engine))
                 return codexCatalog.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
@@ -140,7 +142,7 @@ sealed partial class WorkspaceWindow
         ? routerCatalog.FirstOrDefault(item => item.Id == id)?.Price : ReferenceCost(provider.Name, id);
 
     internal static string CodexModel(string requested, bool account, bool automatic, IEnumerable<string> available) =>
-        account && (automatic || !available.Contains(requested, StringComparer.Ordinal)) ? "" : requested;
+        account && ((automatic && SubscriptionQuality(requested) is null) || !available.Contains(requested, StringComparer.Ordinal)) ? "" : requested;
 
     internal static bool RouteChanged(string? previousProvider, string? previousModel, string provider, string model) =>
         previousProvider is not null && (previousProvider != provider ||
@@ -207,7 +209,20 @@ sealed partial class WorkspaceWindow
     private static string RoutingWords(string text)
     {
         var words = Words(text);
-        return string.Join(' ', words.Length > 0 && words[0] is "ок" or "окей" or "хорошо" or "okay" or "ok" ? words[1..] : words);
+        return string.Join(' ', words.Length > 0 && IsRoutingAcknowledgement(words[0]) ? words[1..] : words);
+    }
+
+    private static bool IsRoutingAcknowledgement(string word) => word is "ок" or "окей" or "хорошо" or "okay" or "ok";
+
+    private static string TaskContent(string text, string boundary)
+    {
+        var tokens = Regex.Matches(text, @"[\p{L}\p{N}]+");
+        int prefixLength = boundary.Split(' ').Length +
+            (IsRoutingAcknowledgement(tokens[0].Value.ToLowerInvariant()) ? 1 : 0);
+        var lastPrefixWord = tokens[prefixLength - 1];
+        int start = lastPrefixWord.Index + lastPrefixWord.Length;
+        while (start < text.Length && (char.IsWhiteSpace(text[start]) || ":,.–—-".Contains(text[start]))) start++;
+        return text[start..];
     }
 
     internal static bool ReturnsToFirstTask(string text)
@@ -223,6 +238,11 @@ sealed partial class WorkspaceWindow
         var lower = text.ToLowerInvariant();
         if (Regex.IsMatch(lower, @"\b(401|403|429|unauthorized|quota|timeout|rate limit|invalid api key)\b|неверный ключ|таймаут|квота") ||
             !Regex.IsMatch(lower, "упал|провал|failed|failure|assertionerror")) return null;
+        var output = Regex.Replace(text, @"\x1B\[[0-9;]*m", "");
+        var nodes = Regex.Matches(output, @"^FAILED[ \t]+([^\[\r\n]+?::[^\[\s]+?(?:\[[^\r\n]*?\])?)(?:[ \t]+-[ \t]+|\r?$)",
+                RegexOptions.Multiline | RegexOptions.CultureInvariant)
+            .Select(match => match.Groups[1].Value).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        if (nodes.Length > 0) return "pytest:" + JsonSerializer.Serialize(nodes);
         var names = Regex.Matches(lower, @"\btest_[a-z0-9_]+\b(?!\.py)").Select(match => match.Value)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         return names.Length == 0 ? null : string.Join(',', names);
@@ -267,7 +287,7 @@ sealed partial class WorkspaceWindow
                 (task.Active && reason != "task_closed"), TestFailure = pendingFailure }, kind, reason);
         }
 
-        var content = boundary is null ? text : normalized[boundary.Length..].Trim();
+        var content = boundary is null ? text : TaskContent(text, boundary);
         var classification = boundary is null ? ClassifyTurn(content, previous) : ClassifyTask(content);
         var fresh = boundary is null && inherited is null ? "initial_task" : "new_task";
         bool greeting = IsGreeting(content);
@@ -286,16 +306,39 @@ sealed partial class WorkspaceWindow
         (string.Join(' ', Words(text)) is "привет" or "привет как дела" or "здравствуй" or "здравствуйте" or "добрый день"
             or "hi" or "hello" or "hey" or "hi how are you" or "hello how are you" or "hey how are you");
 
+    internal static int? GatewayQuality(string id)
+    {
+        return Agent.GeminiFamily(id) switch
+        {
+            "gemini-3.8-flash" => 0,
+            "gemini-4-hydrogen" => 1,
+            "gemini-4-neon" => 2,
+            _ => null
+        };
+    }
+
+    private bool GatewayEligible(string id,string text) =>
+        IsGateway(apiBase) && gatewayModels.Contains(id) && GatewayQuality(id)!=null &&
+        (gatewayFiles || !Regex.IsMatch(text,@"файл|проект|репозитор|папк|код\b|\b(files?|projects?|code|repo|readme|git)\b|[/\\]",RegexOptions.IgnoreCase));
+
     private int? Quality(ModelChoice choice)
     {
+        if(choice.Provider.Compatible || choice.Provider.Gemini && gatewayModels.Contains(Agent.GeminiFamily(choice.Id))) return GatewayQuality(choice.Id);
         var label = choice.Provider.Gemini && choice.Label == choice.Id
             ? modelCatalog.FirstOrDefault(entry => entry.Value == choice.Id).Key.Item1 ?? choice.Label
             : choice.Label;
         return ModelQuality(choice.Provider.Name, choice.Id, label);
     }
 
+    private static bool AllowedInAuto(string provider, string id) =>
+        !((provider == "Antigravity" || id.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)) &&
+          Agent.GeminiFamily(id).Split('-').Contains("pro")) &&
+        (!(provider == "DeepSeek" || id.Contains("deepseek", StringComparison.OrdinalIgnoreCase)) ||
+         !id.Contains("pro", StringComparison.OrdinalIgnoreCase));
+
     private static int? ModelQuality(string provider, string id, string label = "")
     {
+        if (provider == "Codex" && SubscriptionQuality(id) is int level) return level;
         if (provider == "Antigravity")
         {
             if (Agent.RetiredGeminiModel(id, label)) return null;
@@ -327,18 +370,76 @@ sealed partial class WorkspaceWindow
         };
     }
 
-    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality, bool escalating, bool repeatedTests)
+    private static (ModelChoice Option, int Quality, double? Price)[] RankCandidates(
+        IEnumerable<(ModelChoice Option, int? Quality, double? Price)> candidates, TaskClass kind, int minimumQuality,
+        bool escalating, bool repeatedTests, Engine current)
+    {
+        return candidates.Where(candidate => AllowedInAuto(candidate.Option.Provider.Name, candidate.Option.Id) && candidate.Quality >= minimumQuality &&
+                (kind != TaskClass.Complex || candidate.Quality > 0))
+            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
+            .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
+            .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
+            .ThenBy(candidate => candidate.Option.Provider == current ? 0 : 1)
+            .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
+            .Select(candidate => (candidate.Option, candidate.Quality!.Value, candidate.Price))
+            .ToArray();
+    }
+
+    private readonly Dictionary<Engine, DateTime> quotaUntil = new();
+    private bool Cooling(Engine engine) => UsesCliAccount(engine) && quotaUntil.GetValueOrDefault(engine) > DateTime.UtcNow;
+    private static int? SubscriptionQuality(string id) =>
+        Regex.IsMatch(id, @"^gpt-[0-9]+(?:\.[0-9]+)?-(luna|sol|astra)$") ?
+            id.EndsWith("-luna") ? 0 : id.EndsWith("-sol") ? 1 : 2 : null;
+
+    private static bool QuotaBeforeTools(ProcessOutput output, bool gatewayFailure=false)
+    {
+        var errors = new StringBuilder(output.Stderr);
+        foreach (var line in output.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            try {
+                using var json = JsonDocument.Parse(line);
+                var root = json.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return false;
+                var type = root.TryGetProperty("type", out var t) ? t.ToString() : "";
+                if (root.TryGetProperty("step_update", out _) || root.TryGetProperty("tool", out _) ||
+                    type.StartsWith("item.") || type is "assistant" or "user" or "tool_use" or "turn.completed") return false;
+                if (type is "turn.failed" or "error" or "result" || root.TryGetProperty("error", out _)) errors.AppendLine(line);
+                else if (type is not ("system" or "thread.started" or "turn.started" or "init")) return false;
+            } catch (JsonException) { return false; }
+        }
+        if(gatewayFailure) return Regex.IsMatch(errors.ToString(), @"User location is not supported for the API use|service unavailable|network is unreachable|could not resolve host|connection refused",RegexOptions.IgnoreCase);
+        return Regex.IsMatch(errors.ToString(), @"insufficient_quota|usage_limit_reached|usage limit|quota exceeded|exceeded your quota|rate limit exceeded|resource_exhausted|api error: 429|http 429|лимит запросов исчерпан", RegexOptions.IgnoreCase);
+    }
+
+    private static int AccountTier(TaskClass kind, int level, bool escalating) => escalating ? level : kind switch {
+        TaskClass.Complex => 2 - level,
+        TaskClass.Working => level == 1 ? 0 : level == 2 ? 1 : 2,
+        _ => level
+    };
+
+    internal static bool DirectText(string text)
+    {
+        var value = text.Trim().ToLowerInvariant();
+        return value.Length <= 600 && !Regex.IsMatch(value, @"\b(файл\w*|проект\w*|папк\w*|files?|folders?|projects?|readme)\b|[/\\]") && !Regex.IsMatch(value, @"[\r\n\u0085\u2028\u2029]") && ClassifyTurn(value, []) == TaskClass.Simple &&
+            (IsGreeting(value) || Regex.IsMatch(value, @"^(переведи|translate|резюмируй|summarize)\s+\S|^(сколько будет |вычисли |calculate )?[0-9][0-9., +×÷*/()−-]*\??$"));
+    }
+
+    internal static bool PrefersGemini(string text) => Regex.IsMatch(text.ToLowerInvariant(),
+        @"\b(интерфейс\w*|дизайн\w*|вёрстк\w*|верстк\w*|макет\w*|frontend|css|layout|design|ui|ux)\b");
+
+    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality, bool escalating, bool repeatedTests, bool reserve = false, string text = "")
     {
         var excluded = new Dictionary<string, int>();
         void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
 
         var rejected = new List<object>();
-        var choices = AvailableModels().Select(option => option.Provider.Gemini
+        var candidates = AvailableModels().Where(o => (!o.Provider.Compatible || GatewayEligible(o.Id,text)) && !Cooling(o.Provider) && (!reserve || UsesCliAccount(o.Provider) ||
+            settings.FallbackProviders is not { Length: > 0 } || settings.FallbackProviders.Contains(o.Provider.Name))).Select(option => option.Provider.Gemini
                 ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
             .Select(option =>
             {
                 bool codexAccount = option.Provider.Codex && UsesCliAccount(option.Provider);
-                int? quality = codexAccount ? (option.Id.Length == 0 ? 1 : null) : Quality(option);
+                int? quality = codexAccount ? (option.Id.Length == 0 && !codexCatalog.Any(o => SubscriptionQuality(o.Id) != null) ? 1 : SubscriptionQuality(option.Id)) : Quality(option);
                 if (option.Provider.Gemini && quality is not null)
                 {
                     var variant = modelCatalog.FirstOrDefault(entry => entry.Value == option.Id);
@@ -353,25 +454,30 @@ sealed partial class WorkspaceWindow
                     rejected.Add(new { provider = option.Provider.Name, model = RoutingLog.Model(option.Id),
                         reason = quality < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex", referenceUSD = price });
                 return (Option: option, Quality: quality, Price: price);
-            })
-            .Where(candidate => candidate.Quality >= minimumQuality &&
-                (kind != TaskClass.Complex || candidate.Quality > 0))
-            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
-            .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
-            .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
-            .ThenBy(candidate => candidate.Option.Provider == Engine ? 0 : 1)
-            .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
-            .ToArray();
+            });
+        bool visual = settings.PreferGemini || PrefersGemini(text);
+        bool shortText = !escalating && kind == TaskClass.Simple && minimumQuality == 0 && DirectText(text);
+        var choices = RankCandidates(candidates, kind, minimumQuality, escalating, repeatedTests, Engine)
+            .OrderBy(c => UsesCliAccount(c.Option.Provider) ? AccountTier(kind, c.Quality, escalating) :
+                !escalating && (c.Option.Provider.Gemini || c.Option.Provider.Compatible) &&
+                GatewayQuality(c.Option.Id)==(kind==TaskClass.Simple ? 0 : kind==TaskClass.Complex ? 2 : 1)
+                    ? (c.Option.Provider.Gemini ? 5 : 6) :
+                shortText && settings.DirectShortText && c.Option.Provider.DeepSeek && c.Option.Id == "deepseek-flash" ? 9 : 10)
+            .ThenBy(c => visual && UsesCliAccount(c.Option.Provider) && c.Option.Provider.Gemini ? 0 : 1)
+            .ThenBy(c => UsesCliAccount(c.Option.Provider) && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null ? 0 : 1)
+            .ThenByDescending(c => UsesCliAccount(c.Option.Provider) && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null
+                ? Version.Parse(c.Option.Id.Split('-')[1] + (c.Option.Id.Contains('.') ? "" : ".0")) : null).ToArray();
         var ranked = choices.Select(candidate => new
         {
             provider = candidate.Option.Provider.Name, model = RoutingLog.Model(candidate.Option.Id),
             quality = candidate.Quality switch { 0 => "economical", 1 => "standard", _ => "premium" },
-            tier = RouteTier(kind, candidate.Quality!.Value, escalating), referenceUSD = candidate.Price
+            tier = RouteTier(kind, candidate.Quality, escalating), referenceUSD = candidate.Price
         });
         RoutingLog.Write(routingId, "ranking", new { ranked, excluded, rejected,
             unavailableProviders = Engine.All.Where(provider => Credential(provider) is null).Select(provider => provider.Name),
             currentProvider = Engine.Name });
-        return choices.FirstOrDefault().Option;
+        var winner = choices.FirstOrDefault().Option;
+        return shortText && winner is { Provider.DeepSeek: true, Id: "deepseek-flash" } ? winner with { Direct = true } : winner;
     }
 
     private bool confirmingEconomyRun;
@@ -420,6 +526,7 @@ sealed partial class WorkspaceWindow
 
     private void SelectModel(ModelChoice choice)
     {
+        if(choice.Provider.Compatible && IsGateway(apiBase)) { gatewayModel=choice.Id; Save(); }
         provider.SelectedItem = choice.Provider;
         model.SelectedIndex = -1;
         model.Text = choice.Id;
@@ -429,7 +536,24 @@ sealed partial class WorkspaceWindow
     private async Task PickModel()
     {
         if (running is not null) return;
-        var choices = AvailableModels();
+        var variants=new Dictionary<ModelChoice,ModelChoice[]>();
+        ModelChoice[] Rows()
+        {
+            variants.Clear();
+            var routes=AvailableModels();
+            if(!IsGateway(apiBase)) return routes;
+            var rows=new List<ModelChoice>();
+            foreach(var group in routes.GroupBy(o=>(o.Provider.Gemini || o.Provider.Compatible) && gatewayModels.Contains(Agent.GeminiFamily(o.Id))
+                ? Agent.GeminiFamily(o.Id) : null))
+            {
+                if(group.Key==null || !group.Any(o=>o.Provider.Gemini) || !group.Any(o=>o.Provider.Compatible)) { rows.AddRange(group); continue; }
+                var row=group.First(o=>o.Provider.Gemini) with {Label=group.Key+" · Antigravity / Gateway"};
+                variants[row]=group.ToArray();
+                rows.Add(row);
+            }
+            return rows.ToArray();
+        }
+        var choices = Rows();
         var search = new TextBox { PlaceholderText = T("Название модели или провайдера", "Model or provider name") };
         var list = new ListBox { ItemsSource = choices, MinHeight = 250, MaxHeight = 420, SelectedIndex = 0 };
         var dialog = Dialog(T("Выбрать модель", "Choose model"), 510);
@@ -448,11 +572,12 @@ sealed partial class WorkspaceWindow
                 UsesCliAccount(codex) && codex.Find() is { } executable)
                 loads.Add(RefreshCodex(codex, executable));
             await Task.WhenAll(loads);
-            if (dialog.IsVisible) { choices = AvailableModels(); Filter(); }
+            if (dialog.IsVisible) { choices = Rows(); Filter(); }
         };
         void Choose()
         {
             if (list.SelectedItem is not ModelChoice selected) return;
+            if(variants.TryGetValue(selected,out var options)) { list.ItemsSource=options; list.SelectedIndex=0; return; }
             automatic.IsChecked = false;
             SelectModel(selected);
             dialog.Close();
@@ -572,18 +697,39 @@ sealed partial class WorkspaceWindow
     private async Task ConfigureRouting()
     {
         if (running is not null) return;
-        var dialog = Dialog(T("Резервные провайдеры", "Fallback providers"), 430);
+        var dialog = Dialog(T("Маршрутизация и подтверждения", "Routing and approvals"), 430);
         var panel = new StackPanel { Margin = new Thickness(18), Spacing = 8 };
-        panel.Children.Add(new TextBlock
+        var priority = new ComboBox {
+            ItemsSource = new[] { T("Авто · сначала подписки", "Auto · subscriptions first"), "Gemini", T("DeepSeek для коротких текстов · платно", "DeepSeek for short text · paid") },
+            SelectedIndex = settings.DirectShortText ? 2 : settings.PreferGemini ? 1 : 0
+        };
+        priority.SelectionChanged += (_, _) => {
+            settings = settings with { DirectShortText = priority.SelectedIndex == 2, PreferGemini = priority.SelectedIndex == 1 };
+            Save();
+        };
+        var advanced = new StackPanel { Spacing = 6 };
+        advanced.Children.Add(new TextBlock
         {
-            Text = T("Автоматический резерв выключен для CLI без гарантированного потолка расходов.",
-                "Automatic fallback is disabled for CLI connections without a guaranteed spending cap."),
+            Text = T("Сначала подписки, затем платные API. Без отметок доступны все подходящие API. Повтор только до запуска инструментов.",
+                "Subscriptions first, then paid APIs. Leave unchecked to allow all eligible APIs. Retry only before tool use."),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap
         });
+        var approvals = new ComboBox {
+            ItemsSource = new[] { T("Автопроверка", "Auto review"), T("Вручную в терминале", "Manual in terminal"), T("Без запросов", "Never ask") },
+            SelectedIndex = settings.CodexApproval switch { "manual" => 1, "never" => 2, _ => 0 }
+        };
+        approvals.SelectionChanged += (_, _) => {
+            settings = settings with { CodexApproval = approvals.SelectedIndex switch { 1 => "manual", 2 => "never", _ => "automatic" } };
+            Save();
+        };
+        advanced.Children.AddRange([Heading(T("Подтверждения Codex", "Codex approvals")), approvals]);
+        var retry = new CheckBox { Content = T("Резерв при исчерпании подписки", "Retry on subscription quota"), IsChecked = settings.AutomaticQuotaRetry };
+        retry.IsCheckedChanged += (_, _) => { settings = settings with { AutomaticQuotaRetry = retry.IsChecked == true }; Save(); };
+        advanced.Children.Add(retry);
         var enabled = (settings.FallbackProviders ?? []).ToHashSet(StringComparer.Ordinal);
-        foreach (var engine in Engine.All)
+        foreach (var engine in Engine.All.Where(e => !UsesCliAccount(e) && !e.Compatible))
         {
-            var choice = new CheckBox { Content = engine.Name, IsChecked = enabled.Contains(engine.Name), IsEnabled = false };
+            var choice = new CheckBox { Content = engine.Name, IsChecked = enabled.Contains(engine.Name) };
             choice.IsCheckedChanged += (_, _) =>
             {
                 if (choice.IsChecked == true) enabled.Add(engine.Name);
@@ -591,19 +737,21 @@ sealed partial class WorkspaceWindow
                 settings = settings with { FallbackProviders = enabled.Order().ToArray() };
                 Save();
             };
-            panel.Children.Add(choice);
+            advanced.Children.Add(choice);
         }
         var contextToggle = new ToggleSwitch
         {
             Content = T("Передавать контекст", "Share conversation context"),
-            IsEnabled = false, IsChecked = settings.ShareFallbackContext
+            IsChecked = settings.ShareFallbackContext
         };
         contextToggle.IsCheckedChanged += (_, _) =>
         {
             settings = settings with { ShareFallbackContext = contextToggle.IsChecked == true };
             Save();
         };
-        panel.Children.AddRange([contextToggle, Action(T("Готово", "Done"), () => dialog.Close())]);
+        advanced.Children.Add(contextToggle);
+        panel.Children.AddRange([Heading(T("Приоритет", "Preference")), priority,
+            new Expander { Header = T("Дополнительно", "Advanced"), Content = advanced }, Action(T("Готово", "Done"), () => dialog.Close())]);
         dialog.Content = panel;
         await dialog.ShowDialog(this);
     }
@@ -620,7 +768,7 @@ sealed partial class WorkspaceWindow
 static class RoutingLog
 {
     internal static readonly string PathToLog = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PoruBot Agent", "routing.jsonl");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Chernushka 4 Preview", "routing.jsonl");
     private const long SizeLimit = 2 * 1024 * 1024;
     private static readonly object gate = new();
 
