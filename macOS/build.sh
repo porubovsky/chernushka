@@ -16,7 +16,7 @@ if [[ -n "${PORUBOT_RELEASE_VERSION:-}" ]]; then
 fi
 cp "$here/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$here"/../Artwork/Fonts/PTSerif-* "$app/Contents/Resources/"
-cp "$here/../Shared/deepseek-tools.json" "$app/Contents/Resources/"
+cp "$here/../Shared/providers.json" "$here/../Shared/deepseek-tools.json" "$app/Contents/Resources/"
 architecture="${PORUBOT_ARCH:-$(uname -m)}"
 case "$architecture" in
   arm64|x86_64) ;;
@@ -29,7 +29,7 @@ swiftc "${swift_flags[@]}" -enable-bare-slash-regex -target "$target" -parse-as-
   "$here/DeepSeekTools.swift" "$here/WorkspaceTools.swift" "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/AgentResponseView.swift" \
   "$here/Providers.swift" "$here/CodexConnection.swift" "$here/CodexHistoryView.swift" \
   "$here/HistoryStore.swift" "$here/RunHistoryView.swift" \
-  "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \
+  "$here/Connections.swift" "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \
   -o "$app/Contents/MacOS/Chernushka"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

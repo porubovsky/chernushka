@@ -9,6 +9,11 @@ struct KeychainEntry: Codable, Equatable {
         Self(service: "local.antigravity.tasks.api-key", account: account)
     }
 
+    func remove() throws {
+        let status = SecItemDelete(identity as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound { throw KeychainFailure.status(status) }
+    }
+
     private var identity: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,

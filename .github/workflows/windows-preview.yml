@@ -143,7 +143,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test agent runner
-        run: bash macOS/tests/run.sh
+        run: bash tests/check-api.sh
+      - name: Check signed Gateway requests offline
+        run: node Gateway/test.cjs
       - name: Build universal macOS DMG
         run: bash macOS/package.sh
       - name: Verify the packaged macOS app

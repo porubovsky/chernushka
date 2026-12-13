@@ -54,7 +54,7 @@ enum LocalRouting {
     }
 
     static func prefersGemini(_ text: String) -> Bool {
-        text.lowercased().range(of: #"\b(интерфейс\w*|дизайн\w*|вёрстк\w*|верстк\w*|макет\w*|frontend|css|layout|design|ui|ux)\b"#, options: .regularExpression) != nil
+        text.range(of: #"\b(UI|UX)\b"#, options: .regularExpression) != nil || text.lowercased().range(of: #"\b(интерфейс\w*|дизайн\w*|вёрстк\w*|верстк\w*|макет\w*|frontend|css|layout|design|ui/ux)\b"#, options: .regularExpression) != nil
     }
 
     enum TaskClass: Int, Codable { case simple, working, complex, unclear }
@@ -344,8 +344,16 @@ enum LocalRouting {
         return [.gemini, .claude, .codex, .deepseek, .router]
     }
 
+    /// Rows for the model picker from saved per-engine settings: drop empty models,
+    /// order by settings key so the list does not jump between launches, deduplicate.
+    static func savedModels(_ saved: [(key: String, model: String)]) -> [String] {
+        var seen = Set<String>()
+        return saved.sorted { $0.key < $1.key }.map(\.model)
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
     static func isCoding(_ prompt: String) -> Bool {
-        let prefixes = ["код", "рефактор", "отлад", "реализ", "скрипт", "тест", "приложен",
+        let prefixes = ["файл","папк","команд","сборк","репозитор","file","folder","build","command","terminal","код", "рефактор", "отлад", "реализ", "скрипт", "тест", "приложен",
                         "code", "refactor", "debug", "implement", "script", "test", "app"]
         return prompt.lowercased().split { !$0.isLetter }.contains { word in
             prefixes.contains { word.hasPrefix($0) }
@@ -506,7 +514,7 @@ enum Engine: String, CaseIterable {
                              inherited["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
 
     func resolve(_ preferred: String) -> String? {
-        guard self != .compatible && self != .deepseek else { return nil }
+        guard self != .compatible else { return nil }
         let search = Self.searchPath.split(separator: ":").map { String($0) + "/" + binary }
         let bundled = self == .codex ? ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"] : []
         return ([preferred] + search + bundled).first {
@@ -515,13 +523,8 @@ enum Engine: String, CaseIterable {
     }
 
     func environment(key: String, account: Bool = false) -> [String: String] {
-        var env = Self.inherited
-        for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                     "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
-                     "CODEX_ACCESS_TOKEN", "AGY_ADC_AUTH", "OPENAI_IDENTITY_TOKEN_FILE", "GOOGLE_GEMINI_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL",
-                     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
-            env.removeValue(forKey: name)
-        }
+        let safe = Set(["HOME","PATH","TMPDIR","LANG","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"])
+        var env = Self.inherited.filter { safe.contains($0.key.uppercased()) || $0.key.hasPrefix("LC_") }
         env["PATH"] = Self.searchPath
         env["CHERNUSHKA_MACAX"] = Self.useMacAX ? "1" : "0"
         if self == .router || self == .deepseek {
@@ -536,6 +539,7 @@ enum Engine: String, CaseIterable {
             env["ANTHROPIC_API_KEY"] = ""
         } else if !account {
             env[keyName] = key
+            if self == .codex { env["OPENAI_API_KEY"] = key }
         }
         if binary == "claude" {
             env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"

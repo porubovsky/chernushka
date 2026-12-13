@@ -124,8 +124,8 @@ struct Panel: View {
     }
     private var codexModels: [CodexConnection.Model] { codexCatalog?.models ?? unifiedCodexModels }
     private var canUseConnection: Bool {
-        if engine == .compatible { return !apiKey.isEmpty && !apiBase.isEmpty && !(AppsGateway.valid(apiBase) ? gatewayModel : model).isEmpty }
-        if codexAccountMode { return (codexCatalog?.signedIn ?? unifiedCodexSignedIn) && !codexSigningIn }
+        if engine == .compatible { if selectedAPI != nil {return activeAPI != nil && !model.isEmpty};return !apiKey.isEmpty && !apiBase.isEmpty && !(AppsGateway.valid(apiBase) ? gatewayModel : model).isEmpty }
+        if codexAccountMode { return isConnected(.codex) && !codexSigningIn }
         return accountMode || !key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var selectedCodexModel: CodexConnection.Model? {
@@ -334,7 +334,13 @@ struct Panel: View {
         }
         // Keep the saved outgoing prompt as-is, including any template present at the time.
         profile = .free
-        if !entry.isImage { model = entry.model }
+        if !entry.isImage {
+            model = entry.model
+            if entry.engine==Engine.compatible.rawValue {
+                selectedAPI=entry.connectionID.flatMap{scope in scope.contains(":") ? String(scope.prefix(while:{$0 != ":"})):nil}
+                if selectedAPI==nil && AppsGateway.valid(apiBase) {gatewayModel=entry.model}
+            }
+        }
         request = restoringConversationOnly ? "" : entry.prompt
         if restoringConversationOnly { currentPrompt = "" }
         restoringConversationOnly = false
@@ -582,7 +588,7 @@ struct Panel: View {
         let provider = engine
         let secret = key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !secret.isEmpty, keychainSaving.insert(provider).inserted else { return }
-        let entry = KeychainEntry.porubot(provider.keyName)
+        let entry = connections.nativeEntry(provider)
         keychainMessage[provider] = tr("Сохраняю ключ…", "Saving key…")
         DispatchQueue.global(qos: .userInitiated).async {
             let result = entry.save(secret).flatMap {
@@ -593,6 +599,7 @@ struct Panel: View {
                 switch result {
                 case .success:
                     UserDefaults.standard.removeObject(forKey: autoloadSetting(provider))
+                    connections.remember(provider)
                     var entries = linkedEntries
                     entries[provider.keyName] = entry
                     if let encoded = try? JSONEncoder().encode(entries) { keychainEntries = encoded }
@@ -609,7 +616,8 @@ struct Panel: View {
     private func loadKeychain(for provider: Engine) {
         guard provider != .compatible else { return }
         let linked = linkedEntries[provider.keyName]
-        let entry = linked ?? KeychainEntry.porubot(provider.keyName)
+        let native = connections.rows.first{$0.id=="legacy-"+provider.keyName}
+        let entry = linked != nil && linked != KeychainEntry.porubot(provider.keyName) ? linked! : native?.entry ?? KeychainEntry.porubot(provider.keyName)
         guard !UserDefaults.standard.bool(forKey: autoloadSetting(provider)),
               keys[provider] == nil, keychainLoading.insert(provider).inserted else { return }
         keychainMessage[provider] = tr("Читаю Связку ключей…", "Reading Keychain…")
@@ -682,7 +690,7 @@ struct Panel: View {
     }
 
     private func routingPrice(_ provider: Engine, model: String) -> Double? {
-        if provider == .router { return unifiedRouterModels.first { $0.id == model }?.indicativeCost }
+
         return LocalRouting.referenceCost(provider: provider, id: model)
     }
 
@@ -690,7 +698,7 @@ struct Panel: View {
 
     private func confirmAutoRoute(_ provider: Engine, model: String, simple: Bool, canShare: Bool,
                                   current: String, restoreTask: Bool = false, repeatedFailure: Bool = false) -> RouteDecision? {
-        if current.hasPrefix(provider.rawValue + " · ") { return canShare ? .withContext : .currentRequest }
+        if provider != .compatible && current.hasPrefix(provider.rawValue + " · ") { return canShare ? .withContext : .currentRequest }
         let alert = NSAlert()
         alert.messageText = tr("Авто · подбор модели", "Auto · model selection")
         let upgrade = simple && !repeatedFailure && !restoreTask && LocalRouting.quality(provider: provider, id: model) != .economical
@@ -734,7 +742,12 @@ struct Panel: View {
 
     private func continueManually(_ prompt: String, on route: (Engine, String), routingID: UUID? = nil) {
         automaticModel = false
-        let choice = UnifiedModel(provider: route.0, name: route.1, id: route.1)
+        let lastScope=chatTurns.last?.connectionID
+        let previous=connections.available.first{$0.scope==lastScope}
+        if route.0 == .compatible && lastScope != nil && previous == nil && lastScope != AppsGateway.scope(apiBase,token:apiKey) {
+            runner.status="Подключение прошлого диалога недоступно";return
+        }
+        let choice = UnifiedModel(provider: route.0, name: route.1, id: route.1,connectionID:previous?.id)
         if route.0 != engine {
             pendingAutoRun = (prompt, choice, mode, true, false, routingID, nil, false, nil)
             switchAgentProvider(to: route.0)
@@ -797,6 +810,14 @@ struct Panel: View {
                 ?? lastConversationRoute
             let blocked = previous.map { !LocalRouting.allowedInAuto($0.0, $0.1) } ?? false
             let current = previous.flatMap { route -> UnifiedModel? in
+                if route.0 == .compatible,let scope=(target ?? turns.last)?.connectionID {
+                    if let row=connections.available.first(where:{$0.scope==scope && $0.models.contains(route.1)}) {
+                        guard !blocked, !LocalRouting.isCoding(task) || row.capabilities.contains("tools"),
+                              row.protocol != "gateway" || LocalRouting.gatewayQuality(route.1) != nil else {return nil}
+                        return .init(provider:.compatible,name:row.title+" · "+route.1,id:route.1,connectionID:row.id)
+                    }
+                    guard scope==AppsGateway.scope(apiBase,token:apiKey) else {return nil}
+                }
                 guard !blocked, route.0 != .compatible || (gatewayConnected && gatewayModels.contains(route.1) && LocalRouting.gatewayQuality(route.1) != nil), (quotaUntil[route.0] ?? .distantPast) <= Date(), isConnected(route.0), route.0 != .gemini || !LocalRouting.retiredGeminiModel(route.1) else { return nil }
                 let id = route.0 == .codex && codexCLIAccount ? LocalRouting.codexModel(route.1, account: true, automatic: true, available: Set(codexModels.map(\.id))) : route.1
                 return .init(provider: route.0, name: id, id: id)
@@ -835,10 +856,12 @@ struct Panel: View {
                 return
             }
             guard let candidate = ranked ?? (decision.escalates ? current : nil) else {
-                RoutingLog.write(id, "no_candidate")
-                if previewOnly { routeNote = tr("Недостаточно данных или нет подходящей модели.", "Insufficient information or no matching model."); return }
-                runner.status = tr("Авто · уточни задачу или подключи подходящую модель.",
-                                   "Auto · clarify the task or connect a suitable model.")
+                let empty = unifiedModels.isEmpty
+                let tools = !empty && LocalRouting.isCoding(task)
+                let reason = empty ? "no-connections" : tools ? "tools-unavailable":"no-matching-tier"
+                RoutingLog.write(id, "no_candidate",["reason":reason])
+                let info = empty ? "Авто · нет включённых подключений. Проверьте CLI, вход и ключи." : tools ? "Авто · нет доступной модели с инструментами нужного класса." : "Авто · нет модели подходящего класса."
+                if previewOnly {routeNote=info} else {runner.status=info}
                 return
             }
             if ranked == nil { RoutingLog.write(id, "escalation_unavailable") }
@@ -862,9 +885,11 @@ struct Panel: View {
             var consent = !quick && !decision.resetsContext
             RoutingLog.write(id, "proposed", ["provider": candidate.provider.rawValue, "model": RoutingLog.model(candidate.id),
                                              "quickGreeting": quick])
+            let targetScope = candidate.connectionID.flatMap { key in connections.available.first{$0.id==key}?.scope } ?? AppsGateway.scope(apiBase,token:apiKey)
+            let changedAPI = candidate.provider == .compatible && turns.last?.connectionID != targetScope
             if let current = lastConversationRoute,
-               LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
-                guard let decision = confirmAutoRoute(candidate.provider, model: candidate.id,
+               changedAPI || LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
+                guard let decision = confirmAutoRoute(candidate.provider, model: candidate.connectionID == nil ? candidate.id : candidate.name,
                                                       simple: kind == .simple, canShare: canShare && !quick && !decision.resetsContext,
                                                       current: current.0.rawValue + " · " + current.1,
                                                       restoreTask: resume != nil,
@@ -877,6 +902,7 @@ struct Panel: View {
                 if decision == .keepCurrent { continueManually(prompt, on: current, routingID: id); return }
                 consent = decision == .withContext
             }
+            if candidate.provider == .compatible {selectedAPI=candidate.connectionID}
             if candidate.provider != engine {
                 ensureConversation(prompt: prompt)
                 pendingAutoRun = (prompt, candidate, mode, consent, quick, id, decision.task, decision.escalates, resume)
@@ -906,6 +932,9 @@ struct Panel: View {
             run()
             return
         }
+        let apiID = routed == nil ? selectedAPI : routed?.connectionID
+        let custom = engine == .compatible ? connections.available.first{$0.id==apiID} : nil
+        if engine == .compatible && apiID != nil && custom == nil {runner.status="Подключение отключено";return}
         let selectedAutomatically = routed?.id
         let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosen = engine
@@ -929,7 +958,7 @@ struct Panel: View {
         let account = accountMode
         let limit = limitTime ? timeout : nil
         let selectedEffort = selectedAutomatically == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
-        let selectedModel = chosen == .compatible && AppsGateway.valid(apiBase) ? (selectedAutomatically ?? gatewayModel) : chosen == .deepseek && name.isEmpty ? "deepseek-flash" : chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
+        let selectedModel = chosen == .compatible && custom == nil && AppsGateway.valid(apiBase) ? (selectedAutomatically ?? gatewayModel) : chosen == .deepseek && name.isEmpty ? "deepseek-flash" : chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
                                                                    in: geminiCatalog)
             : chosen == .codex ? LocalRouting.codexModel(name, account: account, automatic: protectedAuto,
                                                         available: Set(codexModels.map(\.id))) : name
@@ -1011,7 +1040,7 @@ struct Panel: View {
                                                "connection": account ? "account" : "api_key",
                                                "context": resumedID != nil ? "native_session" : priorTurns.isEmpty ? "none" : "excerpt",
                                                "excerptTurns": min((escalation || taskResume != nil) && taskState != nil ? 2 : 5, priorTurns.count)])
-                if chosen == .deepseek, let outgoing {
+                if chosen == .deepseek, !deepSeekCLI, let outgoing {
                     let tools = routed?.direct == true || LocalRouting.directText(outgoing) ? nil :
                         DeepSeekTools(folder: workingFolder, writable: selectedMode != "plan", consent: Self.reviewDeepSeek)
 
@@ -1020,12 +1049,18 @@ struct Panel: View {
                     return
                 }
                 if chosen == .compatible, let outgoing {
-                    if AppsGateway.valid(apiBase) {
-                        startGateway(prompt ?? outgoing, id:selectedModel, writable:selectedMode != "plan")
-                        return
+                    if let custom {
+                        guard connections.available.contains(where:{$0==custom}) else {runner.status="Проверьте подключение";return}
+                        let prior = shareContext ? apiContext(scope:custom.scope,model:selectedModel,destination:custom.title+" · "+(URL(string:custom.baseURL)?.host ?? "")) : []
+                        let project = custom.capabilities.contains("tools") && !workingFolder.isEmpty ? DeepSeekTools(folder:workingFolder,writable:selectedMode != "plan",consent:Self.reviewDeepSeek):nil
+                        runner.chat(base:custom.endpoint,key:connections.key(custom),model:selectedModel,prompt:prompt ?? outgoing,original:prompt ?? outgoing,folder:workingFolder,timeout:limit,connection:custom,prior:prior,scope:custom.scope,tools:project)
+                    } else if AppsGateway.valid(apiBase) {
+                        startGateway(prompt ?? outgoing, id:selectedModel, writable:selectedMode != "plan",share:shareContext)
+                    } else {
+                        let scope=AppsGateway.scope(apiBase,token:apiKey)
+                        let prior=shareContext ? apiContext(scope:scope,model:selectedModel,destination:URL(string:apiBase)?.host ?? "API"):[]
+                        runner.chat(base:apiBase,key:apiKey,model:selectedModel,prompt:prompt ?? outgoing,original:prompt ?? outgoing,folder:workingFolder,timeout:limit,prior:prior,scope:scope,desktop:selectedMode != "plan")
                     }
-                    runner.chat(base: apiBase, key: apiKey, model: selectedModel, prompt: prompt ?? outgoing,
-                                original: prompt ?? outgoing, folder: workingFolder, timeout: limit, desktop: selectedMode != "plan")
                     return
                 }
                 runner.start(engine: chosen, path: executable, folder: prompt == nil ? "" : workingFolder,
@@ -1050,7 +1085,7 @@ struct Panel: View {
             }
             runTask(initialConsent, routingID)
         }
-        if chosen == .compatible || chosen == .deepseek { run("") } else if let executable = chosen.resolve(preferred) {
+        if chosen == .compatible || (chosen == .deepseek && !deepSeekCLI) { run("") } else if let executable = chosen.resolve(preferred) {
             run(executable)
         } else {
             runner.install(chosen) {
@@ -1237,12 +1272,19 @@ struct Panel: View {
     }
 
     @State private var apiBase = UserDefaults.standard.string(forKey: "AppsScriptGatewayURL") ?? ""
+    @ObservedObject private var connections=ConnectionStore.shared
+    @AppStorage("selectedAPIConnection") private var selectedAPI:String?
+    @State private var showProviders=false
+    @AppStorage("deepSeekMaxTokens") private var deepSeekMaxTokens=16384
+    @AppStorage("deepSeekCLI") private var deepSeekCLI=false
     @State private var apiKey = ""
+    private var activeAPI:Connection? { connections.available.first{$0.id==selectedAPI} }
+
     @AppStorage("gatewayModelID") private var gatewayModel = "gemini-3.8-flash"
     @State private var gatewayModels: [String] = []
     @State private var gatewayNotice = ""
     @State private var gatewayFiles = false
-    @AppStorage("gatewayAutoRetry") private var gatewayRetry = true
+    @AppStorage("gatewayAutoRetry") private var gatewayRetry = false
     @State private var showGateway = false
     @State private var gatewayPrompt: String?
     private var gatewayConnected: Bool {
@@ -1257,6 +1299,7 @@ struct Panel: View {
             TextField("https://script.google.com/macros/s/…/exec",text:$apiBase)
                 .onChange(of:apiBase) { _ in apiKey = ""; gatewayModels = []; gatewayFiles = false }
             SecureField("GATEWAY_SECRET",text:$apiKey)
+            Text("Владелец скрипта и Google видят запросы, ответы и файлы. Обход региональных ограничений может нарушать условия Google.").font(.caption)
             TextField(tr("Модель шлюза","Gateway model"),text:$gatewayModel)
             if !gatewayModels.isEmpty {
                 Text(tr("Модели доступны в общем списке.", "Models are in the main picker.")).font(.caption)
@@ -1272,10 +1315,27 @@ struct Panel: View {
 
     }
 
-    private func startGateway(_ prompt: String, id: String, writable: Bool) {
+    private func apiContext(scope:String,model:String,destination:String)->[[String:Any]] {
+        let turns=chatTurns
+        let recent=Connection.context(turns,group:conversationID,folder:folder,id:scope)
+        guard recent.isEmpty, !automaticModel else {return recent}
+        let old=Connection.legacyTurns(turns,group:conversationID,folder:folder,model:model,scope:scope)
+        guard !old.isEmpty else {return []}
+        let alert=NSAlert()
+        alert.messageText="Передать предыдущие сообщения из 4.0?"
+        alert.informativeText="В старой истории не указан адрес подключения. Отправить до 12 пар сообщений из этого диалога в "+destination+" · "+model+"?"
+        alert.addButton(withTitle:"Только текущий запрос")
+        alert.addButton(withTitle:"Передать историю")
+        guard alert.runModal() == .alertSecondButtonReturn else {return []}
+        return Connection.context(old,group:conversationID,folder:folder,id:scope)
+    }
+
+    private func startGateway(_ prompt: String, id: String, writable: Bool, share:Bool=false) {
+        let scope=AppsGateway.scope(apiBase,token:apiKey)
+        let prior=share ? apiContext(scope:scope,model:id,destination:"Apps Script Gateway"):[]
         let project = gatewayFiles && !folder.isEmpty ? DeepSeekTools(folder: folder, writable: writable, consent: Self.reviewDeepSeek) : nil
         runner.chat(base:apiBase,key:apiKey,model:id,prompt:prompt,original:prompt,folder:folder,
-                    timeout:limitTime ? timeout : nil,tools:project,desktop:writable)
+                    timeout:limitTime ? timeout : nil,prior:prior,scope:scope,tools:project,desktop:writable)
     }
     @AppStorage("autoSelectTaskModel") private var automaticModel = false
     @State private var showConnectionSettings = UserDefaults.standard.string(forKey: "AppsScriptGatewayURL") != nil && UserDefaults.standard.string(forKey:"agentEngine") == Engine.compatible.rawValue
@@ -1297,7 +1357,7 @@ struct Panel: View {
     @State private var conversationWorkspace: String?
     @State private var conversationTitle: String?
     @State private var runningConversationID: UUID?
-    private var routingSecrets: [String] { Array(keys.values) + Engine.allCases.compactMap { Engine.inherited[$0.keyName] } }
+    private var routingSecrets: [String] { [apiKey] + connections.available.map{connections.key($0)} + Array(keys.values) + Engine.allCases.compactMap { Engine.inherited[$0.keyName] } }
     @AppStorage("allowAgentWeb") private var allowAgentWeb = false
 
     private func cancelConversationLoad() {
@@ -1474,7 +1534,9 @@ struct Panel: View {
         let name: String
         let id: String
         var direct = false
-        var key: String { provider.rawValue + "/" + id }
+        var route:Route {Route(connectionID:connectionID ?? provider.rawValue,modelID:id)}
+        var connectionID:String? = nil
+        var key: String { route.connectionID + "/" + route.modelID }
 
         var economy: Bool {
             let model = id.lowercased()
@@ -1488,7 +1550,6 @@ struct Panel: View {
 
     @State private var unifiedCodexModels: [CodexConnection.Model] = []
     @State private var unifiedGeminiModels: [ModelChoice] = []
-    @State private var unifiedRouterModels: [RouterModelIndex.Model] = []
     @State private var showFallbackSettings = false
     @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
     @AppStorage("shareFallbackContext") private var shareFallbackContext = false
@@ -1498,11 +1559,12 @@ struct Panel: View {
     @State private var modelSearch = ""
 
     private func isConnected(_ provider: Engine) -> Bool {
+        if provider != .compatible && provider != .deepseek && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil {return false}
         if provider == .compatible { return !apiKey.isEmpty && !apiBase.isEmpty }
         let secret = (keys[provider] ?? Engine.inherited[provider.keyName] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         switch provider {
         case .codex where codexCLIAccount:
-            return unifiedCodexSignedIn || codexCatalog?.signedIn == true
+            return Engine.codex.resolve(cliPaths[provider.rawValue] ?? "") != nil && (codexCatalog?.signedIn ?? unifiedCodexSignedIn)
         case .gemini where antigravityCLIAccount ?? legacyCLIAccount:
             return Engine.gemini.resolve(cliPaths[provider.rawValue] ?? "") != nil
         case .claude where claudeCLIAccount ?? legacyCLIAccount:
@@ -1512,14 +1574,14 @@ struct Panel: View {
         }
     }
 
-    @State private var unifiedCodexSignedIn = false
+    @State private var unifiedCodexSignedIn = true
 
     private var catalogRows: [UnifiedModel] {
         let routes = unifiedModels
         guard gatewayConnected else { return routes }
         var seen = Set<String>()
         return routes.filter { m in
-            guard m.provider == .gemini || m.provider == .compatible,
+            guard m.connectionID == nil, m.provider == .gemini || m.provider == .compatible,
                   let id = LocalRouting.gatewayMatch(m.id, catalog:gatewayModels) else { return true }
             return seen.insert(id).inserted
         }
@@ -1546,7 +1608,10 @@ struct Panel: View {
 
     private var unifiedModels: [UnifiedModel] {
         var seen = Set<String>()
-        return Engine.allCases.filter { isConnected($0) }.flatMap { provider -> [UnifiedModel] in
+        let external = connections.available.flatMap { row in
+            row.models.map { UnifiedModel(provider:.compatible,name:row.title+" · "+$0,id:$0,connectionID:row.id) }
+        }
+        let native = Engine.allCases.filter { $0 != .router && isConnected($0) }.flatMap { provider -> [UnifiedModel] in
             if provider == .compatible && gatewayConnected {
                 let ids = gatewayModels.isEmpty ? [gatewayModel] : gatewayModels
                 return ids.filter { !$0.isEmpty }.map { UnifiedModel(provider:provider,name:$0,id:$0) }
@@ -1554,7 +1619,7 @@ struct Panel: View {
             let presets: [String]
             switch provider {
             case .gemini: presets = geminiCatalog.isEmpty ? [ModelChoice.knownFlash.selector] : []
-            case .codex: presets = codexCLIAccount ? [] : ["gpt-5.4-mini", "gpt-5.4"]
+            case .codex: presets = codexCLIAccount && !codexModels.isEmpty ? [] : ["gpt-5.4-mini", "gpt-5.4"]
             default: presets = provider.presets
             }
             var available = presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
@@ -1563,25 +1628,25 @@ struct Panel: View {
                 available += geminiCatalog.map { UnifiedModel(provider: provider, name: $0.label, id: $0.selector) }
             case .codex where codexCLIAccount:
                 available += codexModels.map { UnifiedModel(provider: provider, name: $0.displayName, id: $0.id) }
-            case .router:
-                available += unifiedRouterModels.map { UnifiedModel(provider: provider, name: $0.id, id: $0.id) }
             default: break
             }
-            let settings = settingsByEngine.filter { $0.key.hasPrefix(provider.rawValue + ".") && !$0.key.hasSuffix(".image") }
+            let savedSettings = settingsByEngine.filter { $0.key.hasPrefix(provider.rawValue + ".") && !$0.key.hasSuffix(".image") }
             if provider != .codex || !codexCLIAccount {
-                available += settings.values.map { UnifiedModel(provider: provider, name: $0.model, id: $0.model) }
+                available += LocalRouting.savedModels(savedSettings.map { (key: $0.key, model: $0.value.model) })
+                    .map { UnifiedModel(provider: provider, name: $0, id: $0) }
             }
             return available + [UnifiedModel(provider: provider, name: tr("По умолчанию", "Default"), id: "")]
-        }.filter { choice in
+        }
+        return (native+external).filter { choice in
             (choice.provider != .gemini || !LocalRouting.retiredGeminiModel(choice.id, label: choice.name))
                 && seen.insert(choice.key).inserted
         }
     }
 
     private func refreshUnifiedModels() async {
-        for provider in Engine.allCases { loadKeychain(for: provider) }
+        for provider in Engine.allCases where provider != .router { loadKeychain(for: provider) }
         refreshGeminiRoutingCatalog()
-        async let routerIDs = RouterModelIndex.load()
+
         let executable = codexExecutable
         if let executable, codexCLIAccount {
             if let catalog = await Task.detached(operation: {
@@ -1591,8 +1656,7 @@ struct Panel: View {
                 unifiedCodexSignedIn = catalog.signedIn
             }
         }
-        let ids = await routerIDs
-        if !Task.isCancelled { unifiedRouterModels = ids }
+
     }
 
     private func refreshGeminiRoutingCatalog() {
@@ -1629,9 +1693,13 @@ struct Panel: View {
         let short = !escalating && kind == .simple && minimumQuality == 0 && LocalRouting.directText(text)
         let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality, Double?)? in
             if !LocalRouting.allowedInAuto(choice.provider, choice.id) { return nil }
-            if choice.provider == .compatible {
+            let custom=connections.available.first{$0.id==choice.connectionID}
+            if let custom {
+                if LocalRouting.isCoding(text) && !custom.capabilities.contains("tools") {excluded["tools",default:0]+=1;return nil}
+                if custom.protocol=="gateway" && LocalRouting.gatewayQuality(choice.id)==nil {return nil}
+            } else if choice.provider == .compatible {
                 guard gatewayConnected, gatewayModels.contains(choice.id), LocalRouting.gatewayQuality(choice.id) != nil else { return nil }
-                if LocalRouting.isCoding(text) && !gatewayFiles { return nil }
+                if LocalRouting.isCoding(text) && !gatewayFiles { excluded["tools",default:0]+=1;return nil }
             }
             if (quotaUntil[choice.provider] ?? .distantPast) > Date() { return nil }
             if reserve && !subscription(choice.provider) && !fallbackProviders.isEmpty && !fallbackProviders.contains(choice.provider.rawValue) { return nil }
@@ -1645,10 +1713,9 @@ struct Panel: View {
             }
             let id = choice.provider == .gemini ? ModelChoice.resolve(choice.id, effort: "", in: geminiCatalog) : choice.id
             let paired = choice.provider == .gemini && LocalRouting.gatewayMatch(id,catalog:gatewayModels) != nil
-            guard let quality = (paired ? LocalRouting.gatewayQuality(id) : nil) ?? LocalRouting.quality(provider: choice.provider, id: id, label: choice.name) else {
-                excluded[choice.provider.rawValue + ":unclassified", default: 0] += 1
-                return nil
-            }
+            let known=(paired ? LocalRouting.gatewayQuality(id) : nil) ?? LocalRouting.quality(provider:choice.provider,id:id,label:choice.name)
+            guard known != nil || Connection.textModel(id) else {excluded["not-text",default:0]+=1;return nil}
+            let quality = known ?? Connection.tier(id,custom?.tierOverride)
             if choice.provider == .gemini, let variant = catalog.first(where: { $0.selector == id }), !variant.effort.isEmpty,
                id != ModelChoice.resolve(variant.name, effort: quality == .economical ? "low" : "medium", in: catalog) {
                 return nil
@@ -1660,7 +1727,7 @@ struct Panel: View {
                                  "reason": reason, "referenceUSD": price as Any? ?? NSNull()])
                 return nil
             }
-            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id), quality, price)
+            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id,connectionID:choice.connectionID), quality, price)
         }.sorted { lhs, rhs in
             let left = subscription(lhs.0.provider), right = subscription(rhs.0.provider)
             if left != right { return left }
@@ -1693,7 +1760,9 @@ struct Panel: View {
                                  escalating: escalating, repeatedTests: repeatedTests)
         }
         let ranked: [[String: Any]] = choices.map { choice, quality, price in
-            ["provider": choice.provider.rawValue, "model": RoutingLog.model(choice.id), "quality": String(describing: quality),
+            ["provider": choice.provider.rawValue, "connectionID":choice.connectionID ?? choice.provider.rawValue,
+             "reason":LocalRouting.quality(provider:choice.provider,id:choice.id,label:choice.name)==nil ? "unknown-model-fallback":"known-model",
+             "model": RoutingLog.model(choice.id), "quality": String(describing: quality),
              "tier": LocalRouting.tier(for: kind, quality: quality, escalating: escalating), "referenceUSD": price as Any? ?? NSNull()]
         }
         RoutingLog.write(routingID, "ranking", ["ranked": ranked, "excluded": excluded, "rejected": rejected,
@@ -1769,7 +1838,8 @@ struct Panel: View {
         guard !loadingConversation else { return }
         automaticModel = false
         if engine != choice.provider { switchAgentProvider(to: choice.provider) }
-        if choice.provider == .compatible && gatewayConnected { gatewayModel = choice.id }
+        selectedAPI=choice.connectionID
+        if choice.connectionID==nil && choice.provider == .compatible && gatewayConnected { gatewayModel = choice.id }
         model = choice.id
         effort = ""
         showUnifiedModels = false
@@ -1799,6 +1869,20 @@ struct Panel: View {
 
     private var connectionSettings: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Button("Провайдеры · Сторонние API"){showProviders=true}
+                .sheet(isPresented:$showProviders){ProviderEditor(store:connections){ row in
+                    selectUnifiedModel(UnifiedModel(provider:.compatible,name:row.title,id:row.models[0],connectionID:row.id))
+                    showConnectionSettings=false
+                }}
+            if engine == .deepseek {
+                Stepper("Максимум токенов · \(deepSeekMaxTokens)",value:$deepSeekMaxTokens,in:256...16384,step:256)
+                Toggle("Использовать Claude CLI",isOn:$deepSeekCLI)
+            }
+            if engine == .gemini {
+                Text(engine.resolve(cliPaths[engine.rawValue] ?? "") == nil ? "CLI agy не найден" :
+                    !accountMode && key.wrappedValue.isEmpty ? "Не указан ключ AI Studio" :
+                    !geminiCatalog.isEmpty ? "Получен каталог agy" : "CLI установлен · авторизация ещё не подтверждена").font(.caption)
+            }
             Text(tr("Подключение", "Connection") + " · " + engine.rawValue).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
             if engine.supportsAccount && (!imageMode || engine == .codex) {
                 Picker(tr("Вход", "Sign-in"), selection: useCLIAccount) {
@@ -1807,7 +1891,11 @@ struct Panel: View {
                 }
                 .disabled(runner.working)
             }
-            if engine == .compatible {
+            if engine == .compatible, let activeAPI {
+                Text(activeAPI.title+" · "+activeAPI.protocol)
+                Text("Моделей: "+String(activeAPI.models.count))
+                Button("Перейти к разовому подключению"){selectedAPI=nil;model=""}
+            } else if engine == .compatible {
                 Button("Google AI Studio · Gemini API") {
                     apiKey = ""
                     showGateway = false
@@ -2279,7 +2367,7 @@ struct Panel: View {
     private var engineRoutingPicker: some View {
         Picker(tr("Движок", "Engine"), selection: routingEngineSelection) {
             Text(tr("Авто", "Auto")).tag("auto")
-            ForEach(Engine.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) }
+            ForEach(Engine.allCases.filter{$0 != .router}, id: \.self) { Text($0 == .compatible ? "Сторонние API":$0.rawValue).tag($0.rawValue) }
         }.pickerStyle(.menu).tint(.primary).disabled(editorDirty || runner.working)
     }
 
@@ -2535,7 +2623,7 @@ struct Panel: View {
                             Text(tr("Картинка", "Image")).tag(true)
                         }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working).fixedSize()
                         if isChatLayout {
-                            Button(automaticModel ? tr("Авто", "Auto") : (engine == .compatible && AppsGateway.valid(apiBase) ? gatewayModel : (model.isEmpty ? engine.rawValue : model))) {
+                            Button(automaticModel ? tr("Авто", "Auto") : (engine == .compatible && activeAPI != nil ? (activeAPI?.title ?? "")+" · "+model : engine == .compatible && AppsGateway.valid(apiBase) ? gatewayModel : (model.isEmpty ? engine.rawValue : model))) {
                                 showUnifiedModels = true
                             }.disabled(runner.working || loadingConversation).focused($modelButtonFocused).lineLimit(1)
                             Menu {
@@ -2570,7 +2658,7 @@ struct Panel: View {
                                     .lineLimit(1).truncationMode(.middle)
                             }.help(folder).disabled(runner.working || editorDirty)
                             Spacer()
-                            if engine == .compatible && !automaticModel { Button(AppsGateway.valid(apiBase) ? "Gateway" : tr("Только чат · подключение", "Chat only · connection")) { showConnectionSettings = true }.disabled(runner.working) } else { Label(mode == "plan" ? tr("Только чтение", "Read only") :
+                            if engine == .compatible && !automaticModel { Button(activeAPI?.title ?? (AppsGateway.valid(apiBase) ? "Gateway" : tr("Подключение", "Connection"))) { showConnectionSettings = true }.disabled(runner.working) } else { Label(mode == "plan" ? tr("Только чтение", "Read only") :
                                 allFoldersEnabled && !automaticModel && engine != .deepseek ? tr("Все папки", "All folders") : tr("Правки в проекте", "Project edits"),
                                   systemImage: mode == "plan" ? "eye" : "pencil")
                                 .foregroundStyle(.secondary) }
@@ -2704,18 +2792,16 @@ struct Panel: View {
             guard AppsGateway.valid(apiBase), apiKey.count >= 32 else { return }
             do {
                 try await Task.sleep(nanoseconds: 800_000_000)
-                let ids = try await AppsGateway.catalog(apiBase,key:apiKey)
+                let (ids,warnings) = try await AppsGateway.list(apiBase,key:apiKey)
                 guard !Task.isCancelled else { return }
                 gatewayModels = Array(Set(ids)).sorted()
                 if !ids.contains(gatewayModel), let first = gatewayModels.first(where: { LocalRouting.gatewayQuality($0) == .economical }) ?? gatewayModels.first {
                     gatewayModel = first
                 }
-                gatewayNotice = ids.isEmpty ? tr("Нет разрешённых моделей", "No allowed models") : tr("Моделей: ", "Models: ") + String(ids.count)
+                gatewayNotice = ids.isEmpty ? tr("Нет разрешённых моделей", "No allowed models") : tr("Моделей: ", "Models: ") + String(ids.count) + " " + warnings.joined(separator:", ")
             } catch {
                 if !Task.isCancelled {
-                    gatewayNotice = (error as? URLError)?.code == .unsupportedURL
-                        ? tr("Для каталога обновите Code.gs. Ручной ID работает.", "Update Code.gs for the catalog. Manual IDs still work.")
-                        : tr("Каталог недоступен. Проверьте адрес и секрет.", "Catalog unavailable. Check URL and secret.")
+                    gatewayNotice = APIProblem.describe(error)
                 }
             }
         }

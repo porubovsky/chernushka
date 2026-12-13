@@ -403,5 +403,6 @@ enum RouterModelIndex {
               (response as? HTTPURLResponse)?.statusCode == 200,
               let catalog = try? JSONDecoder().decode(Catalog.self, from: data) else { return [] }
         return catalog.data.filter { $0.supported_parameters?.contains("tools") == true }
+            .sorted { $0.id < $1.id }
     }
 }

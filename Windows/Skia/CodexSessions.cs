@@ -18,9 +18,7 @@ static class CodexSessions
         start.ArgumentList.Add("app-server");
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add("model_provider=\"openai\"");
-        foreach (var name in new[] { "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_BASE_URL" })
-            start.Environment.Remove(name);
-
+        Agent.PrepareCli(start);
         using var process = Process.Start(start) ?? throw new IOException("Could not launch Codex CLI.");
         var stderr = process.StandardError.ReadToEndAsync(token);
         int requestId = 0;

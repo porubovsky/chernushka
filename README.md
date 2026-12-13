@@ -29,7 +29,7 @@
 | Claude Code | Anthropic | Аккаунт CLI |
 | [Gateway](Gateway/README.md) | Gemini и DeepSeek через Apps Script | Файлы проекта, тесты и сборка с подтверждением команд |
 | DeepSeek | Прямое подключение без CLI | Требуется API-ключ |
-| OpenRouter через Claude Code | OpenRouter | Требуется API-ключ |
+| Сторонние API | OpenAI, Anthropic, OpenRouter, локальные серверы | Отдельный ключ и каталог на подключение |
 
 Для «Аккаунта CLI» кнопка «Как войти…» покажет команду входа. В режиме «ChatGPT» на macOS Chernushka использует текущую сессию Codex CLI. Если сессии ещё нет, кнопка «Войти через ChatGPT…» откроет вход в браузере.
 

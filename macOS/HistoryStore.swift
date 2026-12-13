@@ -16,6 +16,7 @@ struct HistoryEntry: Codable, Equatable, Identifiable {
     var imagePath: String? = nil
     var routingTask: LocalRouting.TaskState? = nil
     var conversationID: UUID? = nil
+    var connectionID: String? = nil
     var pytestRuns: [PytestRun]? = nil
 
     static func conversationTurns(_ entries: [Self], id: UUID, workspace: String, segmentKeys: Set<String>) -> [Self] {
@@ -53,8 +54,7 @@ enum ConversationHandoff {
 
 @MainActor
 final class HistoryStore: ObservableObject {
-    static let shared = HistoryStore(fileURL: FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Chernushka Preview/history.json"))
+    static let shared = HistoryStore(fileURL: AppFiles.directory.appendingPathComponent("history.json"))
 
     @Published private(set) var entries: [HistoryEntry] = []
     @Published private(set) var error: String?
@@ -113,8 +113,7 @@ enum RoutingLog {
     #else
     private static let filename = "routing.jsonl"
     #endif
-    static let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Chernushka Preview").appendingPathComponent(filename)
+    static let url = AppFiles.directory.appendingPathComponent(filename)
     private static let limit: UInt64 = 2 * 1024 * 1024
     private static let lock = NSLock()
 
@@ -164,4 +163,17 @@ enum RoutingLog {
             try handle.write(contentsOf: data)
         } catch { }
     }
+}
+
+enum AppFiles {
+    static let directory: URL = {
+        let fm = FileManager.default
+        let base = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        let folder = base.appendingPathComponent("Chernushka")
+        let old = base.appendingPathComponent("Chernushka Preview")
+        if fm.fileExists(atPath:old.path), !fm.fileExists(atPath:folder.path) {
+            do { try fm.copyItem(at:old,to:folder) } catch { return old }
+        }
+        return folder
+    }()
 }

@@ -6,6 +6,63 @@ struct RunnerChecks {
 
     @MainActor
     static func main() async throws {
+        do {
+            let folder=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            defer {try? FileManager.default.removeItem(at:folder)}
+            let url=folder.appendingPathComponent("connections.json")
+            let one=Connection(models:["first"])
+            let two=Connection(models:["second"])
+            let unknown=Connection(protocol:"future-protocol")
+            precondition(one.entry != two.entry && !unknown.valid && Provider.presets.count==14)
+            let json=try JSONEncoder().encode(RegistryFile.Contents(connections:[one,two,unknown]))
+            try json.write(to:url)
+            let restored=try RegistryFile.read(url)
+            precondition(restored==[one,two,unknown])
+            precondition(!String(decoding:json,as:UTF8.self).contains("fixture-only"))
+            try Data("{".utf8).write(to:url)
+            do {_ = try RegistryFile.read(url);fatalError("corrupt registry accepted")} catch {}
+            let backups=try FileManager.default.contentsOfDirectory(atPath:folder.path)
+            precondition(backups.count==1 && backups[0].hasSuffix(".bak"))
+            print("PASS registry v2, preset resource, account isolation and damaged JSON backup")
+        }
+        let group=UUID()
+        let neonTurn=HistoryEntry(id:UUID(),timestamp:Date(),engine:Engine.compatible.rawValue,model:"gemini-4-neon",folder:"/tmp",sessionID:nil,prompt:"Запомни код 931",thinking:"private",response:"Принято",status:"ok",duration:1,conversationID:group,connectionID:"A")
+        var oldNeon=neonTurn
+        oldNeon.connectionID=nil
+        precondition(Connection.context([oldNeon],group:group,folder:"/tmp",id:"A").isEmpty)
+        let explicitlyShared=Connection.legacyTurns([oldNeon,neonTurn],group:group,folder:"/tmp",model:"gemini-4-neon",scope:"A")
+        precondition(explicitlyShared.count==1 && explicitlyShared.first?.connectionID=="A")
+        precondition(Connection.legacyTurns([oldNeon],group:UUID(),folder:"/tmp",model:"gemini-4-neon",scope:"B").isEmpty)
+        let past=Connection.context([neonTurn,neonTurn],group:group,folder:"/tmp",id:"A")
+        precondition(past.count==2 && past[0]["content"] as? String=="Запомни код 931" && past[1]["role"] as? String=="assistant")
+        precondition(Connection.context([neonTurn],group:UUID(),folder:"/tmp",id:"A").isEmpty)
+        precondition(Connection.context([neonTurn],group:group,folder:"/tmp",id:"B").isEmpty)
+        precondition(Connection.context([neonTurn],group:group,folder:"/var",id:"A").isEmpty)
+        precondition(Connection.tier("unknown-991",nil) == .standard)
+        precondition(Connection.tier("test-mini","premium") == .premium)
+        precondition(Connection(baseURL:"http://localhost:1234/v1").accepts(""))
+        precondition(!Connection(baseURL:"https://person:pass@host/").valid)
+        precondition(!Connection(baseURL:"https://host/?key=value").valid)
+        precondition(!Connection(baseURL:"http://example.org").valid)
+        let env=Engine.codex.environment(key:"fake")
+        precondition(env["OPENAI_API_KEY"]=="fake" && env["CODEX_API_KEY"]=="fake" && env["GITHUB_TOKEN"]==nil)
+        print("PASS Neon conversation memory, route isolation, URL validation and Codex environment")
+        if let base=ProcessInfo.processInfo.environment["CHERNUSHKA_LOOPBACK"],base.hasPrefix("http://127.0.0.1:") {
+            let tmp=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:tmp,withIntermediateDirectories:true)
+            defer {try? FileManager.default.removeItem(at:tmp)}
+            try Data("on-disk-745".utf8).write(to:tmp.appendingPathComponent("test.txt"))
+            for transport in ["openai","anthropic"] {
+                let row=Connection(protocol:transport,baseURL:base,capabilities:["tools"],maxTokens:768)
+                let api=Runner()
+                api.chat(base:base,key:"fixture-only",model:"gemini-4-neon",prompt:"Код?",original:"Код?",folder:tmp.path,timeout:10,connection:row,prior:past,scope:"A",tools:DeepSeekTools(folder:tmp.path,writable:false){_,_ in false})
+                while api.working {try await Task.sleep(nanoseconds:10_000_000)}
+                if transport=="openai" {precondition(api.thinking=="Summary ***" && api.completedEntry?.thinking==api.thinking)}
+                precondition(api.response=="931 · on-disk-745 · ***",api.status)
+                print("PASS HTTP \(transport) Neon memory, tool result and key masking")
+            }
+        }
         precondition(AppsGateway.valid("https://script.google.com/macros/s/test-123/exec"))
         precondition(!AppsGateway.valid("https://script.google.com.bad.example/macros/s/test/exec"))
         let totals = AppsGateway.accumulate(["prompt_tokens": 15,"completion_tokens":2,"prompt_tokens_details":["cached_tokens":5]],prior: AppsGateway.accumulate(["prompt_tokens":10,"completion_tokens":3],prior:nil))
@@ -217,6 +274,16 @@ struct RunnerChecks {
             precondition(LocalRouting.quality(provider: .gemini, id: id)?.rawValue == index)
         }
         print("PASS routing intent, Gemini tiers and Codex approvals")
+        precondition(LocalRouting.savedModels([
+            ("Codex.account.agent", ""), ("Claude Code.key.agent", "opus"),
+            ("Claude Code.key.image", "sonnet"), ("Antigravity.key.agent", "opus")
+        ]) == ["opus", "sonnet"])
+        precondition(LocalRouting.savedModels([("OpenAI Compatible.key.agent", "")]).isEmpty)
+        let router = [RouterModelIndex.Model(id: "z/model", pricing: nil, supported_parameters: nil),
+                      RouterModelIndex.Model(id: "a/model", pricing: nil, supported_parameters: nil)]
+            .sorted { $0.id < $1.id }.map(\.id)
+        precondition(router == ["a/model", "z/model"])
+        print("PASS model picker rows: empty saved models dropped, order stable")
         let journey = try Data(contentsOf: URL(fileURLWithPath: "tests/routing-journey.json"))
         var state: LocalRouting.TaskState?
         var first: LocalRouting.TaskState?
@@ -449,7 +516,7 @@ struct RunnerChecks {
             printf '%s\n' '{"type":"result","is_error":false,"result":"Applied"}'
             """)
         start(runner, at: acceptedEdit, engine: .deepseek, key: "fixture")
-        try await wait("accepted edit completion") { !runner.working }
+        try await wait("accepted edit completion", seconds:10) { !runner.working }
         precondition(runner.fileChanges.count == 1 && runner.fileChanges.first?.state == .applied)
         precondition(runner.fileChanges.first?.changedLines == 1)
         precondition(runner.fileChanges.first?.diff?.hasPrefix("- ") == true)

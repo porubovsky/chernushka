@@ -27,7 +27,7 @@ record Engine(string Name, string Binary, string Key, string Installer, string[]
     public bool Compatible => Name == "OpenAI Compatible";
     public bool SupportsAccount => !Compatible && !Router && !DeepSeek;
     public bool Router => Name == "OpenRouter";
-    public override string ToString() => Name;
+    public override string ToString() => Compatible ? T("Сторонние API","External APIs") : Name;
 
     public string? Find()
     {
@@ -39,8 +39,10 @@ record Engine(string Name, string Binary, string Key, string Installer, string[]
             Path.Combine(home, ".local", "bin", "agy"),
             Path.Combine(appData, "Programs", "OpenAI", "Codex", "bin")
         ];
-        return roots.Concat(path).Where(p => !string.IsNullOrWhiteSpace(p))
-            .Select(p => Path.Combine(p.Trim('"'), Binary + ".exe")).FirstOrDefault(File.Exists);
+        var extensions = new[]{".exe"}.Concat((Environment.GetEnvironmentVariable("PATHEXT")??"").ToLowerInvariant().Split(';'))
+            .Concat([".cmd",".bat",".ps1"]).Where(x=>x is ".exe" or ".cmd" or ".bat" or ".ps1").Distinct();
+        return roots.Concat(path).Select(p=>p.Trim().Trim('"')).Where(Path.IsPathFullyQualified)
+            .SelectMany(p=>extensions.Select(ext=>Path.Combine(p,Binary+ext))).FirstOrDefault(File.Exists);
     }
 }
 
@@ -70,13 +72,23 @@ record SavedSession(string Id, string Engine, string Folder, string Title, Guid?
 
 }
 record RoutingTask(Guid Id, int Kind, string Anchor, bool Active, string? TestFailure = null);
-record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null);
+record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null, string? ConnectionID=null);
 
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
-    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = true, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null, bool AutomaticQuotaRetry = true, string CodexApproval = "automatic", bool PreferGemini = false, bool DirectShortText = false, string? GatewayUrl=null, string? GatewayModel=null, bool GatewayRetry=true)
+    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = true, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null, bool AutomaticQuotaRetry = true, string CodexApproval = "automatic", bool PreferGemini = false, bool DirectShortText = false, string? GatewayUrl=null, string? GatewayModel=null, bool GatewayRetry=false, int DeepSeekMaxTokens=16384, bool DeepSeekCli=false,string? SelectedAPI=null)
 {
-    private static readonly string DirectoryPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Chernushka 4 Preview");
+    internal static readonly string DirectoryPath = DataDirectory();
+    private static string DataDirectory()
+    {
+        var root=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var target=Path.Combine(root,"Chernushka");
+        var old=Path.Combine(root,"Chernushka 4 Preview");
+        if (!Directory.Exists(target) && Directory.Exists(old)) {
+            try { Directory.Move(old,target); } catch(IOException) { if(!Directory.Exists(target)) return old; }
+            catch(UnauthorizedAccessException) { return old; }
+        }
+        return target;
+    }
     private static string Config => Path.Combine(DirectoryPath, "settings.json");
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     public static Settings Read()
@@ -98,15 +110,19 @@ record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideS
     }
     public static string? ReadKey(Engine engine)
     {
+        var path=Path.Combine(DirectoryPath,"connections","legacy-"+engine.Key+".bin");
+        if(File.Exists(path))return Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(path),null,DataProtectionScope.CurrentUser));
+        return ReadLegacyKey(engine);
+    }
+    public static string? ReadLegacyKey(Engine engine)
+    {
         var file = Path.Combine(DirectoryPath, engine.Key + ".bin");
         return File.Exists(file) ? Encoding.UTF8.GetString(ProtectedData.Unprotect(
             File.ReadAllBytes(file), null, DataProtectionScope.CurrentUser)) : null;
     }
     public static void SaveKey(Engine engine, string key)
     {
-        Directory.CreateDirectory(DirectoryPath);
-        File.WriteAllBytes(Path.Combine(DirectoryPath, engine.Key + ".bin"),
-            ProtectedData.Protect(Encoding.UTF8.GetBytes(key), null, DataProtectionScope.CurrentUser));
+        ConnectionStore.Shared.SaveNative(engine,key);
     }
 }
 
@@ -121,13 +137,33 @@ static class Agent
         ["-c", mode == "never" ? "approval_policy=\"never\"" : "approval_policy=\"on-request\"",
          "-c", mode is "manual" or "never" ? "approvals_reviewer=\"user\"" : "approvals_reviewer=\"auto_review\""];
 
-    private static readonly string[] RemovedEnvironment =
-    [
-        "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
-        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
-        "AGY_ADC_AUTH", "OPENAI_IDENTITY_TOKEN_FILE", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"
-    ];
+    internal static void PrepareCli(ProcessStartInfo start)
+    {
+        var safe = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "HOME","USERPROFILE","PATH","PATHEXT","SYSTEMROOT","WINDIR","COMSPEC","APPDATA","LOCALAPPDATA",
+            "TEMP","TMP","TMPDIR","LANG","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"
+        };
+        foreach (var name in start.Environment.Keys.ToArray())
+            if (!safe.Contains(name) && !name.StartsWith("LC_",StringComparison.OrdinalIgnoreCase))
+                start.Environment.Remove(name);
+        string file=start.FileName;
+        string ext=Path.GetExtension(file).ToLowerInvariant();
+        if (ext is ".cmd" or ".bat")
+        {
+            // cmd expands metacharacters even in some quoted arguments. Never interpolate user input.
+            var words=new[]{file}.Concat(start.ArgumentList).ToArray();
+            if (words.Any(v=>v.IndexOfAny(['%','!', '\r','\n'])>=0 || v.Contains('"') && v.IndexOfAny(['&','|','<','>','^'])>=0))
+                throw new InvalidOperationException("Unsupported shell argument. Use the native CLI executable.");
+            start.ArgumentList.Clear();
+            start.FileName=Path.Combine(Environment.SystemDirectory,"cmd.exe");
+            start.Arguments="/d /v:off /s /c \"" + string.Join(" ",words.Select(v=>"\"" + v.Replace("\"","\\\"") + "\"")) + "\"";
+        }
+        else if (ext==".ps1")
+        {
+            start.FileName=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
+            foreach(var arg in new[]{file,"-File","-NonInteractive","-NoProfile"}) start.ArgumentList.Insert(0,arg);
+        }
+    }
 
     public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null)
     {
@@ -135,6 +171,7 @@ static class Agent
         string executable = r.Engine.Find() ?? await Install(r.Engine, status, token);
         var environment = new Dictionary<string, string>();
         if (!r.Account) environment[r.Engine.Key] = r.Key;
+        if (!r.Account && r.Engine.Codex) environment["OPENAI_API_KEY"] = r.Key;
         if (r.Engine.Router || r.Engine.DeepSeek)
         {
             environment.Clear();
@@ -356,7 +393,7 @@ static class Agent
             StandardErrorEncoding = Encoding.UTF8
         };
         foreach (var arg in args) start.ArgumentList.Add(arg);
-        foreach (var name in RemovedEnvironment) start.Environment.Remove(name);
+        PrepareCli(start);
         foreach (var item in environment) start.Environment[item.Key] = item.Value;
         token.ThrowIfCancellationRequested();
         using var process = Process.Start(start) ?? throw new InvalidOperationException(T("Не удалось запустить CLI.", "Could not start the CLI."));

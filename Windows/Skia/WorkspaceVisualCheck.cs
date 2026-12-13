@@ -12,6 +12,27 @@ sealed partial class WorkspaceWindow
             int reviews = 0;
             var tools = new DeepSeekTools(root, true, _ => { reviews++; return Task.FromResult(true); });
             var plan = new DeepSeekTools(root, false, _ => throw new Exception("plan requested an edit"));
+            var group=Guid.NewGuid();
+            var neon=new LocalTurn(root,"OpenAI Compatible","gemini-4-neon","","Запомни код 931","Принято","private",ConversationId:group,ConnectionID:"A");
+            var prior=ConversationMessages([neon],group,root,"A");
+            if(prior.Count!=2 || ConversationMessages([neon],Guid.NewGuid(),root,"A").Count!=0 ||
+               ConversationMessages([neon],group,root,"B").Count!=0 || ConversationMessages([neon],group,root+"2","A").Count!=0)
+                throw new Exception("Neon conversation isolation");
+            if(FallbackQuality("unknown",null)!=1 || FallbackQuality("test-mini","premium")!=2)throw new Exception("tier");
+            if(ConnectionStore.Presets().Length!=14)throw new Exception("presets");
+            if(Environment.GetEnvironmentVariable("CHERNUSHKA_LOOPBACK") is string endpoint && endpoint.StartsWith("http://127.0.0.1:")) {
+                File.WriteAllText(Path.Combine(root,"test.txt"),"on-disk-745");
+                var req=new AgentRequest(Engine.All.First(e=>e.Compatible),"fixture-only",root,"gemini-4-neon","",true,new Settings(),"Код?",false,new Dictionary<(string,string),string>());
+                foreach(var transport in new[]{"openai","anthropic"}) {
+                    var c=new Connection("A","custom","fixture",transport,endpoint,"key",[req.Model],"manual",["tools"],null,true,768);
+                    string summary="";
+                    var reply=transport=="openai" ? await Chat(endpoint,req,CancellationToken.None,plan,c,prior,line=>summary=line)
+                        : await DirectDeepSeek(req,CancellationToken.None,plan,_=>{},c,prior);
+                    if(transport=="openai" && summary!="Summary ***")throw new Exception("summary masking");
+                    if(reply.Answer!="931 · on-disk-745 · ***")throw new Exception("HTTP context");
+                    Console.WriteLine("PASS HTTP "+transport+" Neon memory and tools");
+                }
+            }
             var a = Path.Combine(root, "alpha.txt");
             var b = Path.Combine(root, "beta.txt");
             File.WriteAllText(a,"before");
@@ -56,6 +77,13 @@ sealed partial class WorkspaceWindow
     private static void CheckRoutingJourney()
     {
         CheckNativeTools().GetAwaiter().GetResult();
+        var shim=new System.Diagnostics.ProcessStartInfo("codex.cmd");
+        shim.Environment["GITHUB_TOKEN"]="fixture";
+        shim.ArgumentList.Add("app-server");
+        Agent.PrepareCli(shim);
+        Check(shim.FileName.EndsWith("cmd.exe") && !shim.Environment.ContainsKey("GITHUB_TOKEN") && shim.Arguments.Contains("app-server"),"shim + environment");
+        var authError=GatewayException.Http(401);
+        Check(authError.Code=="auth" && GatewayException.Http(429).Code=="quota","HTTP errors");
         static void Check(bool condition, string step)
         {
             if (!condition) throw new InvalidOperationException($"Windows Auto routing journey: {step}");

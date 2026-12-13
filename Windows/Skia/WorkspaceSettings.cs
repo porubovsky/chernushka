@@ -10,7 +10,7 @@ sealed partial class WorkspaceWindow
     private string[] gatewayModels = [];
     private int catalogRevision;
     private bool gatewayFiles;
-    private bool gatewayRetry=true;
+    private bool gatewayRetry;
     private string gatewayModel="gemini-3.8-flash";
 
     private bool UsesCliAccount(Engine engine) => engine.SupportsAccount &&
@@ -39,7 +39,11 @@ sealed partial class WorkspaceWindow
         key.HorizontalAlignment = HorizontalAlignment.Stretch;
         panel.Children.AddRange([Heading(Engine.Name), account, key, save, help,
             Action(T("Готово", "Done"), () => dialog.Close())]);
-        if (Engine.Compatible)
+        if (Engine.Compatible && selectedAPI!=null) {
+            var active=connections.Available.FirstOrDefault(c=>c.Id==selectedAPI);
+            panel.Children.Add(new TextBlock{Text=active?.Title??"Подключение отключено"});
+            panel.Children.Add(Action("Перейти к разовому подключению",()=>{selectedAPI=null;model.Text=gatewayModel;Save();dialog.Close();}));
+        } else if (Engine.Compatible)
         {
             var address = new TextBox { Text = apiBase, PlaceholderText = "https://api.example.com/v1" };
             var id = new TextBox { Text = ModelId, PlaceholderText = T("ID модели", "Model ID") };
@@ -73,12 +77,14 @@ sealed partial class WorkspaceWindow
                     if(stamp!=catalogRevision) return;
                     gatewayModels=data.GetProperty("models").EnumerateArray().Select(x=>x.GetString()).OfType<string>().Where(x=>x.Length>0).Distinct().Order().ToArray();
                     menu.Text=T("В общем списке моделей: ", "In model picker: ")+gatewayModels.Length;
+                    if(data.TryGetProperty("warnings",out var warnings))
+                        menu.Text+=" "+Mask(string.Join(", ",warnings.EnumerateArray().Select(x=>x.GetString())),secret);
                     if(!gatewayModels.Contains(gatewayModel) && gatewayModels.Length>0) {
                         gatewayModel=gatewayModels.FirstOrDefault(x=>GatewayQuality(x)==0) ?? gatewayModels[0];
                         if(Engine.Compatible) id.Text=gatewayModel;
                         Save();
                     }
-                } catch { if(stamp==catalogRevision) help.Text=T("Проверьте секрет и обновите Code.gs для каталога.", "Check secret and update Code.gs for catalog."); }
+                } catch(GatewayException ex) {if(stamp==catalogRevision)help.Text=ex.Message;} catch { if(stamp==catalogRevision) help.Text=T("Проверьте секрет и обновите Code.gs для каталога.", "Check secret and update Code.gs for catalog."); }
             }
             key.TextChanged+=Refresh;
             dialog.Closed+=(_,_)=>{key.TextChanged-=Refresh; Save();};
@@ -90,7 +96,15 @@ sealed partial class WorkspaceWindow
         Update();
         if (Engine.Compatible) {
             save.IsVisible = false;
-            help.Text = T("Chat Completions · каждый запрос отдельно. Для Apps Script укажите URL /exec и секрет шлюза вместо ключа API.", "Chat Completions · independent requests. For Apps Script enter the /exec URL and gateway secret instead of an API key.");
+            if(selectedAPI!=null) key.IsVisible=false;
+            help.Text = T("Владелец шлюза и Google видят запросы, ответы и файлы. Обход региональных ограничений может нарушать условия Google.", "Google and the gateway owner see requests, files and responses. Bypassing regional restrictions may violate provider terms.");
+        }
+        panel.Children.Insert(0,Action("Провайдеры · Сторонние API",()=>{dialog.Close();_ = Providers();}));
+        if(Engine.DeepSeek) {
+            var limit=new NumericUpDown{Minimum=256,Maximum=16384,Value=settings.DeepSeekMaxTokens,Increment=256};
+            var cli=new CheckBox{Content="Использовать Claude CLI",IsChecked=settings.DeepSeekCli};
+            panel.Children.Add(Row(new TextBlock{Text="Макс. токенов"},limit,cli));
+            dialog.Closed+=(_,_)=>{settings=settings with {DeepSeekMaxTokens=(int)(limit.Value??16384),DeepSeekCli=cli.IsChecked==true};Save();};
         }
         dialog.Content = panel;
         try { await dialog.ShowDialog(this); }

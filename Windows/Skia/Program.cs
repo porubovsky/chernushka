@@ -176,10 +176,11 @@ sealed partial class WorkspaceWindow : Window
         this.settings = settings;
         if(settings.GatewayUrl is string url && IsGateway(url)) apiBase=url;
         gatewayModel=settings.GatewayModel ?? gatewayModel;
+        selectedAPI=settings.SelectedAPI;
         gatewayRetry=settings.GatewayRetry;
         InstallWorkspaceStyles();
 
-        Title = "Chernushka 4 · Preview";
+        Title = "Chernushka 4.1";
         Width = 1160;
         Height = 800;
         MinWidth = 800;
@@ -479,7 +480,7 @@ sealed partial class WorkspaceWindow : Window
 
     private void Save()
     {
-        settings=settings with {GatewayUrl=IsGateway(apiBase)?apiBase:null, GatewayModel=gatewayModel, GatewayRetry=gatewayRetry};
+        settings=settings with {GatewayUrl=IsGateway(apiBase)?apiBase:null, GatewayModel=gatewayModel, GatewayRetry=gatewayRetry,SelectedAPI=selectedAPI};
         if (!OperatingSystem.IsWindows()) return;
         try
         {
@@ -575,22 +576,28 @@ sealed partial class WorkspaceWindow : Window
         sidebar.IsEnabled = running is null;
     }
 
+    private readonly Dictionary<Engine,string> lastModels = new();
+    private bool selectingRoute;
     private void ChangeProvider()
     {
         if (provider.SelectedItem is not Engine selected) return;
         changingProvider = true;
         account.IsChecked = UsesCliAccount(selected);
         changingProvider = false;
-        if (lastEngine is { } previous) keys[previous] = key.Text ?? "";
+        if (lastEngine is { } previous && previous!=selected) {
+            if (!string.IsNullOrWhiteSpace(key.Text)) keys[previous] = key.Text;
+            if (!string.IsNullOrWhiteSpace(ModelId)) lastModels[previous] = ModelId;
+        }
         lastEngine = selected;
         googleImageModel.IsVisible = image && selected.Gemini;
         imageCatalogStatus.IsVisible = googleImageModel.IsVisible && !string.IsNullOrEmpty(imageCatalogStatus.Text);
         model.ItemsSource = selected.Codex && UsesAccount
-            ? new[] { "" }.Concat(codexCatalog.Select(option => option.Id)).ToArray()
+            ? new[] { "" }.Concat(codexCatalog.Length==0?selected.Models:codexCatalog.Select(option => option.Id)).ToArray()
             : selected.Gemini && modelCatalog.Count > 0
                 ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
-        model.SelectedIndex = 0;
-        if (selected.Compatible) model.Text = IsGateway(apiBase) ? gatewayModel : "";
+        if (!selectingRoute && lastModels.TryGetValue(selected,out var remembered)) model.Text=remembered;
+        else model.SelectedIndex = 0;
+        if (selected.Compatible && (selectingRoute || !lastModels.ContainsKey(selected))) model.Text = IsGateway(apiBase) ? gatewayModel : "";
         model.IsEnabled = !image;
         UpdateThinkingChoices();
         key.PlaceholderText = selected.Key;
@@ -737,6 +744,10 @@ sealed partial class WorkspaceWindow : Window
         {
             model.SelectedIndex = -1;
             model.Text = savedRoute.Model;
+            if(Engine.Compatible) {
+                var scope=settings.Transcript?.LastOrDefault(t=>t.ConversationId==chatId)?.ConnectionID;
+                selectedAPI=scope?.Contains(':')==true?scope.Split(':')[0]:null;
+            }
         }
         RefreshHistory();
         lastPrompt = null;
@@ -968,6 +979,12 @@ sealed partial class WorkspaceWindow : Window
                 ? new ModelChoice(currentProvider,
                     currentProvider.Codex && UsesCliAccount(currentProvider) ? CodexModel(routeModel, true, true, codexCatalog.Select(o => o.Id)) : routeModel, routeModel)
                 : null;
+            if(!blocked && currentProvider?.Compatible==true && settings.Transcript?.LastOrDefault(t=>t.ConversationId==source)?.ConnectionID is string scope) {
+                var row=connections.Available.FirstOrDefault(c=>c.Scope==scope && c.Models.Contains(routeModel));
+                if(row!=null && (row.Protocol!="gateway" || GatewayQuality(routeModel)!=null) && (row.Capabilities.Contains("tools") || !NeedsTools(text)))
+                    current=new ModelChoice(currentProvider,routeModel,row.Title+" · "+routeModel,ConnectionID:row.Id);
+                else if(scope!=EndpointScope(apiBase,Credential(currentProvider)??""))current=null;
+            }
             if (taskResume is not null && current is null && !blocked)
             {
                 RoutingLog.Write(routingId, "restore_unavailable");
@@ -1003,9 +1020,10 @@ sealed partial class WorkspaceWindow : Window
             }
             if (proposed is null)
             {
-                RoutingLog.Write(routingId, "no_candidate");
-                status.Text = T("Авто · уточните задачу или подключите подходящую модель.",
-                    "Auto · clarify the task or connect a suitable model.");
+                var empty=AvailableModels().Length==0;
+                var reason=empty?"no-connections":"no-matching-tier-or-tools";
+                RoutingLog.Write(routingId,"no_candidate",new {reason});
+                status.Text=empty?"Авто · нет подключений. Проверьте CLI, ключи и вход.":"Авто · нет доступной модели нужного класса с требуемыми инструментами.";
                 return;
             }
         }
@@ -1023,7 +1041,7 @@ sealed partial class WorkspaceWindow : Window
         var selected = proposed?.Provider ?? Engine;
         var useAccount = !image && UsesCliAccount(selected);
         if (selected.Codex && useAccount && !codexSignedIn && selected.Find() is { } executable)
-            await RefreshCodex(selected, executable);
+            _ = RefreshCodex(selected, executable);
         var requestedEffort = proposed is null ? effort.SelectedItem as string ?? "" : "";
         var modelName = proposed?.Id ?? ModelId;
         if (selected.DeepSeek && modelName.Length == 0) modelName = "deepseek-flash";
@@ -1039,7 +1057,10 @@ sealed partial class WorkspaceWindow : Window
             status.Text = T("DeepSeek Pro доступен только вручную.", "DeepSeek Pro is manual only.");
             return;
         }
-        var secret = Credential(selected);
+        var connectionID=selected.Compatible ? (proposed==null?selectedAPI:proposed.ConnectionID):null;
+        var external=connections.Available.FirstOrDefault(c=>c.Id==connectionID);
+        var endpoint=external?.Endpoint??apiBase;
+        var secret = connectionID==null ? Credential(selected) : external==null?null:connections.Key(external);
         if (secret is null)
         {
             RoutingLog.Write(routingId, "launch_failed", new { reason = "connection_unavailable" });
@@ -1058,9 +1079,10 @@ sealed partial class WorkspaceWindow : Window
         if (proposed is not null)
             RoutingLog.Write(routingId, "proposed", new { provider = selected.Name, model = RoutingLog.Model(modelName),
                 quickGreeting = quick });
-        if (reserve is null && protectedAuto && hasRoute && previousRoute.Provider != selected.Name && RouteChanged(previousRoute.Provider, previousRoute.Model, selected.Name, modelName))
+        var changedAPI=selected.Compatible && settings.Transcript?.LastOrDefault(t=>t.ConversationId==source)?.ConnectionID!=(external?.Scope??EndpointScope(endpoint,secret));
+        if (reserve is null && protectedAuto && hasRoute && (changedAPI || previousRoute.Provider != selected.Name && RouteChanged(previousRoute.Provider, previousRoute.Model, selected.Name, modelName)))
         {
-            var consent = await ConfirmEconomyRun(selected, modelName,
+            var consent = await ConfirmEconomyRun(selected, external==null?modelName:external.Title+" · "+modelName,
                 kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
                 !quick && !resetsContext && (nativeSession is not null || historyTurns is { Count: > 0 }),
                 previousRoute.Provider + " · " + previousRoute.Model, restoreTask: taskResume is not null,
@@ -1072,7 +1094,12 @@ sealed partial class WorkspaceWindow : Window
             {
                 if (Engine.All.FirstOrDefault(item => item.Name == previousRoute.Provider) is not { } currentProvider) return;
                 automatic.IsChecked = false;
-                SelectModel(new ModelChoice(currentProvider, previousRoute.Model, previousRoute.Model));
+                var scope=settings.Transcript?.LastOrDefault(t=>t.ConversationId==source)?.ConnectionID;
+                var old=connections.Available.FirstOrDefault(c=>c.Scope==scope);
+                if(currentProvider.Compatible && scope!=null && old==null && scope!=EndpointScope(apiBase,Credential(currentProvider)??"")) {
+                    status.Text="Подключение прошлого диалога недоступно";return;
+                }
+                SelectModel(new ModelChoice(currentProvider,previousRoute.Model,previousRoute.Model,ConnectionID:old?.Id));
                 await Run(text, keepAutoAccess: true, routingId: routingId);
                 return;
             }
@@ -1089,13 +1116,28 @@ sealed partial class WorkspaceWindow : Window
         }
 
         if (reserve is not null) share = settings.ShareFallbackContext;
-        if (selected.Compatible) share = false;
+        string? apiScope=selected.Compatible?external?.Scope??EndpointScope(endpoint,secret):null;
+        var previousMessages=ConversationMessages(share?settings.Transcript??[]:[],source,settings.Folder,apiScope);
+        if (share && !protectedAuto && apiScope!=null && previousMessages.Count==0 && reserve==null) {
+            var legacy=(settings.Transcript??[]).Where(t=>t.ConversationId==source && t.ConnectionID==null &&
+                t.Provider==selected.Name && t.Model==modelName && t.Folder.Equals(settings.Folder,StringComparison.OrdinalIgnoreCase) && !t.IsImage)
+                .TakeLast(12).Select(t=>t with {ConnectionID=apiScope}).ToArray();
+            if(legacy.Length>0) {
+                var confirm=Dialog("Передать предыдущие сообщения из 4.0?",490);
+                confirm.Content=new StackPanel {Margin=new Thickness(16),Spacing=10,Children={
+                    new TextBlock {TextWrapping=TextWrapping.Wrap,Text="В старой истории не указан адрес подключения. Отправить до 12 пар сообщений в "+
+                        (external?.Title??"API")+" · "+(Uri.TryCreate(endpoint,UriKind.Absolute,out var destination)?destination.Host:"")+" · "+modelName+"?"},
+                    Row(Action("Только запрос",()=>confirm.Close(false)),Action("Передать историю",()=>confirm.Close(true)))}};
+                if(await confirm.ShowDialog<bool>(this))previousMessages=ConversationMessages(legacy,source,settings.Folder,apiScope);
+                if(source!=chatId)return;
+            }
+        }
         var resume = share && reserve is null && !selected.DeepSeek ? nativeSession : null;
         var payload = quick ? text + T("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.") : text;
         var originalTask = proposed is not null && (decision.Escalates || taskResume is not null) ? decision.Task?.Anchor : null;
         var handoffTurns = taskResume is null ? historyTurns ?? [] :
             firstTaskTurns.Select(turn => (turn.Question, turn.Answer)).ToList();
-        if (share && resume is null)
+        if (share && resume is null && !selected.Compatible)
             payload = HandoffPrompt(text, handoffTurns, originalTask);
         if (!image && selected.Codex && settings.CodexApproval == "manual")
         {
@@ -1117,6 +1159,7 @@ sealed partial class WorkspaceWindow : Window
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
+        if(settings.TimeoutSeconds==null && (selected.Compatible||selected.DeepSeek))cancellation.CancelAfter(TimeSpan.FromSeconds(600));
         stopRequested = false;
         running = cancellation;
         busy.IsVisible = busy.IsIndeterminate = true;
@@ -1157,14 +1200,15 @@ sealed partial class WorkspaceWindow : Window
             if (steps.Children.Count >= 30) steps.Children.RemoveAt(0);
             steps.Children.Add(new TextBlock { Text = elapsed.Text + "  " + progress.Text, FontSize = 12, TextWrapping = TextWrapping.Wrap });
         });
-        var thoughtReports = new Progress<string>(line =>
+        void AppendSummary(string line)
         {
             if (running != cancellation || cancellation.IsCancellationRequested || string.IsNullOrWhiteSpace(line)) return;
             var prior = thinking.Text ?? "";
             if (prior.Length >= 20_000 || prior.EndsWith(line, StringComparison.Ordinal)) return;
             thinking.Text = (prior.Length == 0 ? line : prior + "\n\n" + line)[..Math.Min(20_000, prior.Length == 0 ? line.Length : prior.Length + 2 + line.Length)];
             thoughts.IsVisible = true;
-        });
+        }
+        var thoughtReports = new Progress<string>(AppendSummary);
         status.Text = T("Выполняю запрос…", "Working on the request…");
         bool rejectedEdit = false, appliedEdit = false, blockedCommand = false;
         ModelChoice? retry = null;
@@ -1186,11 +1230,14 @@ sealed partial class WorkspaceWindow : Window
             }
             else
             {
-                var tools = (selected.DeepSeek && proposed?.Direct != true && !DirectText(requestData.Prompt)) || (selected.Compatible && gatewayFiles && IsGateway(apiBase))
+                var tools = (selected.DeepSeek && proposed?.Direct != true && !DirectText(requestData.Prompt)) || (selected.Compatible && (external?.Capabilities.Contains("tools") ?? (gatewayFiles && IsGateway(apiBase))))
                     ? new DeepSeekTools(requestData.Folder, !requestData.Plan, ReviewDeepSeek) : null;
-                var output = selected.Compatible || selected.DeepSeek ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
+                var direct=selected.DeepSeek && !settings.DeepSeekCli;
+                var output = selected.Compatible || direct ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
                 cancellation.Token.ThrowIfCancellationRequested();
-                var reply = selected.DeepSeek ? await DirectDeepSeek(requestData, cancellation.Token, tools, ((IProgress<string>)reports).Report) : selected.Compatible ? await Chat(apiBase, requestData, cancellation.Token,tools) : Agent.Parse(selected, output, secret);
+                var reply = direct || external?.Protocol=="anthropic"
+                    ? await DirectDeepSeek(requestData,cancellation.Token,tools,((IProgress<string>)reports).Report,external,previousMessages,settings.DeepSeekMaxTokens)
+                    : selected.Compatible ? await Chat(endpoint,requestData,cancellation.Token,tools,external,previousMessages,AppendSummary,((IProgress<string>)reports).Report) : Agent.Parse(selected,output,secret);
                 if (!reply.Success && selected.Gemini && !useAccount && !scopedRetry && (!protectedAuto || settings.AutomaticQuotaRetry) && gatewayRetry && IsGateway(apiBase)
                     && QuotaBeforeTools(output,true) && Engine.All.FirstOrDefault(e=>e.Compatible) is { } gateway
                     && keys.GetValueOrDefault(gateway) is {Length:>=32} gatewayKey) {
@@ -1204,8 +1251,9 @@ sealed partial class WorkspaceWindow : Window
                     var retryRequest=requestData with {Engine=gateway,Key=gatewayKey,Model=target,Prompt=text,SessionId=null};
                     tools=gatewayFiles?new DeepSeekTools(requestData.Folder,!requestData.Plan,ReviewDeepSeek):null;
                     agentHeading.Text="Gateway · "+target;
-                    reply=await Chat(apiBase,retryRequest,cancellation.Token,tools);
+                    reply=await Chat(apiBase,retryRequest,cancellation.Token,tools,summary:AppendSummary,progress:((IProgress<string>)reports).Report);
                     selected=gateway;
+                    apiScope=EndpointScope(apiBase,gatewayKey);
                     modelName=target;
                     resume=null;
                     }
@@ -1239,7 +1287,7 @@ sealed partial class WorkspaceWindow : Window
                     details.IsVisible = true;
                 }
                 var completedTurn = new LocalTurn(requestData.Folder, selected.Name, modelName, reply.SessionId ?? resume ?? "",
-                    Redact(text), Redact(reply.Answer), thinking.Text ?? "", Task: taskForSave, ConversationId: source);
+                    Redact(text), Redact(reply.Answer), thinking.Text ?? "", Task: taskForSave, ConversationId: source, ConnectionID:apiScope);
                 replyPanel.Children.Add(ReplyActions(card, completedTurn));
                 if (reply.Success)
                 {
@@ -1274,7 +1322,9 @@ sealed partial class WorkspaceWindow : Window
                 status.Text = appliedEdit && (rejectedEdit || blockedCommand) ? T("Выполнено частично", "Partially completed")
                     : blockedCommand ? T("Задача заблокирована", "Task blocked") : rejectedEdit ? T("Изменение не применено", "Change not applied") : succeeded ? T("Готово", "Done") : T("Запуск завершился с ошибкой", "Run failed");
         }
-        catch (OperationCanceledException) { status.Text = stopRequested || !cancellation.IsCancellationRequested ? T("Остановлено", "Stopped") : T("Время задачи истекло", "Task time limit reached"); }
+        catch (GatewayException ex) {status.Text=(external?.Title??selected.Name)+" · "+modelName;message.Text=ex.Message;}
+        catch (HttpRequestException ex) {status.Text=ex.HttpRequestError==HttpRequestError.NameResolutionError?"DNS":"Нет соединения или TLS";}
+        catch (OperationCanceledException) { status.Text = stopRequested ? T("Остановлено", "Stopped") : T("Время задачи истекло", "Task time limit reached"); }
         catch (Exception error) { status.Text = T("Ошибка", "Error"); message.Text = Redact(error.Message); }
         finally
         {
