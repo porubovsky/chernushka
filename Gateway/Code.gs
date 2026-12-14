@@ -49,6 +49,11 @@ function handle_(raw) {
   const cache=CacheService.getScriptCache();
   const day=Math.floor(now/86400);
   const limit=Number(props.getProperty("DAILY_TOKEN_BUDGET")||0);
+  if(!Number.isSafeInteger(limit)||limit<0) return {gateway_error:"config"};
+  // Reserve before releasing the lock. A lost execution retains its hold until UTC rollover.
+  const reserve=!catalog && limit>0 ?
+    max+encodeURIComponent(JSON.stringify([q.messages,q.tools||[]])).replace(/%../g,"x").length : 0;
+  let slot;
   const lock=LockService.getScriptLock();
   if(!lock.tryLock(5000)) return {gateway_error:"busy"};
   try {
@@ -58,29 +63,42 @@ function handle_(raw) {
     if(count>=Number(props.getProperty("RPM")||props.getProperty("rpm")||300))
       return {gateway_error:"quota","Retry-After":60-now%60,id};
     const stats=stats_(props,day);
-    if(!catalog && limit>0 && stats.tokens>=limit) return {gateway_error:"budget",id};
+    if(stats.day!==day) return {gateway_error:"busy"};
+    if(reserve && stats.tokens+(stats.pending||0)+reserve>limit) return {gateway_error:"budget",id};
     cache.put("n:"+nonce,"1",Math.max(180,ts-now+121));
     cache.put(rate,String(count+1),65);
-    stats.requests++;
+    slot=stats.requests++%32;
+    stats.pending=(stats.pending||0)+reserve;
     props.setProperty("DAILY_USAGE",JSON.stringify(stats));
   } finally {lock.releaseLock();}
   let result;
   try {result=catalog?catalog_(props,models,cache):complete_(q,key,google,max);}
   catch (_) {result={gateway_error:"protocol"};}
-  const tokens=Math.max(0,Number((result.usage||{}).total_tokens)||0);
+  const usage=result.usage||{};
+  const valid=n=>Number.isSafeInteger(n)&&n>=0;
+  const measured=valid(usage.total_tokens)&&usage.total_tokens>0 ? usage.total_tokens :
+    valid(usage.prompt_tokens)&&valid(usage.completion_tokens) ? usage.prompt_tokens+usage.completion_tokens : 0;
+  const rejected=[400,401,403,404,429].includes(result.status);
+  const estimated=!!reserve && !measured && !rejected;
+  const tokens=catalog?0:measured||(estimated?reserve:0);
   lock.waitLock(10000);
   try {
     const stats=stats_(props,day);
-    stats.tokens+=tokens;
-    props.setProperty("DAILY_USAGE",JSON.stringify(stats));
-    props.setProperty("LOG_"+stats.requests%32,JSON.stringify({ts,id,model:catalog?"catalog":q.model,tokens,code:result.gateway_error||"ok"}));
+    // A previous day's completion must never overwrite today's ledger.
+    if(stats.day===day) {
+      stats.pending=Math.max(0,(stats.pending||0)-reserve);
+      stats.tokens+=tokens;
+      if(estimated) stats.estimated=(stats.estimated||0)+tokens;
+      props.setProperty("DAILY_USAGE",JSON.stringify(stats));
+    }
+    props.setProperty("LOG_"+slot,JSON.stringify({ts,id,model:catalog?"catalog":q.model,tokens,estimated,code:result.gateway_error||"ok"}));
   } finally {lock.releaseLock();}
   return Object.assign({id},result);
 }
 
 function stats_(props,day) {
   const stats=JSON.parse(props.getProperty("DAILY_USAGE")||"{}");
-  return stats.day===day?stats:{day,requests:0,tokens:0};
+  return stats.day>=day?stats:{day,requests:0,tokens:0};
 }
 
 function paired_(messages) {
@@ -136,7 +154,7 @@ function complete_(q,key,google,max) {
   if(google && q.include_thoughts===true) {
     const m=choice.message, extra=(m.extra_content||{}).google||{};
     const summary=m.thought_summary || m.reasoning_summary || extra.thought_summary ||
-        (m.reasoning||{}).summary || m.reasoning_content || (typeof m.reasoning==="string"?m.reasoning:null);
+        (m.reasoning||{}).summary;
     const parts=Array.isArray(summary)?summary:[summary];
     const text=parts.map(p=>typeof p==="string"?p:p&&p.text).filter(x=>typeof x==="string").join("\n").trim();
     if(text) output.thought_summary=text.split(key).join("***").slice(0,20000);

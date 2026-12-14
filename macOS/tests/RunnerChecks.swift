@@ -48,6 +48,8 @@ struct RunnerChecks {
         let env=Engine.codex.environment(key:"fake")
         precondition(env["OPENAI_API_KEY"]=="fake" && env["CODEX_API_KEY"]=="fake" && env["GITHUB_TOKEN"]==nil)
         print("PASS Neon conversation memory, route isolation, URL validation and Codex environment")
+        precondition(APIProblem.describe(URLError(.cannotFindHost))=="DNS")
+        precondition(APIProblem.describe(URLError(.timedOut))==APIProblem("timeout").localizedDescription)
         if let base=ProcessInfo.processInfo.environment["CHERNUSHKA_LOOPBACK"],base.hasPrefix("http://127.0.0.1:") {
             let tmp=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at:tmp,withIntermediateDirectories:true)
@@ -60,6 +62,17 @@ struct RunnerChecks {
                 while api.working {try await Task.sleep(nanoseconds:10_000_000)}
                 if transport=="openai" {precondition(api.thinking=="Summary ***" && api.completedEntry?.thinking==api.thinking)}
                 precondition(api.response=="931 · on-disk-745 · ***",api.status)
+                for (id,kind) in [("401","auth"),("403","auth"),("429","quota"),("504","timeout"),("invalid","protocol"),("partial","partial")] {
+                    let check=Runner()
+                    check.chat(base:base,key:"fixture-only",model:"fixture-"+id,prompt:"Код?",original:"Код?",folder:tmp.path,timeout:10,connection:row,prior:past,scope:"A",tools:nil)
+                    while check.working {try await Task.sleep(nanoseconds:10_000_000)}
+                    if kind=="partial" {
+                        precondition(check.response=="partial" && check.thinking.isEmpty && ["Ответ обрезан","Response truncated"].contains(check.status),check.status)
+                    } else {
+                        precondition(check.completedEntry==nil && check.status.hasSuffix(APIProblem(kind).localizedDescription),id+" "+check.status)
+                    }
+                }
+                print("PASS HTTP errors, truncation and summary isolation")
                 print("PASS HTTP \(transport) Neon memory, tool result and key masking")
             }
         }

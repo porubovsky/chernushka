@@ -30,6 +30,14 @@ sealed partial class WorkspaceWindow
                         : await DirectDeepSeek(req,CancellationToken.None,plan,_=>{},c,prior);
                     if(transport=="openai" && summary!="Summary ***")throw new Exception("summary masking");
                     if(reply.Answer!="931 · on-disk-745 · ***")throw new Exception("HTTP context");
+                    foreach (var (id,kind) in new[]{("401","auth"),("403","auth"),("429","quota"),("504","timeout"),("invalid","protocol"),("partial","partial")}) {
+                        var probe=req with { Model="fixture-"+id };
+                        try {
+                            var result=transport=="openai" ? await Chat(endpoint,probe,CancellationToken.None,null,c,prior)
+                                : await DirectDeepSeek(probe,CancellationToken.None,null,_=>{},c,prior);
+                            if(kind!="partial" || result.Success || result.Answer!="partial") throw new Exception("HTTP fixture "+id);
+                        } catch(GatewayException error) when(error.Code==kind) {}
+                    }
                     Console.WriteLine("PASS HTTP "+transport+" Neon memory and tools");
                 }
             }
@@ -76,7 +84,7 @@ sealed partial class WorkspaceWindow
 
     private static void CheckRoutingJourney()
     {
-        CheckNativeTools().GetAwaiter().GetResult();
+        Task.Run(CheckNativeTools).GetAwaiter().GetResult();
         var shim=new System.Diagnostics.ProcessStartInfo("codex.cmd");
         shim.Environment["GITHUB_TOKEN"]="fixture";
         shim.ArgumentList.Add("app-server");

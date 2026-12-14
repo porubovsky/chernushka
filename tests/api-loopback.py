@@ -15,6 +15,20 @@ class Handler(BaseHTTPRequestHandler):
             data=json.loads(body)
         else:
             data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        scenario=data['model']
+        if scenario.startswith('fixture-'):
+            case=scenario[8:]
+            status=int(case) if case.isdigit() else 200
+            body=b'{' if case=='invalid' else json.dumps(
+                dict(content=[dict(type='text',text='partial')],stop_reason='max_tokens',
+                     choices=[dict(message=dict(content='partial',reasoning_content='private'),finish_reason='length')])
+                if case=='partial' else dict(error='fixture-only')).encode()
+            self.send_response(status)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         a=self.path=='/v1/messages'
         assert a or self.path=='/v1/chat/completions'
         assert data['model']=='gemini-4-neon'

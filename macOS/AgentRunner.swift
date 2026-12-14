@@ -961,9 +961,8 @@ final class Runner: ObservableObject {
 }
 
 enum AppsGateway {
-    static func summary(_ json:[String:Any],message:[String:Any]?,gemini:Bool)->String? {
-        var value=json["thought_summary"] as? String ?? message?["reasoning_summary"] as? String
-        if gemini && value==nil {value=message?["reasoning_content"] as? String}
+    static func summary(_ json:[String:Any],message:[String:Any]?)->String? {
+        let value=json["thought_summary"] as? String ?? message?["reasoning_summary"] as? String
         guard let value,!value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {return nil}
         return String(value.prefix(20000))
     }
@@ -1190,7 +1189,7 @@ extension Runner {
                             costFromDeepSeek = model.hasPrefix("deepseek-")
                         }
                         let message = (json["choices"] as? [[String:Any]])?.first?["message"] as? [String:Any]
-                        if let summary=AppsGateway.summary(json,message:message,gemini:gemini) {
+                        if let summary=AppsGateway.summary(json,message:message) {
                             let clean=summary.replacingOccurrences(of:token,with:"***")
                             if !thinking.hasSuffix(clean) {thinking=String((thinking+(thinking.isEmpty ? "":"\n\n")+clean).prefix(20000))}
                         }

@@ -7,6 +7,12 @@ sealed partial class WorkspaceWindow
     private static readonly HttpClient ChatClient = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = TimeSpan.FromSeconds(120) };
 
+    private static JsonDocument ParseChat(string text)
+    {
+        try { return JsonDocument.Parse(text); }
+        catch (JsonException) { throw new GatewayException("protocol"); }
+    }
+
     private static async Task<JsonElement> SendChat(string address, string secret, object payload, CancellationToken token,string? device=null)
     {
         if (!Uri.TryCreate(address.Trim().TrimEnd('/') + "/", UriKind.Absolute, out var uri) ||
@@ -41,7 +47,7 @@ sealed partial class WorkspaceWindow
             if ((int)final.StatusCode is 400 or 403 && (await final.Content.ReadAsStringAsync(token)).Contains("user location is not supported",StringComparison.OrdinalIgnoreCase)) throw new GatewayException("region");
             throw GatewayException.Http((int)final.StatusCode);
         }
-        using var json = JsonDocument.Parse(await final.Content.ReadAsStringAsync(token));
+        using var json = ParseChat(await final.Content.ReadAsStringAsync(token));
         if (gateway && json.RootElement.TryGetProperty("gateway_error", out var problem))
             throw new GatewayException(problem.GetString()??"protocol",
                 json.RootElement.TryGetProperty("status",out var status)&&status.TryGetInt32(out int n)?n:0,
@@ -117,7 +123,7 @@ sealed partial class WorkspaceWindow
                 choices[0].ValueKind!=JsonValueKind.Object || !choices[0].TryGetProperty("message",out var msg) || msg.ValueKind!=JsonValueKind.Object)throw new GatewayException("protocol");
             var choice=choices[0];
             static string? Field(JsonElement elem,string key)=>elem.TryGetProperty(key,out var v) && v.ValueKind==JsonValueKind.String?v.GetString():null;
-            var excerpt=Field(data,"thought_summary")??Field(msg,"reasoning_summary")??(gemini?Field(msg,"reasoning_content"):null);
+            var excerpt=Field(data,"thought_summary")??Field(msg,"reasoning_summary");
             if(!string.IsNullOrWhiteSpace(excerpt)) {
                 hasSummary=true;
                 summary?.Invoke(Mask(excerpt,request.Key));
@@ -189,7 +195,7 @@ sealed partial class WorkspaceWindow
             if (!response.IsSuccessStatusCode) throw GatewayException.Http((int)response.StatusCode);
             var raw = await response.Content.ReadAsStringAsync(token);
             if (string.IsNullOrWhiteSpace(raw)) { Recover(); continue; }
-            using var doc = JsonDocument.Parse(raw);
+            using var doc = ParseChat(raw);
             var root = doc.RootElement;
             if (root.TryGetProperty("usage",out var usage)) {
                 int Count(string key) => usage.TryGetProperty(key, out var value) && value.TryGetInt32(out int n) ? n : 0;

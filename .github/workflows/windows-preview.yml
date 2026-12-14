@@ -79,16 +79,23 @@ jobs:
         shell: pwsh
         run: |
           $exe = Join-Path $PWD 'publish/Chernushka.exe'
-          $app = Start-Process $exe -ArgumentList '--capture-visual-check', 'visual-check' -PassThru
-          if (!$app.WaitForExit(60000)) {
-            Stop-Process -Id $app.Id
-            throw 'Visual state check timed out'
-          }
-          if ($app.ExitCode -ne 0) {
-            if (Test-Path visual-check/error.txt) { Get-Content visual-check/error.txt }
-            throw "Visual state check failed with code $($app.ExitCode)"
-          }
-          if (@(Get-ChildItem visual-check/*.png).Count -ne 6) { throw 'Expected six screenshots' }
+          $urlFile = Join-Path $env:RUNNER_TEMP 'chernushka-url.txt'
+          $server = Start-Process python -ArgumentList 'tests/api-loopback.py', ('"'+$urlFile+'"') -PassThru
+          try {
+            for ($i=0; $i -lt 100 -and !(Test-Path $urlFile); $i++) { Start-Sleep -Milliseconds 100 }
+            $env:CHERNUSHKA_LOOPBACK = Get-Content $urlFile -Raw
+            if ($env:CHERNUSHKA_LOOPBACK -notmatch '^http://127\.0\.0\.1:[0-9]+/v1$') { throw 'Fixture unavailable' }
+            $app = Start-Process $exe -ArgumentList '--capture-visual-check', 'visual-check' -PassThru
+            if (!$app.WaitForExit(60000)) {
+              Stop-Process -Id $app.Id
+              throw 'Visual state check timed out'
+            }
+            if ($app.ExitCode -ne 0) {
+              if (Test-Path visual-check/error.txt) { Get-Content visual-check/error.txt }
+              throw "Visual state check failed with code $($app.ExitCode)"
+            }
+            if (@(Get-ChildItem visual-check/*.png).Count -ne 6) { throw 'Expected six screenshots' }
+          } finally { if (!$server.HasExited) { $server.Kill() } }
       - uses: actions/upload-artifact@v4
         if: github.ref != 'refs/heads/preview/windows-avalonia'
         with:
