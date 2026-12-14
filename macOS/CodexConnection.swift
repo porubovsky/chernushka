@@ -55,8 +55,26 @@ enum CodexConnection {
         let modelsLoaded: Bool
     }
 
+    // Read-only RPCs never start a turn. A partial macax override would create
+    // an invalid MCP transport on machines without a MacAX registration.
+    private static func accountServer(_ executable:String) -> Process {
+        makeProcess(executable,arguments:["app-server","-c",#"model_provider="openai""#])
+    }
+
+    static func report(executable:String) throws -> ServiceReport {
+        try withServer(accountServer(executable),timeout:20) { server in
+            guard try server.isSignedIn() else {
+                return ServiceReport(state:tr("Нет входа через ChatGPT","ChatGPT not signed in"),cacheAllowed:false)
+            }
+            let models:[Model] = (try? server.list("model/list",params:["includeHidden":false])) ?? []
+            let usage=try? server.request("account/rateLimits/read")
+            return ServiceReport(state:ServiceReport.signedIn+" · ChatGPT",models:models.filter{$0.hidden != true}.map(\.model),
+                                 limits:ServiceReport.quotas(usage ?? [:]))
+        }
+    }
+
     static func catalog(executable: String, includeModels: Bool = true) throws -> Catalog {
-        try withServer(makeServer(executable)) { server in
+        try withServer(accountServer(executable)) { server in
             let signedIn = try server.isSignedIn()
             guard signedIn, includeModels else { return Catalog(signedIn: signedIn, models: [], modelsLoaded: true) }
             let models: [Model]? = try? server.list("model/list", params: ["includeHidden": false])
@@ -82,7 +100,7 @@ enum CodexConnection {
     }
 
     static func sessions(executable: String) throws -> [Session] {
-        try withServer(makeServer(executable)) { server in
+        try withServer(accountServer(executable)) { server in
             let sessions: [Session] = try server.list("thread/list", params: [
                 "limit": 50, "sortKey": "updated_at", "modelProviders": [],
                 "sourceKinds": ["cli", "vscode", "exec", "appServer", "unknown"]
@@ -92,7 +110,7 @@ enum CodexConnection {
     }
 
     static func conversation(executable: String, id: String) throws -> Conversation {
-        try withServer(makeServer(executable)) { server in
+        try withServer(accountServer(executable)) { server in
             let turns: [[String: Any]]
             do {
                 let response = try server.request("thread/turns/list", [

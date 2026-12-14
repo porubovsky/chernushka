@@ -1954,8 +1954,28 @@ struct Panel: View {
             .background(ModelPickerEscape { showUnifiedModels = false })
     }
 
+    @State private var showStatus=false
+    private var statusPanel:some View {
+        var paths=[Engine:String]()
+        var rows=[(String,String,[String])]()
+        for p in [Engine.codex,.gemini,.claude,.deepseek] {
+            if p.supportsAccount {paths[p]=p.resolve(cliPaths[p.rawValue] ?? "")}
+            let hasKey = !(keys[p] ?? Engine.inherited[p.keyName] ?? "").isEmpty
+            let ids=p == .codex ? ["gpt-5.4-mini","gpt-5.4"] : p == .gemini ? geminiCatalog.map(\.selector) : p.presets
+            rows.append((p.rawValue+" · API",hasKey ? tr("Ключ задан","Key configured"):tr("Ключ не загружен","Key not loaded"),ids))
+        }
+        if !apiBase.isEmpty && !apiKey.isEmpty {rows.append(("Gateway / OpenAI Compatible",tr("Ключ задан","Key configured"),gatewayModels))}
+        for row in connections.rows where row.protocol != "native" {
+            let status = !row.enabled ? tr("Отключено","Disabled") : row.accepts(connections.key(row)) ? tr("Настроено","Configured"):tr("Проверьте настройки","Check configuration")
+            rows.append((row.title,status,row.models))
+        }
+        return ConnectionStatusView(paths:paths,api:rows)
+    }
+
     private var connectionSettings: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Button {showStatus=true} label: {Label(tr("Состояние подключений","Connection status"),systemImage:"network")}
+                .sheet(isPresented:$showStatus){statusPanel}
             Button("Провайдеры · Сторонние API"){showProviders=true}
                 .sheet(isPresented:$showProviders){ProviderEditor(store:connections){ row in
                     selectUnifiedModel(UnifiedModel(provider:.compatible,name:row.title,id:row.models[0],connectionID:row.id))

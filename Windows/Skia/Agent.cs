@@ -382,7 +382,7 @@ static class Agent
         finally { try { temporary.Delete(true); } catch (IOException) { } }
     }
 
-    private static async Task<ProcessOutput> Child(string executable, IEnumerable<string> args, string folder,
+    internal static async Task<ProcessOutput> Child(string executable, IEnumerable<string> args, string folder,
         string input, Dictionary<string, string> environment, CancellationToken token, Action<string>? onLine = null)
     {
         var start = new ProcessStartInfo(executable)

@@ -29,7 +29,7 @@ swiftc "${swift_flags[@]}" -enable-bare-slash-regex -target "$target" -parse-as-
   "$here/DeepSeekTools.swift" "$here/WorkspaceTools.swift" "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/AgentResponseView.swift" \
   "$here/Providers.swift" "$here/CodexConnection.swift" "$here/CodexHistoryView.swift" \
   "$here/HistoryStore.swift" "$here/RunHistoryView.swift" \
-  "$here/Connections.swift" "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \
+  "$here/ConnectionStatus.swift" "$here/Connections.swift" "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \
   -o "$app/Contents/MacOS/Chernushka"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

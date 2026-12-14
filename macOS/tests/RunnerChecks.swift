@@ -6,6 +6,24 @@ struct RunnerChecks {
 
     @MainActor
     static func main() async throws {
+        let windows:[String:Any]=["primary":["usedPercent":35,"windowDurationMins":300,"resetsAt":1797261940],
+                                  "secondary":["usedPercent":100,"windowDurationMins":10080]]
+        let limits=ServiceReport.quotas(["rateLimitsByLimitId":["codex":windows],"rateLimits":windows])
+        precondition(limits.count==2 && limits[0].contains("65%") && limits[1].contains("0%"))
+        precondition(ServiceReport.quotas(["rateLimits":windows])==limits)
+        precondition(ServiceReport.quotas(["primary":["usedPercent":-1]]).isEmpty)
+        precondition(ServiceReport.quotas([:]).isEmpty)
+        precondition(ServiceReport.quotas(["primary":["usedPercent":true]]).isEmpty)
+        let decoded=try JSONSerialization.jsonObject(with:JSONSerialization.data(withJSONObject:["rateLimits":windows])) as! [String:Any]
+        precondition(ServiceReport.quotas(decoded)==limits)
+        print("PASS status quotas: grouped, flat, exhausted, unknown and malformed")
+        if ProcessInfo.processInfo.environment["CHERNUSHKA_TEST_LOCAL_STATUS"]=="1" {
+            for engine in [Engine.codex,.claude,.gemini] {
+                guard let path=engine.resolve("") else {continue}
+                let report=await Task.detached {ServiceReport.inspect(engine,path:path)}.value
+                print("LOCAL",engine.rawValue,report.state,report.models.count,report.limits.count)
+            }
+        }
         do {
             let folder=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)

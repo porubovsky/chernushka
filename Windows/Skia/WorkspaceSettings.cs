@@ -120,6 +120,7 @@ sealed partial class WorkspaceWindow
             help.Text = T("Владелец шлюза и Google видят запросы, ответы и файлы. Обход региональных ограничений может нарушать условия Google.", "Google and the gateway owner see requests, files and responses. Bypassing regional restrictions may violate provider terms.");
         }
         panel.Children.Insert(0,Action("Провайдеры · Сторонние API",()=>{dialog.Close();_ = Providers();}));
+        panel.Children.Insert(0,Action(T("Состояние подключений","Connection status"),async ()=>{dialog.Close();await ConnectionStatus();}));
         if(Engine.DeepSeek) {
             var limit=new NumericUpDown{Minimum=256,Maximum=16384,Value=settings.DeepSeekMaxTokens,Increment=256};
             var cli=new CheckBox{Content="Использовать Claude CLI",IsChecked=settings.DeepSeekCli};

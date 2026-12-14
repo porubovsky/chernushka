@@ -101,6 +101,12 @@ sealed partial class WorkspaceWindow
             Check(ConnectionStore.AuthMode(engine,cli.Source)==true && ConnectionStore.AuthMode(engine,api.Source)==false,"restore auth mode");
             Check(ConnectionStore.AuthMode(engine,null)==null,"legacy auth mode");
         }
+        using(var usage=System.Text.Json.JsonDocument.Parse("""{"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":35,"windowDurationMins":300},"secondary":{"usedPercent":100,"windowDurationMins":10080}}},"rateLimits":{"primary":{"usedPercent":1}}}""")) {
+            var quotas=ServiceReport.Quotas(usage.RootElement);
+            Check(quotas.Length==2 && quotas[0].Contains("65%") && quotas[1].Contains("0%"),"account quotas");
+        }
+        using(var missing=System.Text.Json.JsonDocument.Parse("""{"rateLimits":{"primary":{"usedPercent":-1}}}"""))
+            Check(ServiceReport.Quotas(missing.RootElement).Length==0,"unknown quota is not zero");
         var authError=GatewayException.Http(401);
         Check(authError.Code=="auth" && GatewayException.Http(429).Code=="quota","HTTP errors");
         static void Check(bool condition, string step)

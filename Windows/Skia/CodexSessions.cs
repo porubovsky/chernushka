@@ -110,6 +110,31 @@ static class CodexSessions
             return (SignedIn: true, Models: models);
         });
 
+    internal static Task<ServiceReport> Report(string executable,CancellationToken token) =>
+        Connect<ServiceReport>(executable,token,async call=>{
+            var account=await call("account/read",new {refreshToken=false});
+            if(!account.TryGetProperty("account",out var info) || Text(info,"type") is not ("chatgpt" or "chatgptAuthTokens"))
+                return new ServiceReport(L10n.T("Нет входа через ChatGPT","ChatGPT not signed in"),[],[],AllowCache:false);
+            var models=new List<string>();
+            string[] limits=[];
+            try {
+                var seen=new HashSet<string>();
+                string? cursor=null;
+                do {
+                    var page=await call("model/list",new {includeHidden=false,limit=100,cursor});
+                    foreach(var m in ArrayOf(page,"data")) {
+                        var id=Text(m,"model");
+                        if(id.Length==0) id=Text(m,"id");
+                        if(id.Length>0) models.Add(id);
+                    }
+                    cursor=Text(page,"nextCursor");
+                } while(cursor.Length>0 && seen.Add(cursor));
+            } catch(IOException) {models.Clear();}
+            try {limits=ServiceReport.Quotas(await call("account/rateLimits/read",new {}));}
+            catch(IOException) {}
+            return new ServiceReport(L10n.T("Вход выполнен","Signed in")+" · ChatGPT",models.Distinct().ToArray(),limits);
+        });
+
     internal static Task<LocalTurn[]> Transcript(string executable, string provider, string folder, string id, CancellationToken token) =>
         Connect<LocalTurn[]>(executable, token, async call =>
         {
