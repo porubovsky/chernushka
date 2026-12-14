@@ -11,6 +11,21 @@ struct RunnerChecks {
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
             defer {try? FileManager.default.removeItem(at:folder)}
             let url=folder.appendingPathComponent("connections.json")
+            for engine in [Engine.codex,.gemini,.claude] {
+                let cli=Connection(id:engine.nativeID(true),protocol:"native",auth:"account")
+                var api=Connection(id:engine.nativeID(false),protocol:"native")
+                let rows=[cli,api]
+                precondition(cli.entry != api.entry && engine.authMode(for:cli.id)==true && engine.authMode(for:api.id)==false)
+                precondition(Set(rows.map{Route(connectionID:$0.id,modelID:"same")}).count==2)
+                precondition(ConnectionStore.enabled(rows,engine,account:true,legacy:false))
+                precondition(ConnectionStore.enabled(rows,engine,account:false,legacy:true))
+                api.enabled=false
+                precondition(!ConnectionStore.enabled([cli,api],engine,account:false,legacy:false))
+                precondition(ConnectionStore.enabled([cli,api],engine,account:true,legacy:false))
+                precondition(engine.environment(key:"fixture-only",account:true)[engine.keyName]==nil)
+                precondition(engine.environment(key:"fixture-only",account:false)[engine.keyName]=="fixture-only")
+            }
+            print("PASS dual native routes, independent toggles and isolated CLI credentials")
             let one=Connection(models:["first"])
             let two=Connection(models:["second"])
             let unknown=Connection(protocol:"future-protocol")

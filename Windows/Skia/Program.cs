@@ -207,7 +207,7 @@ sealed partial class WorkspaceWindow : Window
         plan.Content = T("Только план", "Plan only");
         web.Content = T("Доступ к веб-инструментам", "Allow web tools");
         web.IsChecked = settings.AllowWeb;
-        account.Content = T("Аккаунт CLI", "CLI account");
+        account.Content = T("Вручную · аккаунт CLI", "Manual · CLI account");
         allCommands.IsChecked = settings.AllCommands;
         allFolders.IsChecked = settings.AllFolders;
         outsideSandbox.IsChecked = settings.OutsideSandbox;
@@ -512,12 +512,15 @@ sealed partial class WorkspaceWindow : Window
         settings = settings with { AccountModes = accountModes, AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
             OutsideSandbox = outsideSandbox.IsChecked == true, AllowWeb = web.IsChecked == true };
         key.IsVisible = !UsesAccount;
-        if (Engine.Codex && previousAccount != UsesAccount)
+        if (previousAccount != UsesAccount && !image)
         {
-            codexSignedIn = false;
-            codexCatalog = [];
-            model.ItemsSource = UsesAccount ? new[] { "" } : Engine.Models;
-            model.SelectedIndex = 0;
+            lastModels[(Engine,previousAccount)]=ModelId;
+            lastAccount=UsesAccount;
+            model.ItemsSource=Engine.Codex && UsesAccount ? new[]{""}.Concat(codexCatalog.Select(m=>m.Id)).ToArray() : Engine.Models;
+            model.SelectedIndex=0;
+            if(lastModels.TryGetValue((Engine,UsesAccount),out var prior)) model.Text=prior;
+            UpdateThinkingChoices();
+
             RefreshRoutingCatalog();
         }
         Save();
@@ -576,7 +579,8 @@ sealed partial class WorkspaceWindow : Window
         sidebar.IsEnabled = running is null;
     }
 
-    private readonly Dictionary<Engine,string> lastModels = new();
+    private readonly Dictionary<(Engine,bool),string> lastModels = new();
+    private bool lastAccount;
     private bool selectingRoute;
     private void ChangeProvider()
     {
@@ -584,20 +588,21 @@ sealed partial class WorkspaceWindow : Window
         changingProvider = true;
         account.IsChecked = UsesCliAccount(selected);
         changingProvider = false;
-        if (lastEngine is { } previous && previous!=selected) {
+        if (lastEngine is { } previous && (previous!=selected || lastAccount!=UsesAccount)) {
             if (!string.IsNullOrWhiteSpace(key.Text)) keys[previous] = key.Text;
-            if (!string.IsNullOrWhiteSpace(ModelId)) lastModels[previous] = ModelId;
+            if (!string.IsNullOrWhiteSpace(ModelId)) lastModels[(previous,lastAccount)] = ModelId;
         }
         lastEngine = selected;
+        lastAccount=UsesAccount;
         googleImageModel.IsVisible = image && selected.Gemini;
         imageCatalogStatus.IsVisible = googleImageModel.IsVisible && !string.IsNullOrEmpty(imageCatalogStatus.Text);
         model.ItemsSource = selected.Codex && UsesAccount
-            ? new[] { "" }.Concat(codexCatalog.Length==0?selected.Models:codexCatalog.Select(option => option.Id)).ToArray()
+            ? new[] { "" }.Concat(codexCatalog.Select(option => option.Id)).ToArray()
             : selected.Gemini && modelCatalog.Count > 0
                 ? modelCatalog.Keys.Select(item => item.Item1).Distinct().ToArray() : selected.Models;
-        if (!selectingRoute && lastModels.TryGetValue(selected,out var remembered)) model.Text=remembered;
+        if (!selectingRoute && lastModels.TryGetValue((selected,UsesAccount),out var remembered)) model.Text=remembered;
         else model.SelectedIndex = 0;
-        if (selected.Compatible && (selectingRoute || !lastModels.ContainsKey(selected))) model.Text = IsGateway(apiBase) ? gatewayModel : "";
+        if (selected.Compatible && (selectingRoute || !lastModels.ContainsKey((selected,UsesAccount)))) model.Text = IsGateway(apiBase) ? gatewayModel : "";
         model.IsEnabled = !image;
         UpdateThinkingChoices();
         key.PlaceholderText = selected.Key;
@@ -743,6 +748,9 @@ sealed partial class WorkspaceWindow : Window
         if (routes.TryGetValue(chatId, out var savedRoute))
         {
             model.SelectedIndex = -1;
+            var lastScope=settings.Transcript?.LastOrDefault(t=>t.ConversationId==chatId)?.ConnectionID;
+            if(ConnectionStore.AuthMode(Engine,lastScope) is bool cli)
+                SelectModel(new ModelChoice(Engine,savedRoute.Model,savedRoute.Model,Account:cli));
             model.Text = savedRoute.Model;
             if(Engine.Compatible) {
                 var scope=settings.Transcript?.LastOrDefault(t=>t.ConversationId==chatId)?.ConnectionID;
@@ -931,6 +939,15 @@ sealed partial class WorkspaceWindow : Window
             status.Text = T("Загружаю разговор…", "Loading conversation…");
             return;
         }
+        if(protectedAuto && previous==null && !codexChecked && Engine.All.First(e=>e.Codex) is {} codexEngine &&
+            EnabledForAuto(codexEngine,true) && codexEngine.Find() is string codexPath) {
+            confirmingEconomyRun=true;
+            var workspace=settings.Folder;
+            try {await RefreshCodex(codexEngine,codexPath);}
+            finally {confirmingEconomyRun=false;}
+            if(source!=chatId || workspace!=settings.Folder || image || (!settings.AutomaticModel && !previewOnly)) return;
+        }
+        var lastScope=settings.Transcript?.LastOrDefault(t=>t.ConversationId==source)?.ConnectionID;
         context.TryGetValue(source, out var historyTurns);
         var hasRoute = routes.TryGetValue(source, out var previousRoute);
         LocalTurn[] firstTaskTurns = [];
@@ -974,11 +991,16 @@ sealed partial class WorkspaceWindow : Window
             var routeModel = taskResume?.Model ?? (hasRoute ? previousRoute.Model : "");
             var currentProvider = Engine.All.FirstOrDefault(item => item.Name == routeProvider);
             bool blocked = !AllowedInAuto(routeProvider ?? "", routeModel);
-            ModelChoice? current = !blocked && currentProvider is not null && (!currentProvider.Compatible || GatewayEligible(routeModel,text)) && !Cooling(currentProvider) && Credential(currentProvider) is not null &&
+            ModelChoice? current = !blocked && currentProvider is not null && (!currentProvider.Compatible || GatewayEligible(routeModel,text)) && EnabledForAuto(currentProvider,UsesCliAccount(currentProvider)) && !Cooling(currentProvider) && Credential(currentProvider) is not null &&
                 (!currentProvider.Gemini || !Agent.RetiredGeminiModel(routeModel))
                 ? new ModelChoice(currentProvider,
-                    currentProvider.Codex && UsesCliAccount(currentProvider) ? CodexModel(routeModel, true, true, codexCatalog.Select(o => o.Id)) : routeModel, routeModel)
+                    currentProvider.Codex && UsesCliAccount(currentProvider) ? CodexModel(routeModel, true, true, codexCatalog.Select(o => o.Id)) : routeModel, routeModel,Account:currentProvider.SupportsAccount?UsesCliAccount(currentProvider):null)
                 : null;
+            if(!blocked && currentProvider?.SupportsAccount==true &&
+                ConnectionStore.AuthMode(currentProvider,taskResume?.ConnectionID??lastScope) is bool auth) {
+                current=auth && quotaUntil.GetValueOrDefault(currentProvider)>DateTime.UtcNow ? null :
+                    AvailableModels().FirstOrDefault(m=>m.Provider==currentProvider && m.Account==auth && m.Id==routeModel);
+            }
             if(!blocked && currentProvider?.Compatible==true && settings.Transcript?.LastOrDefault(t=>t.ConversationId==source)?.ConnectionID is string scope) {
                 var row=connections.Available.FirstOrDefault(c=>c.Scope==scope && c.Models.Contains(routeModel));
                 if(row!=null && (row.Protocol!="gateway" || GatewayQuality(routeModel)!=null) && (row.Capabilities.Contains("tools") || !NeedsTools(text)))
@@ -992,7 +1014,7 @@ sealed partial class WorkspaceWindow : Window
                 return;
             }
             int? quality = currentProvider is null ? null :
-                currentProvider.Codex && UsesCliAccount(currentProvider) ? SubscriptionQuality(routeModel) ?? 1 :
+                currentProvider.Codex && (current?.Account??UsesCliAccount(currentProvider)) ? SubscriptionQuality(routeModel) ?? 1 :
                 Quality(new ModelChoice(currentProvider, routeModel, routeModel));
             var minimum = blocked ? (decision.Escalates ? 1 : 0) : decision.KeepsRoute && hasRoute ? quality ?? (kind == TaskClass.Simple ? 0 : 1)
                 : MinimumQuality(decision, quality);
@@ -1039,7 +1061,11 @@ sealed partial class WorkspaceWindow : Window
         }
         ResetFilter();
         var selected = proposed?.Provider ?? Engine;
-        var useAccount = !image && UsesCliAccount(selected);
+        var useAccount = !image && (proposed?.Account??UsesCliAccount(selected));
+        bool continuingPaid=decision.KeepsRoute && lastScope!=null && proposed?.Source==lastScope;
+        bool paidSwitch=protectedAuto && !useAccount && proposed!=null && (!continuingPaid || reserve!=null) &&
+            (reserve!=null || lastScope?.StartsWith("cli-",StringComparison.Ordinal)==true || quotaUntil.Values.Any(until=>until>DateTime.UtcNow));
+        if(paidSwitch && !await ConfirmPaid(proposed!)) return;
         if (selected.Codex && useAccount && !codexSignedIn && selected.Find() is { } executable)
             _ = RefreshCodex(selected, executable);
         var requestedEffort = proposed is null ? effort.SelectedItem as string ?? "" : "";
@@ -1060,7 +1086,7 @@ sealed partial class WorkspaceWindow : Window
         var connectionID=selected.Compatible ? (proposed==null?selectedAPI:proposed.ConnectionID):null;
         var external=connections.Available.FirstOrDefault(c=>c.Id==connectionID);
         var endpoint=external?.Endpoint??apiBase;
-        var secret = connectionID==null ? Credential(selected) : external==null?null:connections.Key(external);
+        var secret = connectionID==null ? Credential(selected,useAccount) : external==null?null:connections.Key(external);
         if (secret is null)
         {
             RoutingLog.Write(routingId, "launch_failed", new { reason = "connection_unavailable" });
@@ -1073,6 +1099,8 @@ sealed partial class WorkspaceWindow : Window
             ? (taskResume.Provider != selected.Name || string.IsNullOrEmpty(taskResume.Session) ? null : taskResume.Session)
             : !image && hasRoute ? NativeSession(previousRoute.Session, previousRoute.Provider == selected.Name, previousRoute.Model, modelName)
             : null;
+        if(selected.SupportsAccount && settings.Transcript?.LastOrDefault(t=>t.ConversationId==source)?.ConnectionID is string oldId &&
+            oldId!=ConnectionStore.NativeId(selected,useAccount)) nativeSession=null;
         var quick = !decision.KeepsRoute && proposed is not null && Quality(proposed) == 0 && IsGreeting(task);
         var resetsContext = proposed is not null && decision.ResetsContext;
         bool share = !image && !quick && !resetsContext;
@@ -1080,7 +1108,7 @@ sealed partial class WorkspaceWindow : Window
             RoutingLog.Write(routingId, "proposed", new { provider = selected.Name, model = RoutingLog.Model(modelName),
                 quickGreeting = quick });
         var changedAPI=selected.Compatible && settings.Transcript?.LastOrDefault(t=>t.ConversationId==source)?.ConnectionID!=(external?.Scope??EndpointScope(endpoint,secret));
-        if (reserve is null && protectedAuto && hasRoute && (changedAPI || previousRoute.Provider != selected.Name && RouteChanged(previousRoute.Provider, previousRoute.Model, selected.Name, modelName)))
+        if (!paidSwitch && reserve is null && protectedAuto && hasRoute && (changedAPI || (ConnectionStore.AuthMode(selected,lastScope) is bool oldAuth && oldAuth!=useAccount) || previousRoute.Provider != selected.Name && RouteChanged(previousRoute.Provider, previousRoute.Model, selected.Name, modelName)))
         {
             var consent = await ConfirmEconomyRun(selected, external==null?modelName:external.Title+" · "+modelName,
                 kind == TaskClass.Simple && Quality(new ModelChoice(selected, modelName, modelName)) != 0,
@@ -1099,7 +1127,7 @@ sealed partial class WorkspaceWindow : Window
                 if(currentProvider.Compatible && scope!=null && old==null && scope!=EndpointScope(apiBase,Credential(currentProvider)??"")) {
                     status.Text="Подключение прошлого диалога недоступно";return;
                 }
-                SelectModel(new ModelChoice(currentProvider,previousRoute.Model,previousRoute.Model,ConnectionID:old?.Id));
+                SelectModel(new ModelChoice(currentProvider,previousRoute.Model,previousRoute.Model,ConnectionID:old?.Id,Account:ConnectionStore.AuthMode(currentProvider,scope)));
                 await Run(text, keepAutoAccess: true, routingId: routingId);
                 return;
             }
@@ -1115,7 +1143,7 @@ sealed partial class WorkspaceWindow : Window
             Save();
         }
 
-        if (reserve is not null) share = settings.ShareFallbackContext;
+        if (reserve is not null || paidSwitch) share = settings.ShareFallbackContext;
         string? apiScope=selected.Compatible?external?.Scope??EndpointScope(endpoint,secret):null;
         var previousMessages=ConversationMessages(share?settings.Transcript??[]:[],source,settings.Folder,apiScope);
         if (share && !protectedAuto && apiScope!=null && previousMessages.Count==0 && reserve==null) {
@@ -1238,12 +1266,12 @@ sealed partial class WorkspaceWindow : Window
                 var reply = direct || external?.Protocol=="anthropic"
                     ? await DirectDeepSeek(requestData,cancellation.Token,tools,((IProgress<string>)reports).Report,external,previousMessages,settings.DeepSeekMaxTokens)
                     : selected.Compatible ? await Chat(endpoint,requestData,cancellation.Token,tools,external,previousMessages,AppendSummary,((IProgress<string>)reports).Report) : Agent.Parse(selected,output,secret);
-                if (!reply.Success && selected.Gemini && !useAccount && !scopedRetry && (!protectedAuto || settings.AutomaticQuotaRetry) && gatewayRetry && IsGateway(apiBase)
+                if (!reply.Success && reserve==null && selected.Gemini && !useAccount && !scopedRetry && (!protectedAuto || settings.AutomaticQuotaRetry) && gatewayRetry && IsGateway(apiBase)
                     && QuotaBeforeTools(output,true) && Engine.All.FirstOrDefault(e=>e.Compatible) is { } gateway
                     && keys.GetValueOrDefault(gateway) is {Length:>=32} gatewayKey) {
                     quotaUntil[selected] = DateTime.UtcNow.AddMinutes(5);
                     if (protectedAuto && AutomaticModel(kind,routingId,0,false,false,true,text) is { } alternative &&
-                        UsesCliAccount(alternative.Provider)) {
+                        alternative.Account==true) {
                         retry=alternative;
                     } else {
                     var target=gatewayModels.FirstOrDefault(m=>m==Agent.GeminiFamily(modelName) && (!protectedAuto || GatewayQuality(m)!=null))
@@ -1261,7 +1289,7 @@ sealed partial class WorkspaceWindow : Window
                 if (tools != null)
                     foreach (var path in tools.Saved.Distinct())
                         editList.Children.Add(new TextBlock { Text = "✓ " + path });
-                if (!reply.Success && protectedAuto && !scopedRetry && useAccount && !cancellation.IsCancellationRequested &&
+                if (!reply.Success && protectedAuto && reserve==null && !scopedRetry && useAccount && !cancellation.IsCancellationRequested &&
                     QuotaBeforeTools(output))
                 {
                     quotaUntil[selected] = DateTime.UtcNow.AddMinutes(5);
@@ -1287,7 +1315,7 @@ sealed partial class WorkspaceWindow : Window
                     details.IsVisible = true;
                 }
                 var completedTurn = new LocalTurn(requestData.Folder, selected.Name, modelName, reply.SessionId ?? resume ?? "",
-                    Redact(text), Redact(reply.Answer), thinking.Text ?? "", Task: taskForSave, ConversationId: source, ConnectionID:apiScope);
+                    Redact(text), Redact(reply.Answer), thinking.Text ?? "", Task: taskForSave, ConversationId: source, ConnectionID:selected.SupportsAccount ? ConnectionStore.NativeId(selected,useAccount):apiScope);
                 replyPanel.Children.Add(ReplyActions(card, completedTurn));
                 if (reply.Success)
                 {

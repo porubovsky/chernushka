@@ -16,6 +16,9 @@ sealed partial class WorkspaceWindow
     private bool UsesCliAccount(Engine engine) => engine.SupportsAccount &&
         (settings.AccountModes?.GetValueOrDefault(engine.Name, settings.UseCliAccount) ?? settings.UseCliAccount);
 
+    private bool EnabledForAuto(Engine engine,bool account) =>
+        connections.Enabled(engine,account,UsesCliAccount(engine));
+
     private async Task ConnectionSettings()
     {
         if (running is not null) return;
@@ -33,6 +36,23 @@ sealed partial class WorkspaceWindow
             help.Text = UsesAccount
                 ? T("В терминале для входа выполни", "To sign in, run in a terminal") + $"\n{Engine.AccountCommand}"
                 : Engine.Key;
+        }
+        if(Engine.SupportsAccount) {
+            if(!connections.Rows.Any(c=>c.Id==ConnectionStore.NativeId(Engine,true))) {
+                try { connections.Enable(Engine,true,UsesCliAccount(Engine)); }
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {status.Text="Проверьте connections.json";}
+            }
+            foreach(bool cli in new[]{true,false}) {
+                var toggle=new CheckBox{Content=cli?T("В Авто · подписка CLI","Auto · CLI subscription"):T("В Авто · ключ API","Auto · API key"),
+                    IsChecked=EnabledForAuto(Engine,cli)};
+                toggle.Click+=(_,_)=>{
+                    try {connections.Enable(Engine,cli,toggle.IsChecked==true);RefreshRoutingCatalog();}
+                    catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {
+                        toggle.IsChecked=EnabledForAuto(Engine,cli);help.Text="Проверьте connections.json";
+                    }
+                };
+                panel.Children.Add(toggle);
+            }
         }
         account.IsCheckedChanged += AccountChanged;
         void AccountChanged(object? sender, Avalonia.Interactivity.RoutedEventArgs args) => Update();

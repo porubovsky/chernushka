@@ -48,20 +48,22 @@ sealed partial class WorkspaceWindow
     private ModelChoice[] codexCatalog = [];
     private bool codexSignedIn;
     private bool codexChecked;
-    private bool refreshingCodex;
+    private Task? codexLoad;
     private static readonly HttpClient publicCatalogClient = new() { Timeout = TimeSpan.FromSeconds(8) };
-    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null, string[]? Efforts = null, bool IsDefault = false, bool Direct = false,string? ConnectionID=null)
+    private sealed record ModelChoice(Engine Provider, string Id, string Label, double? Price = null, string[]? Efforts = null, bool IsDefault = false, bool Direct = false,string? ConnectionID=null,bool? Account=null)
     {
-        public Route Route=>new(ConnectionID??Provider.Name,Id);
-        public override string ToString() => ConnectionID==null?$"{Provider.Name} · {Label}":Label;
+        public string Source=>ConnectionID??(Account is bool cli ? ConnectionStore.NativeId(Provider,cli):Provider.Name);
+        public Route Route=>new(Source,Id);
+        public override string ToString() => ConnectionID==null?$"{Provider.Name} · {Label}"+(Account is bool cli ? (cli?" · CLI":" · API"):""):Label;
     }
 
-    private string? Credential(Engine engine)
+    private string? Credential(Engine engine,bool? selectedAccount=null)
     {
+        bool cli=!image && (selectedAccount??UsesCliAccount(engine));
         if(!image && !engine.Compatible && (!engine.DeepSeek || settings.DeepSeekCli) && engine.Find()==null)return null;
-        if (!image && engine.Codex && UsesCliAccount(engine)) return !codexChecked || codexSignedIn ? "" : null;
-        if (engine == Engine) return UsesAccount ? "" : Present(key.Text);
-        if (UsesCliAccount(engine)) return engine.Find() is not null ? "" : null;
+        if (engine.Codex && cli) return !codexChecked || codexSignedIn ? "" : null;
+        if (engine == Engine) return cli ? "" : Present(key.Text);
+        if (cli) return engine.Find() is not null ? "" : null;
         if (keys.TryGetValue(engine, out var cached)) return Present(cached);
         try
         {
@@ -78,13 +80,20 @@ sealed partial class WorkspaceWindow
     {
         var external=connections.Available.SelectMany(row=>row.Models.Select(id=>new ModelChoice(
             Engine.All.First(e=>e.Compatible),id,row.Title+" · "+id,ConnectionID:row.Id)));
-        return Engine.All.Where(engine => !engine.Router && Credential(engine) is not null).SelectMany(engine =>
+        return Engine.All.Where(e=>!e.Router).SelectMany(engine =>
+            (engine.SupportsAccount ? new[]{true,false}:new[]{false})
+            .Where(cli=>EnabledForAuto(engine,cli) && (!cli || !engine.Codex || codexSignedIn) && Credential(engine,cli)!=null)
+            .SelectMany(cli=>Options(engine,cli).Select(o=>o with {Account=engine.Compatible?null:cli})))
+            .Where(option => !option.Provider.Gemini || !Agent.RetiredGeminiModel(option.Id, option.Label))
+            .Concat(external).DistinctBy(option => option.Route).ToArray();
+
+        IEnumerable<ModelChoice> Options(Engine engine,bool cli)
         {
             if(engine.Compatible && IsGateway(apiBase))
                 return gatewayModels.DefaultIfEmpty(gatewayModel).Select(id=>new ModelChoice(engine,id,"Gateway · "+id));
             IEnumerable<ModelChoice> options = engine.Models.Select(id => new ModelChoice(engine, id, id));
-            if (engine.Codex && UsesCliAccount(engine))
-                return (codexCatalog.Length == 0 ? options : codexCatalog).Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
+            if (engine.Codex && cli)
+                return codexCatalog.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
             if (engine.Router) options = options.Concat(routerCatalog);
             if (engine.Gemini && modelCatalog.Count > 0)
                 options = modelCatalog.Select(entry =>
@@ -92,11 +101,10 @@ sealed partial class WorkspaceWindow
                         ? entry.Key.Item1 : $"{entry.Key.Item1} · {entry.Key.Item2}"));
             else if (engine.Gemini)
                 options = options.Prepend(new ModelChoice(engine, Agent.KnownFlashId, "Gemini 3.8 Flash · Low"));
-            if (engine == Engine && !string.IsNullOrWhiteSpace(model.Text))
+            if (engine == Engine && cli==UsesAccount && !string.IsNullOrWhiteSpace(model.Text))
                 options = options.Append(new ModelChoice(engine, model.Text.Trim(), model.Text.Trim()));
             return options.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
-        }).Where(option => !option.Provider.Gemini || !Agent.RetiredGeminiModel(option.Id, option.Label))
-            .Concat(external).DistinctBy(option => option.Route).ToArray();
+        }
     }
 
     private static bool Economy(ModelChoice choice) =>
@@ -390,7 +398,8 @@ sealed partial class WorkspaceWindow
     {
         return candidates.Where(candidate => AllowedInAuto(candidate.Option.Provider.Name, candidate.Option.Id) && candidate.Quality >= minimumQuality &&
                 (kind != TaskClass.Complex || candidate.Quality > 0))
-            .OrderBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
+            .OrderByDescending(candidate=>candidate.Option.Account==true)
+            .ThenBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
             .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
             .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
             .ThenBy(candidate => candidate.Option.Provider == current ? 0 : 1)
@@ -449,12 +458,12 @@ sealed partial class WorkspaceWindow
         var rejected = new List<object>();
         var candidates = AvailableModels().Where(o => (!o.Provider.Compatible || (o.ConnectionID==null ? GatewayEligible(o.Id,text) :
             connections.Available.Any(row=>row.Id==o.ConnectionID && (row.Protocol!="gateway" || GatewayQuality(o.Id)!=null) &&
-              (row.Capabilities.Contains("tools") || !NeedsTools(text))))) && !Cooling(o.Provider) && (!reserve || UsesCliAccount(o.Provider) ||
+              (row.Capabilities.Contains("tools") || !NeedsTools(text))))) && !(o.Account==true && quotaUntil.GetValueOrDefault(o.Provider)>DateTime.UtcNow) && (!reserve || o.Account==true ||
             settings.FallbackProviders is not { Length: > 0 } || settings.FallbackProviders.Contains(o.Provider.Name))).Select(option => option.Provider.Gemini
                 ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
             .Select(option =>
             {
-                bool codexAccount = option.Provider.Codex && UsesCliAccount(option.Provider);
+                bool codexAccount = option.Provider.Codex && option.Account==true;
                 int? quality = codexAccount ? (option.Id.Length == 0 && !codexCatalog.Any(o => SubscriptionQuality(o.Id) != null) ? 1 : SubscriptionQuality(option.Id)) : Quality(option);
                 if(!codexAccount && option.Id.Length>0 && !Regex.IsMatch(option.Id,"embedding|-image|-video|-audio|-tts|-realtime",RegexOptions.IgnoreCase))
                     quality??=FallbackQuality(option.Id,null);
@@ -476,18 +485,19 @@ sealed partial class WorkspaceWindow
         bool visual = settings.PreferGemini || PrefersGemini(text);
         bool shortText = !escalating && kind == TaskClass.Simple && minimumQuality == 0 && DirectText(text);
         var choices = RankCandidates(candidates, kind, minimumQuality, escalating, repeatedTests, Engine)
-            .OrderBy(c => UsesCliAccount(c.Option.Provider) ? AccountTier(kind, c.Quality, escalating) :
+            .OrderByDescending(c=>c.Option.Account==true)
+            .ThenBy(c => c.Option.Account==true ? AccountTier(kind, c.Quality, escalating) :
                 !escalating && (c.Option.Provider.Gemini || c.Option.Provider.Compatible) &&
                 GatewayQuality(c.Option.Id)==(kind==TaskClass.Simple ? 0 : kind==TaskClass.Complex ? 2 : 1)
                     ? (c.Option.Provider.Gemini ? 5 : 6) :
                 shortText && settings.DirectShortText && c.Option.Provider.DeepSeek && c.Option.Id == "deepseek-flash" ? 9 : 10)
-            .ThenBy(c => visual && UsesCliAccount(c.Option.Provider) && c.Option.Provider.Gemini ? 0 : 1)
-            .ThenBy(c => UsesCliAccount(c.Option.Provider) && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null ? 0 : 1)
-            .ThenByDescending(c => UsesCliAccount(c.Option.Provider) && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null
+            .ThenBy(c => visual && c.Option.Account==true && c.Option.Provider.Gemini ? 0 : 1)
+            .ThenBy(c => c.Option.Account==true && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null ? 0 : 1)
+            .ThenByDescending(c => c.Option.Account==true && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null
                 ? Version.Parse(c.Option.Id.Split('-')[1] + (c.Option.Id.Contains('.') ? "" : ".0")) : null).ToArray();
         var ranked = choices.Select(candidate => new
         {
-            connectionID=candidate.Option.ConnectionID,reason=ModelQuality(candidate.Option.Provider.Name,candidate.Option.Id)==null ? "unknown-model-fallback":"known-model",
+            connectionID=candidate.Option.Source,reason=ModelQuality(candidate.Option.Provider.Name,candidate.Option.Id)==null ? "unknown-model-fallback":"known-model",
             provider = candidate.Option.Provider.Name, model = RoutingLog.Model(candidate.Option.Id),
             quality = candidate.Quality switch { 0 => "economical", 1 => "standard", _ => "premium" },
             tier = RouteTier(kind, candidate.Quality, escalating), referenceUSD = candidate.Price
@@ -497,6 +507,17 @@ sealed partial class WorkspaceWindow
             currentProvider = Engine.Name });
         var winner = choices.FirstOrDefault().Option;
         return shortText && winner is { Provider.DeepSeek: true, Id: "deepseek-flash" } ? winner with { Direct = true } : winner;
+    }
+
+    private async Task<bool> ConfirmPaid(ModelChoice target)
+    {
+        var dialog=Dialog(T("Перейти на платный API?", "Switch to a paid API?"),460);
+        dialog.Content=new StackPanel{Margin=new Thickness(18),Spacing=10,Children={
+            Heading(target.ToString()),Row(Action(T("Отмена","Cancel"),()=>dialog.Close(false)),
+            Action(T("Продолжить","Continue"),()=>dialog.Close(true)))}};
+        confirmingEconomyRun=true;
+        try {return await dialog.ShowDialog<bool>(this);}
+        finally {confirmingEconomyRun=false;}
     }
 
     private bool confirmingEconomyRun;
@@ -547,6 +568,16 @@ sealed partial class WorkspaceWindow
     {
         if(choice.Provider.Compatible) {selectedAPI=choice.ConnectionID;Save();}
         if(choice.ConnectionID==null && choice.Provider.Compatible && IsGateway(apiBase)) { gatewayModel=choice.Id; Save(); }
+        if(choice.Provider.SupportsAccount && choice.Account is bool cli) {
+            if(!connections.Rows.Any(row=>row.Id==ConnectionStore.NativeId(choice.Provider,true))) {
+                try {connections.Enable(choice.Provider,true,UsesCliAccount(choice.Provider));}
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {status.Text="Проверьте connections.json";}
+            }
+            var modes=new Dictionary<string,bool>(settings.AccountModes??[]){[choice.Provider.Name]=cli};
+            settings=settings with {AccountModes=modes};
+            if(Engine==choice.Provider && account.IsChecked!=cli) ChangeProvider();
+            Save();
+        }
         selectingRoute=true;
         try { provider.SelectedItem = choice.Provider; }
         finally { selectingRoute=false; }
@@ -591,7 +622,7 @@ sealed partial class WorkspaceWindow
             if (routerCatalog.Length == 0 && Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
                 loads.Add(RefreshOpenRouter());
             if (Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
-                UsesCliAccount(codex) && codex.Find() is { } executable)
+                EnabledForAuto(codex,true) && codex.Find() is { } executable)
                 loads.Add(RefreshCodex(codex, executable));
             await Task.WhenAll(loads);
             if (dialog.IsVisible) { choices = Rows(); Filter(); }
@@ -621,10 +652,11 @@ sealed partial class WorkspaceWindow
         focused?.Focus();
     }
 
-    private async Task RefreshCodex(Engine engine, string executable)
+    private Task RefreshCodex(Engine engine,string executable) =>
+        codexLoad is {IsCompleted:false} ? codexLoad : codexLoad=LoadSubscription(engine,executable);
+
+    private async Task LoadSubscription(Engine engine,string executable)
     {
-        if (refreshingCodex) return;
-        refreshingCodex = true;
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
@@ -634,21 +666,21 @@ sealed partial class WorkspaceWindow
             if (Engine.Codex && UsesAccount)
             {
                 var previous = ModelId;
-                model.ItemsSource = new[] { "" }.Concat(codexCatalog.Length==0?engine.Models:codexCatalog.Select(option => option.Id)).ToArray();
+                model.ItemsSource = new[] { "" }.Concat(codexCatalog.Select(option => option.Id)).ToArray();
                 model.Text = CodexModel(previous, true, false, codexCatalog.Select(option => option.Id));
                 UpdateThinkingChoices();
             }
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or JsonException or
             InvalidOperationException or System.ComponentModel.Win32Exception) { /* keep the last known state during network failures */ }
-        finally { refreshingCodex = false; }
+
     }
 
     private void RefreshRoutingCatalog()
     {
         var codex = Engine.All.First(engine => engine.Codex);
         if ((automatic.IsChecked == true || Engine.Codex) &&
-            UsesCliAccount(codex) && !codexSignedIn && codex.Find() is { } executable)
+            EnabledForAuto(codex,true) && !codexSignedIn && codex.Find() is { } executable)
             _ = RefreshCodex(codex, executable);
 
         if (automatic.IsChecked == true && modelCatalog.Count == 0)
@@ -747,7 +779,7 @@ sealed partial class WorkspaceWindow
         retry.IsCheckedChanged += (_, _) => { settings = settings with { AutomaticQuotaRetry = retry.IsChecked == true }; Save(); };
         advanced.Children.Add(retry);
         var enabled = (settings.FallbackProviders ?? []).ToHashSet(StringComparer.Ordinal);
-        foreach (var engine in Engine.All.Where(e => !UsesCliAccount(e) && !e.Compatible))
+        foreach (var engine in Engine.All.Where(e => !e.Router && !e.Compatible))
         {
             var choice = new CheckBox { Content = engine.Name, IsChecked = enabled.Contains(engine.Name) };
             choice.IsCheckedChanged += (_, _) =>

@@ -161,6 +161,8 @@ struct Panel: View {
             }.value
             guard !Task.isCancelled, codexCatalogRequest == request else { return }
             codexCatalog = catalog
+            unifiedCodexSignedIn=catalog.signedIn
+            if catalog.modelsLoaded && includeModels {unifiedCodexModels=catalog.models}
             codexCatalogFailed = !catalog.modelsLoaded
             guard includeModels, catalog.modelsLoaded else { return }
             if !model.isEmpty && !catalog.models.contains(where: { $0.id == model }) {
@@ -311,6 +313,9 @@ struct Panel: View {
     private func openHistory(_ entry: HistoryEntry, conversationOnly: Bool = false) {
         guard !runner.working, !editorDirty, let provider = Engine(rawValue: entry.engine) else { return }
         let previous = engineContext
+        if !entry.isImage, let account=provider.authMode(for:entry.connectionID) {
+            activate(.init(provider:provider,name:entry.model,id:entry.model,account:account))
+        }
         imageMode = entry.isImage
         if entry.isImage { imageEngine = provider } else { agentEngine = provider }
         if !entry.folder.isEmpty { folder = entry.folder }
@@ -776,6 +781,20 @@ struct Panel: View {
         if previewOnly && (imageMode || scopedRetry || routed != nil || prompt == nil) { return }
         if !imageMode, prompt != nil, loadingConversation { return }
         if !imageMode, !scopedRetry, automaticModel || previewOnly, routed == nil, let prompt {
+            if let path=codexExecutable, enabled(.codex,true), codexCatalog == nil, checkedCodexPath != path {
+                guard !checkingSubscription else {return}
+                checkingSubscription=true
+                let source=conversationID, workspace=folder
+                runner.status=tr("Проверяю подписку Codex…","Checking Codex subscription…")
+                Task { @MainActor in
+                    await refreshUnifiedModels()
+                    checkingSubscription=false
+                    guard source==conversationID, workspace==folder, !runner.working, !imageMode,
+                          automaticModel || previewOnly, checkedCodexPath==path else {return}
+                    launch(prompt,pytestOffer:pytestOffer,previewOnly:previewOnly)
+                }
+                return
+            }
             let task = prompt
             let turns = chatTurns
             let firstID = LocalRouting.returnsToFirstTask(task) ? turns.first(where: { $0.routingTask != nil })?.routingTask?.id : nil
@@ -818,9 +837,13 @@ struct Panel: View {
                     }
                     guard scope==AppsGateway.scope(apiBase,token:apiKey) else {return nil}
                 }
-                guard !blocked, route.0 != .compatible || (gatewayConnected && gatewayModels.contains(route.1) && LocalRouting.gatewayQuality(route.1) != nil), (quotaUntil[route.0] ?? .distantPast) <= Date(), isConnected(route.0), route.0 != .gemini || !LocalRouting.retiredGeminiModel(route.1) else { return nil }
+                if let auth=route.0.authMode(for:(target ?? turns.last)?.connectionID) {
+                    guard !blocked, !auth || (quotaUntil[route.0] ?? .distantPast)<=Date() else {return nil}
+                    return unifiedModels.first{$0.provider==route.0 && $0.account==auth && $0.id==route.1}
+                }
+                guard !blocked, route.0 == .compatible || enabled(route.0,subscription(route.0)), route.0 != .compatible || (gatewayConnected && gatewayModels.contains(route.1) && LocalRouting.gatewayQuality(route.1) != nil), (quotaUntil[route.0] ?? .distantPast) <= Date(), isConnected(route.0), route.0 != .gemini || !LocalRouting.retiredGeminiModel(route.1) else { return nil }
                 let id = route.0 == .codex && codexCLIAccount ? LocalRouting.codexModel(route.1, account: true, automatic: true, available: Set(codexModels.map(\.id))) : route.1
-                return .init(provider: route.0, name: id, id: id)
+                return .init(provider: route.0, name: id, id: id, account:route.0.supportsAccount ? subscription(route.0):nil)
             }
             if resume != nil && current == nil && !blocked {
                 RoutingLog.write(id, "restore_unavailable")
@@ -831,7 +854,7 @@ struct Panel: View {
             let repeatedTests = ["repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)
             let failureEscalation = decision.reason == "reported_failure" || repeatedTests
             let quality: LocalRouting.Quality? = previous.flatMap { route in
-                if route.0 == .codex && codexCLIAccount { return LocalRouting.subscriptionQuality(route.1) ?? .standard }
+                if route.0 == .codex && (current?.account ?? codexCLIAccount) { return LocalRouting.subscriptionQuality(route.1) ?? .standard }
                 let label = route.0 == .gemini ? geminiCatalog.first { $0.selector == route.1 }?.label ?? "" : ""
                 return LocalRouting.quality(provider: route.0, id: route.1, label: label)
             }
@@ -873,7 +896,7 @@ struct Panel: View {
                 else if kind == .working { reason = tr("Работа с проектом", "Project task") }
                 else { reason = tr("Простой запрос", "Simple request") }
                 let name = candidate.id.isEmpty ? tr("По умолчанию", "Default") : candidate.id + (candidate.direct ? " · API" : "")
-                routeNote = candidate.provider.rawValue + " · " + name + "\n" + reason
+                routeNote = candidate.provider.rawValue + " · " + (candidate.account == nil ? name : candidate.label) + "\n" + reason
                 return
             }
             let quick = !decision.keepsRoute && LocalRouting.isGreeting(task) &&
@@ -886,10 +909,17 @@ struct Panel: View {
             RoutingLog.write(id, "proposed", ["provider": candidate.provider.rawValue, "model": RoutingLog.model(candidate.id),
                                              "quickGreeting": quick])
             let targetScope = candidate.connectionID.flatMap { key in connections.available.first{$0.id==key}?.scope } ?? AppsGateway.scope(apiBase,token:apiKey)
-            let changedAPI = candidate.provider == .compatible && turns.last?.connectionID != targetScope
-            if let current = lastConversationRoute,
+            let previousScope=turns.last?.connectionID
+            let continuingPaid = decision.keepsRoute && current?.source == candidate.source && previousScope != nil
+            let paidSwitch = !continuingPaid && candidate.account != true && (quotaUntil.values.contains(where:{$0>Date()}) ||
+                previousScope?.hasPrefix("cli-")==true)
+            if paidSwitch && !confirmPaid(candidate) {return}
+            let changedAPI = (candidate.provider == .compatible && previousScope != targetScope) ||
+                (candidate.provider.authMode(for:previousScope).map{$0 != candidate.account} ?? false)
+            if paidSwitch {consent=shareFallbackContext}
+            if !paidSwitch, let current = lastConversationRoute,
                changedAPI || LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
-                guard let decision = confirmAutoRoute(candidate.provider, model: candidate.connectionID == nil ? candidate.id : candidate.name,
+                guard let decision = confirmAutoRoute(candidate.provider, model: candidate.label,
                                                       simple: kind == .simple, canShare: canShare && !quick && !decision.resetsContext,
                                                       current: current.0.rawValue + " · " + current.1,
                                                       restoreTask: resume != nil,
@@ -903,7 +933,9 @@ struct Panel: View {
                 consent = decision == .withContext
             }
             if candidate.provider == .compatible {selectedAPI=candidate.connectionID}
-            if candidate.provider != engine {
+            let changingAuth = candidate.account.map{$0 != subscription(candidate.provider)} ?? false
+            activate(candidate)
+            if candidate.provider != engine || changingAuth {
                 ensureConversation(prompt: prompt)
                 pendingAutoRun = (prompt, candidate, mode, consent, quick, id, decision.task, decision.escalates, resume)
                 switchAgentProvider(to: candidate.provider)
@@ -938,7 +970,13 @@ struct Panel: View {
         let selectedAutomatically = routed?.id
         let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosen = engine
-        let existingSession = chosen == .deepseek ? nil : taskResume == nil
+        if let auth=routed?.account, chosen.supportsAccount && auth != accountMode {
+            runner.status=tr("Изменился способ входа. Повторите запрос.","Sign-in changed. Retry the request.")
+            return
+        }
+        let oldScope=(taskResume?.route ?? chatTurns.last)?.connectionID
+        let authChanged=chosen.supportsAccount && oldScope != nil && oldScope != chosen.nativeID(routed?.account ?? accountMode)
+        let existingSession = chosen == .deepseek || authChanged ? nil : taskResume == nil
             ? (!selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil)
             : (taskResume?.route.engine == chosen.rawValue ? taskResume?.route.sessionID : nil)
         let protectedAuto = automaticModel && prompt != nil
@@ -955,7 +993,7 @@ struct Panel: View {
         let outsideSandbox = !scopedRetry && !protectedAuto && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
         let preferred = (path.wrappedValue as NSString).expandingTildeInPath
         let workingFolder = folder
-        let account = accountMode
+        let account = routed?.account ?? accountMode
         let limit = limitTime ? timeout : nil
         let selectedEffort = selectedAutomatically == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
         let selectedModel = chosen == .compatible && custom == nil && AppsGateway.valid(apiBase) ? (selectedAutomatically ?? gatewayModel) : chosen == .deepseek && name.isEmpty ? "deepseek-flash" : chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
@@ -1033,8 +1071,9 @@ struct Panel: View {
                 }
                 sentModel = selectedModel
                 runningRoutingID = id
-                gatewayPrompt = chosen == .gemini && !account && !scopedRetry && gatewayRetry && gatewayReady && (!protectedAuto || automaticQuotaRetry) ? prompt : nil
-                fallbackRequest = protectedAuto && (account || chosen == .gemini) && !scopedRetry && taskState != nil ? prompt : nil
+                gatewayPrompt = !retryingSubscription && chosen == .gemini && !account && !scopedRetry && gatewayRetry && gatewayReady && (!protectedAuto || automaticQuotaRetry) ? prompt : nil
+                fallbackRequest = !retryingSubscription && protectedAuto && (account || chosen == .gemini) && !scopedRetry && taskState != nil ? prompt : nil
+                retryingSubscription=false
                 runningTaskState = taskState
                 RoutingLog.write(id, "launch", ["provider": chosen.rawValue, "model": RoutingLog.model(selectedModel),
                                                "connection": account ? "account" : "api_key",
@@ -1534,7 +1573,10 @@ struct Panel: View {
         let name: String
         let id: String
         var direct = false
-        var route:Route {Route(connectionID:connectionID ?? provider.rawValue,modelID:id)}
+        var account:Bool? = nil
+        var source:String {connectionID ?? account.map{provider.nativeID($0)} ?? provider.rawValue}
+        var label:String {name + (account.map{$0 ? " · CLI" : " · API"} ?? "")}
+        var route:Route {Route(connectionID:source,modelID:id)}
         var connectionID:String? = nil
         var key: String { route.connectionID + "/" + route.modelID }
 
@@ -1574,7 +1616,9 @@ struct Panel: View {
         }
     }
 
-    @State private var unifiedCodexSignedIn = true
+    @State private var checkingSubscription=false
+    @State private var checkedCodexPath:String?
+    @State private var unifiedCodexSignedIn = false
 
     private var catalogRows: [UnifiedModel] {
         let routes = unifiedModels
@@ -1592,18 +1636,43 @@ struct Panel: View {
         if choice.provider == .gemini, let id = match {
             Menu {
                 ForEach(unifiedModels.filter { $0.provider == .gemini && LocalRouting.geminiFamily($0.id) == id }, id: \.key) { variant in
-                    Button("Antigravity · " + variant.name) { selectUnifiedModel(variant) }
+                    Button("Antigravity · " + variant.label) { selectUnifiedModel(variant) }
                 }
                 Button("Gateway · " + id) { selectUnifiedModel(.init(provider:.compatible,name:id,id:id)) }
             } label: { Text(id + " · Antigravity / Gateway") }
         } else {
             Button { selectUnifiedModel(choice) } label: {
                 VStack(alignment:.leading) {
-                    Text(choice.name)
+                    Text(choice.label)
                     Text(choice.provider == .compatible && gatewayConnected ? "Gateway" : choice.provider.rawValue).font(.caption).foregroundStyle(.secondary)
                 }
             }.buttonStyle(.plain)
         }
+    }
+
+    private func enabled(_ p:Engine,_ account:Bool)->Bool {
+        connections.enabled(p,account:account,legacy:subscription(p))
+    }
+    private func activate(_ choice:UnifiedModel) {
+        guard let value=choice.account, choice.provider.supportsAccount else {return}
+        // Snapshot the legacy opt-in before a route changes the manual selection.
+        if value != subscription(choice.provider) && !connections.rows.contains(where:{$0.id==choice.provider.nativeID(true)}) {
+            connections.setEnabled(choice.provider,account:true,enabled:subscription(choice.provider))
+        }
+        switch choice.provider {
+        case .codex: codexCLIAccount=value
+        case .claude: claudeCLIAccount=value
+        case .gemini: antigravityCLIAccount=value
+        default: break
+        }
+    }
+    private func confirmPaid(_ choice:UnifiedModel)->Bool {
+        let alert=NSAlert()
+        alert.messageText=tr("Перейти на платный API?", "Switch to a paid API?")
+        alert.informativeText=choice.provider.rawValue+" · "+choice.label
+        alert.addButton(withTitle:tr("Отмена","Cancel"))
+        alert.addButton(withTitle:tr("Продолжить","Continue"))
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     private var unifiedModels: [UnifiedModel] {
@@ -1611,31 +1680,46 @@ struct Panel: View {
         let external = connections.available.flatMap { row in
             row.models.map { UnifiedModel(provider:.compatible,name:row.title+" · "+$0,id:$0,connectionID:row.id) }
         }
-        let native = Engine.allCases.filter { $0 != .router && isConnected($0) }.flatMap { provider -> [UnifiedModel] in
-            if provider == .compatible && gatewayConnected {
-                let ids = gatewayModels.isEmpty ? [gatewayModel] : gatewayModels
-                return ids.filter { !$0.isEmpty }.map { UnifiedModel(provider:provider,name:$0,id:$0) }
+        let native = Engine.allCases.filter { $0 != .router }.flatMap { provider -> [UnifiedModel] in
+            if provider == .compatible && !isConnected(provider) {return []}
+            if provider != .compatible && provider != .deepseek && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil { return [] }
+            return [true,false].flatMap { account -> [UnifiedModel] in
+                if account {
+                    guard provider.supportsAccount, enabled(provider,true),
+                          provider != .codex || (codexCatalog?.signedIn ?? unifiedCodexSignedIn) else {return []}
+                } else if provider != .compatible {
+                    guard enabled(provider,false), !(keys[provider] ?? Engine.inherited[provider.keyName] ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {return []}
+                }
+                if provider == .compatible && gatewayConnected {
+                    let ids = gatewayModels.isEmpty ? [gatewayModel] : gatewayModels
+                    return ids.filter { !$0.isEmpty }.map { UnifiedModel(provider:provider,name:$0,id:$0) }
+                }
+                let presets: [String]
+                switch provider {
+                case .gemini: presets = geminiCatalog.isEmpty ? [ModelChoice.knownFlash.selector] : []
+                case .codex: presets = account ? [] : ["gpt-5.4-mini", "gpt-5.4"]
+                default: presets = provider.presets
+                }
+                var available = presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
+                switch provider {
+                case .gemini:
+                    available += geminiCatalog.map { UnifiedModel(provider: provider, name: $0.label, id: $0.selector) }
+                case .codex where account:
+                    available += codexModels.map { UnifiedModel(provider: provider, name: $0.displayName, id: $0.id) }
+                default: break
+                }
+                let savedSettings = settingsByEngine.filter { $0.key.hasPrefix(provider.rawValue + (account ? ".account." : ".key.")) && !$0.key.hasSuffix(".image") }
+                if provider != .codex || !account {
+                    available += LocalRouting.savedModels(savedSettings.map { (key: $0.key, model: $0.value.model) })
+                        .map { UnifiedModel(provider: provider, name: $0, id: $0) }
+                }
+                available.append(UnifiedModel(provider: provider, name: tr("По умолчанию", "Default"), id: ""))
+                return available.map { item in
+                    var row=item
+                    if provider != .compatible {row.account=account}
+                    return row
+                }
             }
-            let presets: [String]
-            switch provider {
-            case .gemini: presets = geminiCatalog.isEmpty ? [ModelChoice.knownFlash.selector] : []
-            case .codex: presets = codexCLIAccount && !codexModels.isEmpty ? [] : ["gpt-5.4-mini", "gpt-5.4"]
-            default: presets = provider.presets
-            }
-            var available = presets.map { UnifiedModel(provider: provider, name: $0, id: $0) }
-            switch provider {
-            case .gemini:
-                available += geminiCatalog.map { UnifiedModel(provider: provider, name: $0.label, id: $0.selector) }
-            case .codex where codexCLIAccount:
-                available += codexModels.map { UnifiedModel(provider: provider, name: $0.displayName, id: $0.id) }
-            default: break
-            }
-            let savedSettings = settingsByEngine.filter { $0.key.hasPrefix(provider.rawValue + ".") && !$0.key.hasSuffix(".image") }
-            if provider != .codex || !codexCLIAccount {
-                available += LocalRouting.savedModels(savedSettings.map { (key: $0.key, model: $0.value.model) })
-                    .map { UnifiedModel(provider: provider, name: $0, id: $0) }
-            }
-            return available + [UnifiedModel(provider: provider, name: tr("По умолчанию", "Default"), id: "")]
         }
         return (native+external).filter { choice in
             (choice.provider != .gemini || !LocalRouting.retiredGeminiModel(choice.id, label: choice.name))
@@ -1648,7 +1732,8 @@ struct Panel: View {
         refreshGeminiRoutingCatalog()
 
         let executable = codexExecutable
-        if let executable, codexCLIAccount {
+        if let executable, enabled(.codex,true) {
+            defer { if !Task.isCancelled { checkedCodexPath=executable } }
             if let catalog = await Task.detached(operation: {
                 try? CodexConnection.catalog(executable: executable)
             }).value, !Task.isCancelled {
@@ -1674,6 +1759,7 @@ struct Panel: View {
     @State private var quotaUntil: [Engine: Date] = [:]
     @AppStorage("automaticQuotaRetry") private var automaticQuotaRetry = true
     @State private var fallbackRequest: String?
+    @State private var retryingSubscription=false
 
     private func subscription(_ provider: Engine) -> Bool {
         switch provider {
@@ -1701,9 +1787,9 @@ struct Panel: View {
                 guard gatewayConnected, gatewayModels.contains(choice.id), LocalRouting.gatewayQuality(choice.id) != nil else { return nil }
                 if LocalRouting.isCoding(text) && !gatewayFiles { excluded["tools",default:0]+=1;return nil }
             }
-            if (quotaUntil[choice.provider] ?? .distantPast) > Date() { return nil }
-            if reserve && !subscription(choice.provider) && !fallbackProviders.isEmpty && !fallbackProviders.contains(choice.provider.rawValue) { return nil }
-            if choice.provider == .codex && codexCLIAccount {
+            if (choice.account ?? subscription(choice.provider)) && (quotaUntil[choice.provider] ?? .distantPast) > Date() { return nil }
+            if reserve && choice.account != true && !fallbackProviders.isEmpty && !fallbackProviders.contains(choice.provider.rawValue) { return nil }
+            if choice.provider == .codex && choice.account == true {
                 if let quality = LocalRouting.subscriptionQuality(choice.id), quality.rawValue >= minimumQuality,
                    kind != .complex || quality != .economical { return (choice, quality, nil) }
                 if codexModels.contains(where: { LocalRouting.subscriptionQuality($0.id) != nil }) { return nil }
@@ -1727,9 +1813,9 @@ struct Panel: View {
                                  "reason": reason, "referenceUSD": price as Any? ?? NSNull()])
                 return nil
             }
-            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id,connectionID:choice.connectionID), quality, price)
+            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id, account:choice.account,connectionID:choice.connectionID), quality, price)
         }.sorted { lhs, rhs in
-            let left = subscription(lhs.0.provider), right = subscription(rhs.0.provider)
+            let left = lhs.0.account == true, right = rhs.0.account == true
             if left != right { return left }
             if !left && !escalating {
                 let goal: LocalRouting.Quality = kind == .complex ? .premium : kind == .simple ? .economical : .standard
@@ -1760,7 +1846,7 @@ struct Panel: View {
                                  escalating: escalating, repeatedTests: repeatedTests)
         }
         let ranked: [[String: Any]] = choices.map { choice, quality, price in
-            ["provider": choice.provider.rawValue, "connectionID":choice.connectionID ?? choice.provider.rawValue,
+            ["provider": choice.provider.rawValue, "connectionID":choice.source,
              "reason":LocalRouting.quality(provider:choice.provider,id:choice.id,label:choice.name)==nil ? "unknown-model-fallback":"known-model",
              "model": RoutingLog.model(choice.id), "quality": String(describing: quality),
              "tier": LocalRouting.tier(for: kind, quality: quality, escalating: escalating), "referenceUSD": price as Any? ?? NSNull()]
@@ -1816,7 +1902,7 @@ struct Panel: View {
             Text(tr("Сначала подписки, затем платные API. Без отметок доступны все подходящие API. Повтор только до запуска инструментов.",
                     "Subscriptions first, then paid APIs. Leave unchecked to allow all eligible APIs. Retry only before tool use."))
                 .font(.caption).foregroundStyle(.secondary)
-            ForEach(Engine.allCases.filter { !subscription($0) && $0 != .compatible }, id: \.self) { provider in
+            ForEach(Engine.allCases.filter { $0 != .compatible && $0 != .router }, id: \.self) { provider in
                 Toggle(provider.rawValue, isOn: Binding(
                     get: { fallbackProviders.contains(provider.rawValue) },
                     set: { enabled in
@@ -1837,8 +1923,9 @@ struct Panel: View {
     private func selectUnifiedModel(_ choice: UnifiedModel) {
         guard !loadingConversation else { return }
         automaticModel = false
+        activate(choice)
         if engine != choice.provider { switchAgentProvider(to: choice.provider) }
-        selectedAPI=choice.connectionID
+        if choice.provider == .compatible {selectedAPI=choice.connectionID}
         if choice.connectionID==nil && choice.provider == .compatible && gatewayConnected { gatewayModel = choice.id }
         model = choice.id
         effort = ""
@@ -1885,7 +1972,19 @@ struct Panel: View {
             }
             Text(tr("Подключение", "Connection") + " · " + engine.rawValue).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
             if engine.supportsAccount && (!imageMode || engine == .codex) {
-                Picker(tr("Вход", "Sign-in"), selection: useCLIAccount) {
+                Toggle(tr("В Авто · подписка CLI","Auto · CLI subscription"),isOn:Binding(get:{enabled(engine,true)},set:{ value in
+                    connections.setEnabled(engine,account:true,enabled:value)
+                    if value {Task {await refreshUnifiedModels()}}
+                })).disabled(runner.working)
+                Toggle(tr("В Авто · ключ API","Auto · API key"),isOn:Binding(get:{enabled(engine,false)},set:{
+                    connections.setEnabled(engine,account:false,enabled:$0)
+                })).disabled(runner.working)
+                Picker(tr("Вручную", "Manual"), selection: Binding(get:{useCLIAccount.wrappedValue},set:{value in
+                    if !connections.rows.contains(where:{$0.id==engine.nativeID(true)}) {
+                        connections.setEnabled(engine,account:true,enabled:enabled(engine,true))
+                    }
+                    useCLIAccount.wrappedValue=value
+                })) {
                     Text("API key").tag(false)
                     Text(engine == .codex ? "ChatGPT" : tr("Аккаунт CLI", "CLI account")).tag(true)
                 }
@@ -2062,6 +2161,9 @@ struct Panel: View {
         let retryTask = runningTaskState
         fallbackRequest = nil
         var entry = completed
+        if let p=Engine(rawValue:entry.engine),p.supportsAccount,!entry.isImage {
+            entry.connectionID=p.nativeID(subscription(p))
+        }
         if entry.pytestRuns != nil || (!entry.response.isEmpty && (runner.finishedSession != nil || entry.status == tr("Завершено", "Done"))) {
             if let task = runningTaskState {
                 let anchor = routingSecrets.filter { !$0.isEmpty }.reduce(task.anchor) { $0.replacingOccurrences(of: $1, with: "[redacted]") }
@@ -2086,11 +2188,15 @@ struct Panel: View {
            entry.sessionID != selectedSession?.id || entry.sessionID == nil {
             transferredTurns = Array((transferredTurns + [entry]).suffix(150))
         }
-        if runner.quotaBlocked || runner.regionBlocked, automaticModel, !entry.isImage, let prompt = retryPrompt,
+        if runner.quotaBlocked || (runner.regionBlocked && accountMode), automaticModel, !entry.isImage, let prompt = retryPrompt,
            let task = retryTask, entry.conversationID == conversationID, entry.engine == engine.rawValue {
             quotaUntil[engine] = Date().addingTimeInterval(300)
             if automaticQuotaRetry, let next = localModel(for: task.kind, routingID: nil, minimumQuality: 0,
-                    escalating: false, repeatedTests: false, reserve: true, text: prompt), next.provider != engine, (!runner.regionBlocked && retryGateway == nil) || subscription(next.provider) {
+                    escalating: false, repeatedTests: false, reserve: true, text: prompt), next.provider != engine || next.account == false {
+                guard next.account == true || (!runner.regionBlocked && confirmPaid(next)) else {currentPrompt="";return}
+                retryingSubscription=true
+                activate(next)
+                if next.provider == .compatible {selectedAPI=next.connectionID}
                 runner.status = (runner.regionBlocked ? tr("Gemini недоступен в регионе · ", "Gemini unavailable in region · ") : tr("Лимит исчерпан · ", "Quota reached · ")) + next.provider.rawValue
                 pendingAutoRun = (prompt, next, mode, shareFallbackContext, false, UUID(), task, false, nil)
                 switchAgentProvider(to: next.provider)
@@ -2102,7 +2208,8 @@ struct Panel: View {
            runner.regionBlocked || runner.canRetryWithAnotherProvider {
             if automaticModel, let alternate = localModel(for: retryTask?.kind ?? .working, routingID:nil,
                     minimumQuality:0, escalating:false, repeatedTests:false, reserve:true, text:original),
-               subscription(alternate.provider), alternate.provider != .gemini {
+               alternate.account == true, alternate.provider != .gemini {
+                activate(alternate)
                 pendingAutoRun = (original,alternate,mode,shareFallbackContext,false,UUID(),retryTask,false,nil)
                 switchAgentProvider(to:alternate.provider)
                 return

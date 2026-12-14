@@ -71,6 +71,18 @@ sealed class ConnectionStore
             Notice="Повреждён connections.json. Проверьте резервную копию.";
         } catch(Exception) {blocked=true;Notice="Не удалось загрузить подключения";}
     }
+    public static string NativeId(Engine engine,bool account) => (account?"cli-":"legacy-")+engine.Key;
+    public static bool? AuthMode(Engine e,string? scope) =>
+        !e.SupportsAccount ? null : scope==NativeId(e,true) ? true : scope==NativeId(e,false) ? false : null;
+    public bool Enabled(Engine engine,bool account,bool legacy) =>
+        Rows.FirstOrDefault(row=>row.Id==NativeId(engine,account))?.Enabled ?? (!account || legacy);
+    public void Enable(Engine engine,bool account,bool enabled) {
+        if(blocked) throw new IOException();
+        var id=NativeId(engine,account);
+        var row=Rows.FirstOrDefault(c=>c.Id==id) ?? new Connection(id,engine.Name,engine.Name,"native","",
+            account?"account":"key",account?[]:engine.Models,account?"cli":"presets",[],null,true);
+        Write([..Rows.Where(c=>c.Id!=id),row with {Enabled=enabled}]);
+    }
     public void SaveNative(Engine e,string key) {
         if(blocked) throw new IOException();
         var c=new Connection("legacy-"+e.Key,e.Name,e.Name,"native","","key",e.Models,"presets",[],null,true);

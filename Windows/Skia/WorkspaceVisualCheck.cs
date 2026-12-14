@@ -90,6 +90,17 @@ sealed partial class WorkspaceWindow
         shim.ArgumentList.Add("app-server");
         Agent.PrepareCli(shim);
         Check(shim.FileName.EndsWith("cmd.exe") && !shim.Environment.ContainsKey("GITHUB_TOKEN") && shim.Arguments.Contains("app-server"),"shim + environment");
+        foreach(var engine in Engine.All.Where(e=>e.SupportsAccount)) {
+            var cli=new ModelChoice(engine,"same","same",Account:true);
+            var api=cli with {Account=false};
+            var mixed=RankCandidates([(api,0,0.00001),(cli,1,null)],TaskClass.Simple,0,false,false,engine);
+            Check(mixed.Length==2 && mixed[0].Option==cli,"subscription before cheap API");
+            var complex=RankCandidates([(api,2,0.001),(cli,0,null)],TaskClass.Complex,0,false,false,engine);
+            Check(complex.Length==1 && complex[0].Option==api,"exclude underpowered subscription");
+            Check(cli.Route!=api.Route && cli.ToString()!=api.ToString(),"independent account and API routes");
+            Check(ConnectionStore.AuthMode(engine,cli.Source)==true && ConnectionStore.AuthMode(engine,api.Source)==false,"restore auth mode");
+            Check(ConnectionStore.AuthMode(engine,null)==null,"legacy auth mode");
+        }
         var authError=GatewayException.Http(401);
         Check(authError.Code=="auth" && GatewayException.Http(429).Code=="quota","HTTP errors");
         static void Check(bool condition, string step)

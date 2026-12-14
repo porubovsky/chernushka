@@ -101,6 +101,24 @@ enum RegistryFile {
         try JSONEncoder().encode(RegistryFile.Contents(connections:list)).write(to:file,options:.atomic)
         rows=list
     }
+    func enabled(_ engine:Engine, account:Bool, legacy:Bool)->Bool {
+        Self.enabled(rows,engine,account:account,legacy:legacy)
+    }
+    static func enabled(_ rows:[Connection],_ engine:Engine, account:Bool, legacy:Bool)->Bool {
+        let id=engine.nativeID(account)
+        return rows.first{$0.id==id}?.enabled ?? (!account || legacy)
+    }
+    func setEnabled(_ engine:Engine, account:Bool, enabled:Bool) {
+        let id=engine.nativeID(account)
+        var next=rows
+        if let i=next.firstIndex(where:{$0.id==id}) { next[i].enabled=enabled }
+        else {
+            next.append(Connection(id:id,provider:engine.rawValue,title:engine.rawValue,
+                protocol:"native",baseURL:"",auth:account ? "account":"key",
+                models:account ? []:engine.presets,modelSource:account ? "cli":"presets",enabled:enabled))
+        }
+        do {try persist(next)} catch {note="Проверьте connections.json"}
+    }
     func nativeEntry(_ engine:Engine)->KeychainEntry {
         KeychainEntry(service:"local.antigravity.tasks.connection",account:"legacy-"+engine.keyName)
     }
@@ -267,4 +285,15 @@ struct ProviderEditor:View {
             Button("Отмена",role:.cancel){}
         }
     }
+}
+
+
+extension Engine {
+    func authMode(for scope:String?)->Bool? {
+        guard supportsAccount else {return nil}
+        if scope==nativeID(true) {return true}
+        if scope==nativeID(false) {return false}
+        return nil
+    }
+    func nativeID(_ account:Bool)->String { (account ? "cli-" : "legacy-")+keyName }
 }
