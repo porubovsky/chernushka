@@ -86,6 +86,13 @@ sealed partial class WorkspaceWindow
         bool gemini=request.Model.StartsWith("gemini-") && (gateway || Uri.TryCreate(address,UriKind.Absolute,out var uri) && uri.Host=="generativelanguage.googleapis.com");
         if(gemini && gateway)body["include_thoughts"]=true;
         else if(gemini)body["extra_body"]=new {google=new {thinking_config=new {include_thoughts=true}}};
+        if(!gateway && connection?.Protocol=="openai") {
+            if(connection.Capabilities.Contains("json")) {
+                body["response_format"]=new {type="json_object"};
+                messages.Insert(0,new {role="system",content="Return the final answer as a JSON object."});
+            }
+            if(connection.Capabilities.Contains("reasoning"))body["reasoning_effort"]="high";
+        }
         var allowed = new HashSet<string>();
         if(connection!=null)body["max_tokens"]=Math.Clamp(connection.MaxTokens,256,16384);
         if (files != null && (connection!=null || IsGateway(address))) {
@@ -150,8 +157,8 @@ sealed partial class WorkspaceWindow
             var answer=msg.TryGetProperty("content",out var content)&&content.ValueKind==JsonValueKind.String?content.GetString():null;
             if(string.IsNullOrWhiteSpace(answer)||finish!="stop") throw new GatewayException("protocol");
             if(files!=null) await files.Flush(token);
-            double? cost=IsGateway(address) && request.Model=="gemini-3.8-flash" && input+output>0 ?
-                (input*.75+cached*.075+output*3.75)*(DateTime.UtcNow.Year>=2027?2:1)/1000000 : null;
+            double? cost=connection?.Rates?.Estimate(input,cached,output) ?? (IsGateway(address) && request.Model=="gemini-3.8-flash" && input+output>0 ?
+                (input*.75+cached*.075+output*3.75)*(DateTime.UtcNow.Year>=2027?2:1)/1000000 : null);
             return new(Mask(answer,request.Key),"",true,$"↑ {input} · {T("кэш","cache")} {cached} · ↓ {output}",null,cost,default);
         }
     }
@@ -176,7 +183,7 @@ sealed partial class WorkspaceWindow
             if(connection==null)body["thinking"] = new { type = "disabled" };
             body["system"] = body.GetValueOrDefault("system") + " Return concise visible text. Use one small exact edit per tool call. Do not repeat completed operations.";
         }
-        int input = 0, output = 0;
+        int input = 0, output = 0, cacheHits = 0;
         var recent = new Queue<string>();int remaining=24;
         while (true) {
             token.ThrowIfCancellationRequested();
@@ -199,7 +206,8 @@ sealed partial class WorkspaceWindow
             var root = doc.RootElement;
             if (root.TryGetProperty("usage",out var usage)) {
                 int Count(string key) => usage.TryGetProperty(key, out var value) && value.TryGetInt32(out int n) ? n : 0;
-                input += Count("input_tokens") + Count("cache_read_input_tokens") + Count("cache_creation_input_tokens");
+                cacheHits += Count("cache_read_input_tokens");
+                input += Count("input_tokens") + Count("cache_creation_input_tokens");
                 output += Count("output_tokens");
             }
             if (!root.TryGetProperty("content", out var blocks) || blocks.ValueKind != JsonValueKind.Array)
@@ -213,7 +221,7 @@ sealed partial class WorkspaceWindow
                 if (string.IsNullOrWhiteSpace(answer)) { Recover(); continue; }
                 if (!truncated && tools != null) await tools.Flush(token);
                 return new(Mask(answer,request.Key), truncated ? T("Ответ обрезан", "Response truncated") : "",
-                    !truncated, $"DeepSeek API · ↑ {input} ↓ {output}", null, null, default);
+                    !truncated, $"{connection?.Title ?? "DeepSeek API"} · ↑ {input} · {T("кэш","cache")} {cacheHits} ↓ {output}", null, connection?.Rates?.Estimate(input,cacheHits,output), default);
             }
             if (tools == null || truncated) throw new InvalidOperationException(T("Неполный вызов инструмента.", "Incomplete tool call."));
             var signature = JsonSerializer.Serialize(calls.Select(c => new {name=c.GetProperty("name"),input=c.GetProperty("input")}));

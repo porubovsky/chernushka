@@ -18,6 +18,7 @@ sealed partial class WorkspaceWindow
     private void RefreshProjects()
     {
         projectRows.Children.Clear();
+        projectRows.Children.Add(Action(T("Обновить переписки","Refresh conversations"),SyncSessions));
         var query = projectFilter.Text?.Trim() ?? "";
         foreach (var item in SavedSession.ProjectRows(ConversationSessions(), settings.Folder, settings.HiddenSessions ?? []))
         {
@@ -67,28 +68,13 @@ sealed partial class WorkspaceWindow
         FilterTranscript();
     }
 
-    private async Task BranchAt(Control card)
-    {
-        if (running is not null || image || !turns.TryGetValue(chatId, out var list)) return;
-        var index = list.IndexOf(card);
-        if (index < 0) return;
-        var excerpt = list.Take(index + 1).Select(item => item.Tag).OfType<LocalTurn>().TakeLast(5).ToArray();
-        if (excerpt.Length == 0) return;
-        await OpenSession(null);
-        context[chatId] = excerpt.Select(item => (item.Question, item.Answer)).ToList();
-        turns[chatId] = excerpt.Select(item => (Control)StoredTurn(item)).ToList();
-        ShowConversation();
-        status.Text = T("Новая ветка · контекст скопирован", "New branch · context copied");
-        request.Focus();
-    }
-
     private Control ReplyActions(Border card, LocalTurn turn)
     {
         card.Tag = turn;
         return Row(Action(T("Копировать", "Copy"), async () =>
         {
             if (Clipboard is { } clipboard) await clipboard.SetTextAsync(turn.Answer);
-        }), Action(T("Ответвить", "Branch"), () => BranchAt(card)));
+        }));
     }
 
     private async Task ExportConversation()
@@ -122,9 +108,8 @@ sealed partial class WorkspaceWindow
             {
                 commands.Add(T("Новый разговор", "New conversation"), NewConversation);
                 commands.Add(T("Выбрать модель", "Choose model"), PickModel);
-                commands.Add(T("Предпросмотр Авто", "Preview Auto routing"), () => Run(previewOnly: true));
                 commands.Add(T("Файлы проекта", "Project files"), EditProjectFile);
-                commands.Add(T("Маршрутизация и подтверждения", "Routing and approvals"), ConfigureRouting);
+                commands.Add(T("Подтверждения Codex", "Codex approvals"), ConfigureRouting);
             }
         }
         commands.Add(T("Новое окно", "New window"), () => { new WorkspaceWindow(Settings.Read()).Show(); return Task.CompletedTask; });

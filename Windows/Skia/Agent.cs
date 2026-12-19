@@ -127,7 +127,7 @@ record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideS
 }
 
 record AgentRequest(Engine Engine, string Key, string Folder, string Model, string Effort, bool Plan,
-    Settings Access, string Prompt, bool Catalog, IReadOnlyDictionary<(string, string), string> Models, string? SessionId = null, bool Account = false);
+    Settings Access, string Prompt, bool Catalog, IReadOnlyDictionary<(string, string), string> Models, string? SessionId = null, bool Account = false, bool Team = false,string ExternalRoute="off");
 record AgentResult(string Answer, string Diagnostics, bool Success, string Usage, string? SessionId, double? Cost, JsonElement ModelUsage);
 record ProcessOutput(int Code, string Stdout, string Stderr);
 
@@ -219,6 +219,7 @@ static class Agent
         }
         else if (r.Engine.Codex)
         {
+            if(r.Team && r.Account && !r.Catalog) {args.AddRange(CodexTeam.Options);args.AddRange(TeamBridge.Options(r.ExternalRoute));}
             args.AddRange(["exec", "--json", "--skip-git-repo-check", "--sandbox",
                 r.Plan ? "read-only" : "workspace-write", "-c", """model_provider="openai" """.TrimEnd(),
                 "-c", """shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]"""]);
@@ -445,8 +446,12 @@ static class Agent
             {
                 var type = Text(root, "type");
                 if (type == "turn.started") return T("Изучаю задачу…", "Reviewing the task…");
-                if (type == "item.started" && root.TryGetProperty("item", out var item))
-                    return Activity(Text(item, "type"));
+                if (type is "item.started" or "item.completed" && root.TryGetProperty("item", out var item)) {
+                    if(Text(item,"server")=="chernushka_team")return (Text(item,"tool")=="consult_claude"?"Claude":"Gemini")+(type=="item.started"?" · …":Text(item,"status")=="failed"?" · ошибка":" · вызов завершён");
+                    if(Text(item,"type")=="collab_tool_call")
+                        return CodexTeam.Progress(Text(item,"tool"),type=="item.completed",Text(item,"status"));
+                    if(type=="item.started")return Activity(Text(item, "type"));
+                }
                 return null;
             }
             if (Text(root, "type") == "system" && Text(root, "subtype") == "init") return T("Сессия запущена…", "Session started…");

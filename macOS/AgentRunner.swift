@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 
 struct Usage: Decodable {
+    var workerReceipts: [String]?
     var input_tokens: Int?
     var output_tokens: Int?
     var thinking_tokens: Int?
@@ -74,7 +75,7 @@ private struct Result: Decodable {
 }
 
 private struct CodexEvent: Decodable {
-    struct Item: Decodable { var type: String; var text: String? }
+    struct Item: Decodable { var type: String; var text, tool, status, server: String? }
     struct Failure: Decodable { var message: String? }
     var type: String
     var thread_id: String?
@@ -177,6 +178,12 @@ struct SavedSession: Codable, Equatable {
     let title: String
 
     var conversationID: UUID? = nil
+
+    static func importIndex() -> [SavedSession] {
+        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chernushka/sessions.json")
+        guard let data=try? Data(contentsOf:path), let rows=try? JSONDecoder().decode([SavedSession].self,from:data) else {return []}
+        return rows.filter { UUID(uuidString:$0.id) != nil && ["Codex","Claude Code"].contains($0.engine) && $0.folder.hasPrefix("/") }
+    }
 
     var nativeKey: String { engine + "/" + folder + "/" + id }
     var projectKey: String { conversationID.map { "conversation/" + $0.uuidString } ?? nativeKey }
@@ -452,7 +459,7 @@ final class Runner: ObservableObject {
     }
 
     func start(engine: Engine, path: String, folder: String, key: String, model: String,
-               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil, approval: CodexApproval = .automatic) {
+               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil, approval: CodexApproval = .automatic, team:Bool=false, externalRoute:String="off") {
         guard !working else { return }
         regionBlocked = false
         quotaBlocked = false
@@ -476,6 +483,9 @@ final class Runner: ObservableObject {
         let pytest = engine == .deepseek && prompt != nil && mode != "plan" ? PytestRun.command(in: folder) : nil
         if mode == "plan" { task.environment?["CHERNUSHKA_MACAX"] = "0" }
         task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb, pytestCommand: pytest, approval: approval)
+        if team && engine == .codex && account && prompt != nil {
+            task.arguments = CodexTeam.options + TeamBridge.options(externalRoute,build:mode != "plan") + (task.arguments ?? [])
+        }
         run(task, engine: engine, key: key, prompt: prompt, timeout: prompt == nil ? 25 : timeout,
             model: model, resumedSessionID: sessionID, historyPrompt: historyPrompt, pytestCommand: pytest)
     }
@@ -555,6 +565,7 @@ final class Runner: ObservableObject {
             var routerUsage: [String: ModelTokenUsage]?
             var codexResponse = ""
             var codexUsage: Usage?
+            var receipts=[String]()
             var codexCompleted = false
             var codexError: String?
             var sawTool = false
@@ -680,7 +691,20 @@ final class Runner: ObservableObject {
                     if event.type == "turn.started" { report(tr("Анализирую задачу…", "Analyzing the task…")) }
                     if let item = event.item, event.type.hasPrefix("item.") {
                         if !["reasoning", "agent_message", "plan"].contains(item.type) { sawTool = true }
-                        if event.type == "item.started" { report(AgentActivity.describe(item.type)) }
+                        if item.server=="chernushka_team", let tool=item.tool,["start_pair","collect_pair"].contains(tool) {
+                            if tool=="collect_pair" && event.type=="item.completed" {
+                                let counters=TeamBridge.pairReceipts(bytes)
+                                receipts.append(contentsOf:counters)
+                                report(counters.count==2 ? "Gemini + Claude · ✓" : "Gemini + Claude · "+tr("проверить результат","check results"))
+                            } else { report("Gemini + Claude · …") }
+                        } else if item.server=="chernushka_team", let tool=item.tool,TeamBridge.names.contains(tool) {
+                            if event.type=="item.completed" {
+                                receipts.append(TeamBridge.receipt(bytes) ?? (tool+" · ↑ ? ↓ ?"))
+                            }
+                            report((tool=="consult_claude" ? "Claude":"Gemini") + (event.type=="item.started" ? " · …" : item.status=="failed" ? " · ошибка":" · вызов завершён"))
+                        } else if item.type == "collab_tool_call" {
+                            report(CodexTeam.progress(tool:item.tool,completed:event.type=="item.completed",status:item.status))
+                        } else if event.type == "item.started" { report(AgentActivity.describe(item.type)) }
                     }
                     if event.type == "item.completed", event.item?.type == "reasoning" {
                         appendThinking(event.item?.text)
@@ -775,6 +799,10 @@ final class Runner: ObservableObject {
             let rawAnswer = engine == .codex ? codexResponse : (final?.response ?? final?.result ?? partialResponse)
             let answer = redact(rawAnswer.isEmpty ? displayedResponse : rawAnswer)
             let pricedUsage = routerUsage
+            if !receipts.isEmpty {
+                if codexUsage == nil { codexUsage=Usage() }
+                codexUsage?.workerReceipts=receipts
+            }
             let openAIUsage = codexUsage
             let completedTestRuns = Array(testRuns.suffix(10))
             let valid = engine == .codex ? codexCompleted && codexError == nil
@@ -1087,6 +1115,13 @@ extension Runner {
                     else {payload["extra_body"]=["google":["thinking_config":["include_thoughts":true]]]}
                 }
                 if let connection {payload["max_tokens"]=connection.tokenLimit}
+                if let connection, connection.protocol == "openai", !gateway {
+                    if connection.capabilities.contains("json") {
+                        payload["response_format"] = ["type":"json_object"]
+                        messages.insert(["role":"system","content":"Return the final answer as a JSON object."],at:0)
+                    }
+                    if connection.capabilities.contains("reasoning") {payload["reasoning_effort"]="high"}
+                }
                 let ax = desktop && Engine.useMacAX && original.localizedCaseInsensitiveContains("macax")
                     ? try await DesktopBridge.schema() : []
                 var axBudget = 24
@@ -1185,7 +1220,7 @@ extension Runner {
                         if let counters = json["usage"] as? [String:Any] {
                             let sum = AppsGateway.accumulate(counters, prior:usage)
                             usage = sum
-                            reportedCost = gateway ? AppsGateway.estimate(model, sum) ?? Self.deepSeekEstimate(model:model, usage:sum) : nil
+                            reportedCost = connection?.rates?.estimate(sum) ?? (gateway ? AppsGateway.estimate(model, sum) ?? Self.deepSeekEstimate(model:model, usage:sum) : nil)
                             costFromDeepSeek = model.hasPrefix("deepseek-")
                         }
                         let message = (json["choices"] as? [[String:Any]])?.first?["message"] as? [String:Any]
@@ -1234,7 +1269,7 @@ extension Runner {
                         sum.cache_read_input_tokens = (sum.cache_read_input_tokens ?? 0) + (counters["cache_read_input_tokens"] as? Int ?? 0)
                         sum.cache_creation_input_tokens = (sum.cache_creation_input_tokens ?? 0) + (counters["cache_creation_input_tokens"] as? Int ?? 0)
                         usage = sum
-                        reportedCost = directDeepSeek ? Self.deepSeekEstimate(model: model, usage: sum) : nil
+                        reportedCost = connection?.rates?.estimate(sum) ?? (directDeepSeek ? Self.deepSeekEstimate(model: model, usage: sum) : nil)
                         costFromDeepSeek = directDeepSeek
                     }
                     let blocks = json["content"] as? [[String:Any]] ?? []

@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import LocalAuthentication
 
 struct KeychainEntry: Codable, Equatable {
     let service: String
@@ -30,8 +31,15 @@ struct KeychainEntry: Codable, Equatable {
         return finalStatus == errSecSuccess ? .success(()) : .failure(.status(finalStatus))
     }
 
-    func read() -> Swift.Result<String, KeychainFailure> {
+    func read() -> Swift.Result<String, KeychainFailure> { read(interactive:true) }
+
+    func read(interactive:Bool) -> Swift.Result<String, KeychainFailure> {
         var query = identity
+        if !interactive {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?

@@ -15,6 +15,19 @@ struct Connection: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
     var provider = "openai", title = "OpenAI", `protocol` = "openai", baseURL = "https://api.openai.com/v1"
     var auth = "key", models: [String] = [], modelSource = "manual", capabilities: [String] = []
+    var rates: TokenRates?
+    struct TokenRates: Codable, Equatable {
+        let input, cached, output: Double
+        var valid: Bool { [input,cached,output].allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1e9 } }
+        var reference: Double? { valid ? (1000*input + 300*output)/1e6 : nil }
+        func estimate(_ usage: Usage) -> Double? {
+            guard valid, let fresh = usage.input_tokens, let generated = usage.output_tokens else { return nil }
+            let hit = usage.cache_read_input_tokens ?? 0
+            let write = usage.cache_creation_input_tokens ?? 0
+            guard fresh > 0 || generated > 0 || hit > 0 || write > 0 else { return nil }
+            return ((Double(fresh)+Double(write))*input + Double(hit)*cached + Double(generated)*output)/1e6
+        }
+    }
     var tierOverride: String?
     var enabled = true
     var maxTokens: Int?
@@ -199,13 +212,29 @@ struct ProviderEditor:View {
     @State private var reveal=false
     @State private var confirm=false
     @State private var busy=false
+    @State private var prices = ["","",""]
     @State private var tier="auto"
+    private func capability(_ name:String) -> Binding<Bool> {
+        Binding(get:{draft.capabilities.contains(name)},set:{ enabled in
+            draft.capabilities.removeAll { $0 == name }
+            if enabled { draft.capabilities.append(name) }
+        })
+    }
     private func load(_ row:Connection) {
+        prices = row.rates.map { [String($0.input),String($0.cached),String($0.output)] } ?? ["","",""]
         draft=row; secret=store.key(row); tier=row.tierOverride ?? "auto"
         modelList=row.models.joined(separator:", "); notice="";reveal=false
     }
     private func save() {
         var row=draft
+        if row.protocol != "openai" {row.capabilities.removeAll { ["json","reasoning"].contains($0) }}
+        row.rates=nil
+        if prices.contains(where: { !$0.isEmpty }) {
+            let values = prices.compactMap { Double($0.trimmingCharacters(in:.whitespaces).replacingOccurrences(of:",",with:".")) }
+            guard values.count == 3 else { notice="Заполните все три цены или оставьте их пустыми"; return }
+            row.rates = .init(input:values[0],cached:values[1],output:values[2])
+            guard row.rates?.valid == true else { notice="Проверьте цены"; return }
+        }
         row.models=LocalRouting.savedModels(modelList.split(whereSeparator:{$0=="," || $0.isWhitespace}).enumerated().map{(key:String(format:"%06d",$0.offset),model:String($0.element))})
         row.tierOverride=tier=="auto" ? nil:tier
         do {
@@ -259,7 +288,19 @@ struct ProviderEditor:View {
                 }
                 Stepper("Токены · \(draft.tokenLimit)",value:Binding(get:{draft.tokenLimit},set:{draft.maxTokens=$0}),in:256...16384,step:256)
             }
-            Toggle("Инструменты проекта с подтверждением команд",isOn:Binding(get:{draft.capabilities.contains("tools")},set:{draft.capabilities=$0 ? ["tools"]:[]}))
+            HStack {
+                Text("USD за 1 млн токенов")
+                TextField("Ввод",text:$prices[0])
+                TextField("Кэш",text:$prices[1])
+                TextField("Вывод",text:$prices[2])
+            }
+            Toggle("Инструменты проекта с подтверждением команд",isOn:capability("tools"))
+            if draft.protocol == "openai" {
+                HStack {
+                    Toggle("Ответ в JSON",isOn:capability("json"))
+                    Toggle("Усиленные рассуждения",isOn:capability("reasoning"))
+                }.help("Только для моделей с поддержкой response_format и reasoning_effort соответственно")
+            }
             Text(notice.isEmpty ? store.note:notice).font(.caption)
             HStack {
                 Button("Проверить и загрузить модели"){

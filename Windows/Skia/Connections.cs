@@ -10,9 +10,14 @@ using System.Text.RegularExpressions;
 record Provider(string Id,string Name,string Protocol,string BaseURL) {
     public override string ToString()=>Name;
 }
+record TokenRates(double Input,double Cached,double Output) {
+    public double? Estimate(int fresh,int hit,int generated) =>
+        Input is >=0 and <=1e9 && Cached is >=0 and <=1e9 && Output is >=0 and <=1e9 &&
+        (fresh>0 || hit>0 || generated>0) ? (fresh*Input+hit*Cached+generated*Output)/1e6 : null;
+}
 record Route(string ConnectionID,string ModelID);
 record Connection(string Id,string Provider,string Title,string Protocol,string BaseURL,string Auth,
-    string[] Models,string ModelSource,string[] Capabilities,string? TierOverride,bool Enabled,int MaxTokens=4096,string? DeviceID=null)
+    string[] Models,string ModelSource,string[] Capabilities,string? TierOverride,bool Enabled,int MaxTokens=4096,string? DeviceID=null,TokenRates? Rates=null)
 {
     public bool Local => Uri.TryCreate(BaseURL,UriKind.Absolute,out var uri) && uri.Host is "localhost" or "127.0.0.1" or "[::1]";
     public string Scope=>Id+":"+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Endpoint+"\n"+Protocol)));
@@ -146,35 +151,52 @@ sealed partial class WorkspaceWindow {
         var models=new TextBox{PlaceholderText="Модели через запятую"};
         var device=new TextBox{PlaceholderText="ID устройства Gateway (необязательно)"};
         var limit=new NumericUpDown{Minimum=256,Maximum=16384,Value=4096,Increment=256};
+        var prices=new[]{"Ввод","Кэш","Вывод"}.Select(label=>new TextBox{Watermark=label,Width=95}).ToArray();
+        TokenRates? Rates() {
+            if(prices.All(p=>string.IsNullOrWhiteSpace(p.Text)))return null;
+            var numbers=prices.Select(p=>double.Parse((p.Text??"").Replace(',','.'),System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+            var rates=new TokenRates(numbers[0],numbers[1],numbers[2]);
+            return rates.Estimate(1,1,1)==null ? throw new FormatException() : rates;
+        }
         var tier=new ComboBox{ItemsSource=new[]{"Авто","Экономный","Стандартный","Премиум"},SelectedIndex=0};
         string?[] tiers=[null,"economical","standard","premium"];
         var enabled=new CheckBox{Content="Включено",IsChecked=true};
+        bool loading=false;
+        var jsonMode=new CheckBox{Content="Ответ в JSON"};
+        var reasoning=new CheckBox{Content="Усиленные рассуждения"};
+        protocol.SelectionChanged+=(_,_)=> {
+            jsonMode.IsEnabled=reasoning.IsEnabled=protocol.SelectedItem as string=="openai";
+            if(!loading)jsonMode.IsChecked=reasoning.IsChecked=false;
+        };
         var tools=new CheckBox{Content="Инструменты проекта с подтверждением команд"};
         var note=new TextBlock{Text=connections.Notice,TextWrapping=TextWrapping.Wrap};
         var warn=new TextBlock{Text="Владелец шлюза и Google видят запросы, ответы и файлы. Обход региональных ограничений может нарушать условия Google.",TextWrapping=TextWrapping.Wrap};
         var id=Guid.NewGuid().ToString();
         string source="manual";
-        bool loading=false;
-        url.TextChanging+=(_,_)=>{if(!loading){keyBox.Text="";tools.IsChecked=false;}};
+        url.TextChanging+=(_,_)=>{if(!loading){keyBox.Text="";tools.IsChecked=jsonMode.IsChecked=reasoning.IsChecked=false;}};
         protocol.SelectionChanged+=(_,_)=>warn.IsVisible=device.IsVisible=protocol.SelectedItem as string=="gateway";
         preset.SelectionChanged+=(_,_)=>{
             if(loading || preset.SelectedItem is not Provider p)return;
             id=Guid.NewGuid().ToString();list.SelectedIndex=-1;source="manual";
             protocol.SelectedItem=p.Protocol;title.Text=p.Name;url.Text=p.BaseURL;keyBox.Text=models.Text=device.Text="";
-            tools.IsChecked=false;enabled.IsChecked=true;tier.SelectedIndex=0;limit.Value=4096;
+            foreach(var field in prices)field.Text="";tools.IsChecked=jsonMode.IsChecked=reasoning.IsChecked=false;enabled.IsChecked=true;tier.SelectedIndex=0;limit.Value=4096;
         };
         list.SelectionChanged+=(_,_)=>{
             if(list.SelectedItem is not Connection c)return;
             loading=true;id=c.Id;source=c.ModelSource;
             preset.SelectedItem=presets.FirstOrDefault(p=>p.Id==c.Provider)??presets.Last();
             protocol.SelectedItem=c.Protocol;title.Text=c.Title;url.Text=c.BaseURL;keyBox.Text=connections.Key(c);
+            prices[0].Text=c.Rates?.Input.ToString();prices[1].Text=c.Rates?.Cached.ToString();prices[2].Text=c.Rates?.Output.ToString();
+            jsonMode.IsChecked=c.Capabilities.Contains("json");reasoning.IsChecked=c.Capabilities.Contains("reasoning");
             device.Text=c.DeviceID;models.Text=string.Join(", ",c.Models);tools.IsChecked=c.Capabilities.Contains("tools");
             tier.SelectedIndex=Math.Max(0,Array.IndexOf(tiers,c.TierOverride));enabled.IsChecked=c.Enabled;limit.Value=c.MaxTokens;loading=false;
         };
         preset.SelectedIndex=0;
         Connection Draft()=>new(id,((Provider)preset.SelectedItem!).Id,title.Text??"",protocol.SelectedItem as string??"",url.Text?.TrimEnd('/')??"","key",
             (models.Text??"").Split([',',' ','\n'],StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries).Distinct().ToArray(),
-            source,tools.IsChecked==true?["tools"]:[],tiers[Math.Max(0,tier.SelectedIndex)],enabled.IsChecked==true,(int)(limit.Value??4096),device.Text);
+            source,new[]{"tools","json","reasoning"}.Where(name=>name switch {
+                "tools"=>tools.IsChecked==true,"json"=>jsonMode.IsEnabled && jsonMode.IsChecked==true,
+                _=>reasoning.IsEnabled && reasoning.IsChecked==true}).ToArray(),tiers[Math.Max(0,tier.SelectedIndex)],enabled.IsChecked==true,(int)(limit.Value??4096),device.Text);
         async Task Check() {
             try {
                 var c=Draft();var secret=keyBox.Text??"";
@@ -213,16 +235,17 @@ sealed partial class WorkspaceWindow {
         }
         void Store() {
             try {
-                var c=Draft();connections.Save(c,keyBox.Text??"");
+                var c=Draft() with {Rates=Rates()};connections.Save(c,keyBox.Text??"");
                 if(c.Enabled && c.Models.Length>0) {automatic.IsChecked=false;SelectModel(new(Engine.All.First(e=>e.Compatible),c.Models[0],c.Title,ConnectionID:c.Id));}
                 dialog.Close();
-            } catch {note.Text="Проверьте ключ, адрес и настройки";}
+            } catch(FormatException){note.Text="Введите три неотрицательные цены или оставьте все поля пустыми";} catch {note.Text="Проверьте ключ, адрес и настройки";}
         }
         dialog.Content=new ScrollViewer{Content=new StackPanel{Margin=new Thickness(16),Spacing=8,Children={
             Row(list,Action("+ Добавить",()=>{preset.SelectedIndex=-1;preset.SelectedIndex=0;})),
             Row(preset,protocol),title,url,device,warn,keyBox,
             Action("Показать ключ на 5 с",async ()=>{keyBox.PasswordChar='\0';await Task.Delay(5000);keyBox.PasswordChar='●';}),
-            models,Row(tier,new TextBlock{Text="Макс. токенов"},limit),enabled,tools,note,
+            models,Row(tier,new TextBlock{Text="Макс. токенов"},limit),
+            Row(new TextBlock{Text="USD за 1 млн токенов"},prices[0],prices[1],prices[2]),enabled,tools,Row(jsonMode,reasoning),note,
             Row(Action("Проверить и загрузить",Check),Action("Сохранить",Store),Action("Удалить",Remove))
         }}};
         await dialog.ShowDialog(this);

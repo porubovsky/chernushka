@@ -3,32 +3,12 @@ import AppKit
 import UniformTypeIdentifiers
 
 enum Profile: String, CaseIterable {
-    case free = "Свободный", code = "Код", data = "Данные", quick = "Вопрос"
-    var templateID: String {
-        switch self {
-        case .free: return "free"
-        case .code: return "code"
-        case .data: return "data"
-        case .quick: return "question"
-        }
-    }
-    var title: String {
-        switch self {
-        case .free: return tr(rawValue, "Freeform")
-        case .code: return tr(rawValue, "Code")
-        case .data: return tr(rawValue, "Data")
-        case .quick: return tr(rawValue, "Question")
-        }
-    }
+    case plan = "Plan", build = "Build"
+    var templateID: String { rawValue.lowercased() }
     var guidance: String {
         switch self {
-        case .free: return ""
-        case .code:
-            return tr("Начни с указанных файлов или точечного поиска. Читай только нужные фрагменты, сокращай логи. Сделай минимальное изменение и одну целевую проверку. При повторяющейся ошибке остановись и опиши блокер.", "Start with the specified files or a targeted search. Read only the relevant sections and keep logs short. Make the smallest change and run one focused check. If an error recurs, stop and explain what is blocking progress.")
-        case .data:
-            return tr("Обрабатывай данные локально скриптом. Для ориентира возьми схему и до 5 строк. Возвращай агрегаты, выводы и ограничения. Сокращай вывод команд и не печатай весь датасет.", "Analyze data locally with a script. Start with the schema and up to five rows. Return aggregates, findings, and limitations. Keep command output short.")
-        case .quick:
-            return tr("Ответь кратко. Используй файлы и инструменты только если без них нельзя выполнить задачу. Если данных не хватает, назови конкретный пробел.", "Give a brief answer. Use files and tools only when needed. If there is not enough information, say what is missing.")
+        case .plan: return tr("Изучи задачу и предложи план. Не изменяй файлы и не выполняй действия с побочными эффектами.", "Inspect the task and propose a plan. Do not edit files or take actions with side effects.")
+        case .build: return ""
         }
     }
 }
@@ -74,10 +54,8 @@ struct Panel: View {
         })
     }
     private var routingEngineSelection: Binding<String> {
-        Binding(get: { automaticModel ? "auto" : agentEngine.rawValue }, set: { value in
+        Binding(get: { agentEngine.rawValue }, set: { value in
             guard !loadingConversation else { return }
-            if value == "auto" { automaticModel = true; return }
-            automaticModel = false
             if let selected = Engine(rawValue: value) { engineSelection.wrappedValue = selected }
         })
     }
@@ -122,6 +100,9 @@ struct Panel: View {
         guard codexAccountMode, let codexExecutable else { return nil }
         return "\(codexExecutable):\(imageMode):\(codexCatalogRevision)"
     }
+    @State private var teamEnabled = false
+    @State private var teamRoute = "off"
+    private var codexTeam: CodexTeam? { CodexTeam(codexModels.map(\.id)) }
     private var codexModels: [CodexConnection.Model] { codexCatalog?.models ?? unifiedCodexModels }
     private var canUseConnection: Bool {
         if engine == .compatible { if selectedAPI != nil {return activeAPI != nil && !model.isEmpty};return !apiKey.isEmpty && !apiBase.isEmpty && !(AppsGateway.valid(apiBase) ? gatewayModel : model).isEmpty }
@@ -273,7 +254,7 @@ struct Panel: View {
         guard loadConversation, let id else { return }
         let provider = engine
         let executable = codexExecutable
-        guard provider == .gemini || (provider == .codex && executable != nil) else {
+        guard provider == .claude || provider == .gemini || provider == .codex else {
             runner.status = tr("Сессия выбрана. Можно продолжить разговор.", "Session selected. You can continue it.")
             return
         }
@@ -281,7 +262,9 @@ struct Panel: View {
         runner.status = tr("Загружаю разговор…", "Loading conversation…")
         conversationLoad = Task { @MainActor in
             let conversation = await Task.detached {
+                if provider == .claude { return ClaudeTranscript.read(id:id,workspace:workspace) }
                 if provider == .gemini { return AntigravitySessionIndex.conversation(id: id) }
+                if let local=RolloutHistory.read(id:id,workspace:workspace) {return local}
                 guard let executable else { return nil }
                 return try? CodexConnection.conversation(executable: executable, id: id)
             }.value
@@ -338,7 +321,7 @@ struct Panel: View {
                           group: entry.conversationID ?? entry.routingTask?.id)
         }
         // Keep the saved outgoing prompt as-is, including any template present at the time.
-        profile = .free
+        profile = .plan
         if !entry.isImage {
             model = entry.model
             if entry.engine==Engine.compatible.rawValue {
@@ -496,8 +479,8 @@ struct Panel: View {
         get { runSettings.effort.wrappedValue }
         nonmutating set { runSettings.effort.wrappedValue = newValue }
     }
-    private var mode: String { runSettings.mode.wrappedValue }
-    @State private var profile = Profile(rawValue: UserDefaults.standard.string(forKey: "selectedProfile") ?? "") ?? .free
+    private var mode: String { profile == .plan ? "plan" : "accept-edits" }
+    @State private var profile: Profile = .plan
     @State private var limitTime = false
     @State private var timeout = UserDefaults.standard.object(forKey: "agentTimeoutSeconds") as? Int
         ?? UserDefaults.standard.object(forKey: "runTimeout") as? Int ?? 180
@@ -663,8 +646,7 @@ struct Panel: View {
     private var text: String { editedPrompt ?? generatedPrompt }
 
     private var defaultTemplate: String {
-        tr("Работай точечно. ", "Keep the work focused. ") + profile.guidance
-            + tr(" Не расширяй задачу. В конце кратко укажи результат и проверку.", " Stay within scope. Briefly summarize the result and verification.")
+        profile.guidance
     }
 
     private var promptTemplates: [String: String] {
@@ -674,7 +656,7 @@ struct Panel: View {
     private var activeTemplate: String { promptTemplates[profile.templateID] ?? defaultTemplate }
 
     private var generatedPrompt: String {
-        guard !imageMode, profile != .free else { return request }
+        guard !imageMode, !request.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return request }
         let focus = scope.trimmingCharacters(in: .whitespacesAndNewlines)
         let constraints = focus.isEmpty ? "" : tr("Границы задачи и условие готовности:\n", "Scope and completion criteria:\n") + focus
         return [request, constraints, activeTemplate].filter {
@@ -746,7 +728,6 @@ struct Panel: View {
     }
 
     private func continueManually(_ prompt: String, on route: (Engine, String), routingID: UUID? = nil) {
-        automaticModel = false
         let lastScope=chatTurns.last?.connectionID
         let previous=connections.available.first{$0.scope==lastScope}
         if route.0 == .compatible && lastScope != nil && previous == nil && lastScope != AppsGateway.scope(apiBase,token:apiKey) {
@@ -879,11 +860,16 @@ struct Panel: View {
                 return
             }
             guard let candidate = ranked ?? (decision.escalates ? current : nil) else {
-                let empty = unifiedModels.isEmpty
-                let tools = !empty && LocalRouting.isCoding(task)
+                let available = unifiedModels
+                let empty = available.isEmpty
+                let tools = !empty && LocalRouting.isCoding(task) && !available.contains { choice in
+                    guard choice.provider == .compatible else { return true }
+                    guard let id = choice.connectionID else { return gatewayFiles }
+                    return connections.available.contains { $0.id == id && $0.capabilities.contains("tools") }
+                }
                 let reason = empty ? "no-connections" : tools ? "tools-unavailable":"no-matching-tier"
                 RoutingLog.write(id, "no_candidate",["reason":reason])
-                let info = empty ? "Авто · нет включённых подключений. Проверьте CLI, вход и ключи." : tools ? "Авто · нет доступной модели с инструментами нужного класса." : "Авто · нет модели подходящего класса."
+                let info = empty ? "Авто · нет включённых подключений. Проверьте CLI, вход и ключи." : tools ? "Авто · включите инструменты проекта в подключении." : "Авто · нет модели подходящего класса."
                 if previewOnly {routeNote=info} else {runner.status=info}
                 return
             }
@@ -980,7 +966,7 @@ struct Panel: View {
             ? (!selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil)
             : (taskResume?.route.engine == chosen.rawValue ? taskResume?.route.sessionID : nil)
         let protectedAuto = automaticModel && prompt != nil
-        let selectedMode = quickGreeting ? "plan" : preservedMode ?? mode
+        let selectedMode = quickGreeting || mode == "plan" ? "plan" : preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
         let allowAll = useCommands && allowAllCommands && !protectedAuto && !scopedRetry
         guard !useCommands || allowAll || activeCommands != nil else {
@@ -995,11 +981,24 @@ struct Panel: View {
         let workingFolder = folder
         let account = routed?.account ?? accountMode
         let limit = limitTime ? timeout : nil
-        let selectedEffort = selectedAutomatically == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
-        let selectedModel = chosen == .compatible && custom == nil && AppsGateway.valid(apiBase) ? (selectedAutomatically ?? gatewayModel) : chosen == .deepseek && name.isEmpty ? "deepseek-flash" : chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
+        let useTeam = teamEnabled && chosen == .codex && account && prompt != nil && !scopedRetry
+        let coordinator = useTeam ? codexTeam : nil
+        let team = quickGreeting || CodexTeam.soloOnly(prompt ?? "") ? nil : coordinator
+        var route = team == nil ? "off" : teamRoute
+        if route=="teamo" {
+            let ids=TeamBridge.teamoRow()?.models ?? []
+            if TeamBridge.model(ids,claude:true)==nil || TeamBridge.model(ids,claude:false)==nil {route="off"}
+        }
+        let externalRoute=route
+        if useTeam && coordinator == nil {
+            runner.status=tr("Обновите каталог моделей Codex для доступа к Astra.","Refresh Codex models to access Astra.")
+            return
+        }
+        let selectedEffort = team == nil && selectedAutomatically == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
+        let selectedModel = coordinator?.astra ?? (chosen == .compatible && custom == nil && AppsGateway.valid(apiBase) ? (selectedAutomatically ?? gatewayModel) : chosen == .deepseek && name.isEmpty ? "deepseek-flash" : chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
                                                                    in: geminiCatalog)
             : chosen == .codex ? LocalRouting.codexModel(name, account: account, automatic: protectedAuto,
-                                                        available: Set(codexModels.map(\.id))) : name
+                                                        available: Set(codexModels.map(\.id))) : name)
         let localTurns = chatTurns
         let completed = runner.completedEntry.flatMap { entry in
             entry.isImage || entry.response.isEmpty || localTurns.contains(where: { $0.id == entry.id })
@@ -1036,16 +1035,18 @@ struct Panel: View {
                     runner.status = tr("Доступ агента изменился. Запусти задачу с текущими настройками.", "Agent access has changed. Run the task with the current settings.")
                     return
                 }
-                let outgoing = prompt.map { original in
+                let ordinary = prompt.map { original in
                     if quickGreeting {
                         return original + tr("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.")
                     }
                     return ConversationHandoff.prompt(original, turns: priorTurns,
                         originalTask: (escalation || taskResume != nil) && shareContext && resumedID == nil ? taskState?.anchor : nil)
                 }
+                let outgoing = ordinary.map { team?.request($0,plan:selectedMode=="plan",route:externalRoute) ?? $0 }
                 if chosen == .codex, approval == .manual, let outgoing {
                     let quote = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-                    var args = [executable] + Engine.codexHostOptions + ["--cd", workingFolder, "--sandbox", selectedMode == "plan" ? "read-only" : "workspace-write"] + approval.options
+                    var args = [executable] + Engine.codexOptions(plan:selectedMode == "plan") + ["--cd", workingFolder, "--sandbox", selectedMode == "plan" ? "read-only" : "workspace-write"] + approval.options
+                    if team != nil {args += CodexTeam.options + TeamBridge.options(externalRoute,build:selectedMode != "plan")}
                     if !selectedModel.isEmpty { args += ["--model", selectedModel] }
                     if let resumedID { args += ["resume", resumedID] }
                     let command = args.map(quote).joined(separator: " ")
@@ -1092,7 +1093,7 @@ struct Panel: View {
                         guard connections.available.contains(where:{$0==custom}) else {runner.status="Проверьте подключение";return}
                         let prior = shareContext ? apiContext(scope:custom.scope,model:selectedModel,destination:custom.title+" · "+(URL(string:custom.baseURL)?.host ?? "")) : []
                         let project = custom.capabilities.contains("tools") && !workingFolder.isEmpty ? DeepSeekTools(folder:workingFolder,writable:selectedMode != "plan",consent:Self.reviewDeepSeek):nil
-                        runner.chat(base:custom.endpoint,key:connections.key(custom),model:selectedModel,prompt:prompt ?? outgoing,original:prompt ?? outgoing,folder:workingFolder,timeout:limit,connection:custom,prior:prior,scope:custom.scope,tools:project)
+                        runner.chat(base:custom.endpoint,key:connections.key(custom),model:selectedModel,prompt:prompt ?? outgoing,original:prompt ?? outgoing,folder:workingFolder,timeout:limit,connection:custom,prior:prior,scope:custom.scope,tools:project,desktop:selectedMode != "plan")
                     } else if AppsGateway.valid(apiBase) {
                         startGateway(prompt ?? outgoing, id:selectedModel, writable:selectedMode != "plan",share:shareContext)
                     } else {
@@ -1106,7 +1107,7 @@ struct Panel: View {
                              key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                              model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
                              prompt: outgoing, commands: commands, allFolders: allFolders,
-                             outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: !quickGreeting && allowAgentWeb, historyPrompt: prompt, approval: approval)
+                             outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: !quickGreeting && allowAgentWeb, historyPrompt: prompt, approval: approval, team:team != nil,externalRoute:externalRoute)
                 if !runner.working {
                     RoutingLog.write(id, "launch_failed")
                     runningRoutingID = nil
@@ -1190,6 +1191,7 @@ struct Panel: View {
     @AppStorage("workspaceAppearance") private var workspaceAppearance = "system"
     @AppStorage("workspaceAccent") private var workspaceAccent = "blue"
     private var accent: Color {
+        if workspaceAppearance == "mono" { return Color(red:0.26,green:0.55,blue:0.99) }
         switch workspaceAccent {
         case "green": return Color(nsColor: .systemGreen)
         case "orange": return Color(nsColor: .systemOrange)
@@ -1205,6 +1207,7 @@ struct Panel: View {
                 Text(tr("Системное", "System")).tag("system")
                 Text(tr("Светлое", "Light")).tag("light")
                 Text(tr("Тёмное", "Dark")).tag("dark")
+                Text(tr("Графит", "Graphite")).tag("mono")
             }
             Picker(tr("Цвет акцента", "Accent color"), selection: $workspaceAccent) {
                 Text(tr("Синий", "Blue")).tag("blue")
@@ -1222,7 +1225,7 @@ struct Panel: View {
 
     private func section(_ title: String, icon: String) -> some View {
         Label {
-            Text(title).font(.custom("PTSerif-Regular", size: 14, relativeTo: .headline))
+            Text(title).font(.system(size: 14))
         } icon: {
             Image(systemName: icon).foregroundStyle(accent)
         }
@@ -1376,7 +1379,7 @@ struct Panel: View {
         runner.chat(base:apiBase,key:apiKey,model:id,prompt:prompt,original:prompt,folder:folder,
                     timeout:limitTime ? timeout : nil,prior:prior,scope:scope,tools:project,desktop:writable)
     }
-    @AppStorage("autoSelectTaskModel") private var automaticModel = false
+    private var automaticModel: Bool { false }
     @State private var showConnectionSettings = UserDefaults.standard.string(forKey: "AppsScriptGatewayURL") != nil && UserDefaults.standard.string(forKey:"agentEngine") == Engine.compatible.rawValue
     @State private var editorDirty = false
     @State private var showProjectEditor = false
@@ -1449,7 +1452,7 @@ struct Panel: View {
     private var isChatLayout: Bool { !imageMode }
     private var projectFolders: [String] {
         let configured = UserDefaults.standard.dictionary(forKey: "engineProjectFolders")?.values.compactMap { $0 as? String } ?? []
-        let known = savedSessions.map(\.folder) + history.entries.map(\.folder) + configured
+        let known = savedSessions.map(\.folder) + history.entries.map(\.folder) + configured + importedConversations.map(\.folder)
         return Array(Set(([folder] + known).filter { !$0.isEmpty }.map(SavedSession.workspace))).sorted()
     }
 
@@ -1490,7 +1493,8 @@ struct Panel: View {
             let second = rhs.element.conversationID.flatMap { byGroup[$0]?.first?.timestamp } ?? .distantPast
             return first == second ? lhs.offset < rhs.offset : first > second
         }.map(\.element)
-        return SavedSession.projectRows(localRows + importedConversations, workspace: root, hidden: Set(hiddenIDEConversations))
+        let known = Set(localRows.map(\.nativeKey))
+        return SavedSession.projectRows(localRows + importedConversations.filter { !known.contains($0.nativeKey) }, workspace: root, hidden: Set(hiddenIDEConversations))
     }
 
     private func isOpenProjectSession(_ session: SavedSession) -> Bool {
@@ -1554,8 +1558,8 @@ struct Panel: View {
         }.value
         async let agy = Task.detached { AntigravitySessionIndex.load() }.value
         let sessions = await codex + agy
-        let known = Set(projectFolders)
-        if !Task.isCancelled { importedConversations = sessions.filter { known.contains($0.folder) } }
+        let indexed = await Task.detached { SavedSession.importIndex() }.value
+        if !Task.isCancelled { importedConversations = sessions + indexed }
     }
 
     private var projectConversations: [HistoryEntry] {
@@ -1621,33 +1625,21 @@ struct Panel: View {
     @State private var unifiedCodexSignedIn = false
 
     private var catalogRows: [UnifiedModel] {
-        let routes = unifiedModels
-        guard gatewayConnected else { return routes }
-        var seen = Set<String>()
-        return routes.filter { m in
-            guard m.connectionID == nil, m.provider == .gemini || m.provider == .compatible,
-                  let id = LocalRouting.gatewayMatch(m.id, catalog:gatewayModels) else { return true }
-            return seen.insert(id).inserted
+        unifiedModels.filter { choice in
+            guard choice.provider == engine else { return false }
+            if engine == .compatible { return choice.connectionID == activeAPI?.id }
+            return true
         }
     }
 
-    @ViewBuilder private func modelRow(_ choice: UnifiedModel) -> some View {
-        let match = LocalRouting.gatewayMatch(choice.id,catalog:gatewayModels)
-        if choice.provider == .gemini, let id = match {
-            Menu {
-                ForEach(unifiedModels.filter { $0.provider == .gemini && LocalRouting.geminiFamily($0.id) == id }, id: \.key) { variant in
-                    Button("Antigravity · " + variant.label) { selectUnifiedModel(variant) }
-                }
-                Button("Gateway · " + id) { selectUnifiedModel(.init(provider:.compatible,name:id,id:id)) }
-            } label: { Text(id + " · Antigravity / Gateway") }
-        } else {
-            Button { selectUnifiedModel(choice) } label: {
-                VStack(alignment:.leading) {
-                    Text(choice.label)
-                    Text(choice.provider == .compatible && gatewayConnected ? "Gateway" : choice.provider.rawValue).font(.caption).foregroundStyle(.secondary)
-                }
-            }.buttonStyle(.plain)
-        }
+    private func modelRow(_ choice: UnifiedModel) -> some View {
+        Button { selectUnifiedModel(choice) } label: {
+            HStack {
+                Text(choice.label)
+                Spacer()
+                if choice.id == model { Image(systemName: "checkmark") }
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 
     private func enabled(_ p:Engine,_ account:Bool)->Bool {
@@ -1806,7 +1798,7 @@ struct Panel: View {
                id != ModelChoice.resolve(variant.name, effort: quality == .economical ? "low" : "medium", in: catalog) {
                 return nil
             }
-            let price = routingPrice(choice.provider, model: id)
+            let price = custom == nil ? routingPrice(choice.provider, model: id) : custom?.rates?.reference
             if quality.rawValue < minimumQuality || (kind == .complex && quality == .economical) {
                 let reason = quality.rawValue < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex"
                 rejected.append(["provider": choice.provider.rawValue, "model": RoutingLog.model(id),
@@ -1885,35 +1877,9 @@ struct Panel: View {
 
     private var fallbackSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(tr("Маршрутизация и подтверждения", "Routing and approvals")).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
-            Picker(tr("Приоритет", "Preference"), selection: Binding(
-                get: { directShortText ? 2 : preferGemini ? 1 : 0 },
-                set: { preferGemini = $0 == 1; directShortText = $0 == 2 }
-            )) {
-                Text(tr("Авто · сначала подписки", "Auto · subscriptions first")).tag(0)
-                Text("Gemini").tag(1)
-                Text(tr("DeepSeek для коротких текстов · платно", "DeepSeek for short text · paid")).tag(2)
-            }
-            DisclosureGroup(tr("Дополнительно", "Advanced")) {
+            Text(tr("Подтверждения Codex", "Codex approvals")).font(.system(size: 16, weight: .semibold))
             Picker(tr("Подтверждения Codex", "Codex approvals"), selection: $approval) {
                 ForEach(CodexApproval.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            Toggle(tr("Резерв при лимите или региональном отказе Gemini", "Retry on quota or Gemini region restriction"), isOn: $automaticQuotaRetry)
-            Text(tr("Сначала подписки, затем платные API. Без отметок доступны все подходящие API. Повтор только до запуска инструментов.",
-                    "Subscriptions first, then paid APIs. Leave unchecked to allow all eligible APIs. Retry only before tool use."))
-                .font(.caption).foregroundStyle(.secondary)
-            ForEach(Engine.allCases.filter { $0 != .compatible && $0 != .router }, id: \.self) { provider in
-                Toggle(provider.rawValue, isOn: Binding(
-                    get: { fallbackProviders.contains(provider.rawValue) },
-                    set: { enabled in
-                        var values = fallbackProviders
-                        if enabled { values.insert(provider.rawValue) } else { values.remove(provider.rawValue) }
-                        fallbackProviderList = values.sorted().joined(separator: "|")
-                    }
-                )).disabled(!automaticQuotaRetry)
-            }
-            Toggle(tr("Передавать контекст резервному провайдеру", "Share context with fallback provider"),
-                   isOn: $shareFallbackContext).disabled(!automaticQuotaRetry)
             }
             Button(tr("Готово", "Done")) { showFallbackSettings = false }
                 .keyboardShortcut(.defaultAction)
@@ -1922,7 +1888,6 @@ struct Panel: View {
 
     private func selectUnifiedModel(_ choice: UnifiedModel) {
         guard !loadingConversation else { return }
-        automaticModel = false
         activate(choice)
         if engine != choice.provider { switchAgentProvider(to: choice.provider) }
         if choice.provider == .compatible {selectedAPI=choice.connectionID}
@@ -1934,12 +1899,21 @@ struct Panel: View {
 
     private var unifiedModelPicker: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField(tr("Найти модель или провайдера", "Find model or provider"), text: $modelSearch)
-            Button {
-                automaticModel = true
-                showUnifiedModels = false
-            } label: {
-                Label(tr("Авто · подобрать под задачу", "Auto · choose for this task"), systemImage: "sparkles")
+            if engine == .compatible {
+                Menu(activeAPI?.title ?? "Gateway") {
+                    if gatewayConnected { Button("Gateway") { selectedAPI=nil; model=gatewayModel; modelSearch="" } }
+                    ForEach(connections.available) { row in
+                        Button(row.title) { selectedAPI=row.id; model=row.models.first ?? ""; modelSearch="" }
+                    }
+                }
+            } else { Text(engine.rawValue).font(.headline) }
+            TextField(tr("Найти модель", "Find model"), text: $modelSearch)
+            if catalogRows.isEmpty {
+                Button(tr("Настроить подключение", "Configure connection")) {
+                    showUnifiedModels = false
+                    showIDESettings = true
+                    showIDEProjects = false
+                }
             }
             List {
                 ForEach(catalogRows.filter { row in
@@ -1990,13 +1964,13 @@ struct Panel: View {
                     !accountMode && key.wrappedValue.isEmpty ? "Не указан ключ AI Studio" :
                     !geminiCatalog.isEmpty ? "Получен каталог agy" : "CLI установлен · авторизация ещё не подтверждена").font(.caption)
             }
-            Text(tr("Подключение", "Connection") + " · " + engine.rawValue).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
+            Text(tr("Подключение", "Connection") + " · " + engine.rawValue).font(.system(size: 16, weight: .semibold))
             if engine.supportsAccount && (!imageMode || engine == .codex) {
-                Toggle(tr("В Авто · подписка CLI","Auto · CLI subscription"),isOn:Binding(get:{enabled(engine,true)},set:{ value in
+                Toggle(tr("Подписка CLI","CLI subscription"),isOn:Binding(get:{enabled(engine,true)},set:{ value in
                     connections.setEnabled(engine,account:true,enabled:value)
                     if value {Task {await refreshUnifiedModels()}}
                 })).disabled(runner.working)
-                Toggle(tr("В Авто · ключ API","Auto · API key"),isOn:Binding(get:{enabled(engine,false)},set:{
+                Toggle(tr("Ключ API","API key"),isOn:Binding(get:{enabled(engine,false)},set:{
                     connections.setEnabled(engine,account:false,enabled:$0)
                 })).disabled(runner.working)
                 Picker(tr("Вручную", "Manual"), selection: Binding(get:{useCLIAccount.wrappedValue},set:{value in
@@ -2302,7 +2276,6 @@ struct Panel: View {
             case .search, .export: return isChatLayout && !chatTurns.isEmpty
             case .changes: return !folder.isEmpty
             case .newChat, .folder: return !runner.working && !editorDirty && !imageMode
-            case .route: return !runner.working && !imageMode && hasTask && !loadingConversation
             case .model: return !runner.working && !imageMode && !loadingConversation
             case .history, .settings: return !runner.working && !editorDirty
             }
@@ -2324,7 +2297,6 @@ struct Panel: View {
         case .folder: chooseFolder()
         case .settings: showConnectionSettings = true
         case .changes: changesOpen = true
-        case .route: launch(text, previewOnly: true)
         case .search:
             searching = true
             searchFocus = true
@@ -2340,19 +2312,6 @@ struct Panel: View {
         }
     }
 
-    private func branch(from entry: HistoryEntry) {
-        guard !runner.working, !loadingConversation, !editorDirty else { return }
-        let turns = chatTurns
-        guard let index = turns.firstIndex(where: { $0.id == entry.id }) else { return }
-        let excerpt = Array(turns[...index].suffix(5))
-        selectSession(nil)
-        transferredTurns = excerpt
-        currentPrompt = ""
-        scope = ""
-        editedPrompt = nil
-        conversationTitle = tr("Ветка · ", "Branch · ") + String(entry.prompt.prefix(60))
-    }
-
     private var matchingTurns: [HistoryEntry] {
         let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard searching, !term.isEmpty else { return chatTurns }
@@ -2364,7 +2323,7 @@ struct Panel: View {
             Button { showProjectEditor = false; showIDESettings = false; showIDEProjects.toggle() } label: {
                 Image(systemName: "sidebar.left")
             }.disabled(editorDirty).help(tr("Проекты", "Projects"))
-            Text(conversationTitle ?? tr("Новый разговор", "New conversation")).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline)).lineLimit(1)
+            Text(conversationTitle ?? tr("Новый разговор", "New conversation")).font(.system(size: 16, weight: .semibold)).lineLimit(1)
             Spacer()
             Button { performAction(.search) } label: { Image(systemName: "magnifyingglass") }
                 .keyboardShortcut("f").disabled(chatTurns.isEmpty).help(tr("Поиск по переписке", "Find in conversation"))
@@ -2385,7 +2344,7 @@ struct Panel: View {
     private var emptyConversation: some View {
         VStack(spacing: 18) {
             Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 52, height: 52)
-            Text(tr("С чего начнём?", "Where should we start?")).font(.custom("PTSerif-Regular", size: 36, relativeTo: .largeTitle))
+            Text(tr("С чего начнём?", "Where should we start?")).font(.system(size: 26, weight: .semibold))
             VStack(spacing: 6) {
                 ForEach([tr("Объясни устройство проекта", "Explain the project structure"),
                          tr("Проверь последние изменения и найди ошибки", "Review the latest changes for bugs"),
@@ -2408,24 +2367,23 @@ struct Panel: View {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     fileChangesView
                     blockedVerificationView
-                    if chatTurns.isEmpty && !runner.working && runner.response.isEmpty && request.isEmpty && !loadingConversation {
+                    if chatTurns.isEmpty && selectedSessionID.isEmpty && !runner.working && runner.response.isEmpty && request.isEmpty && !loadingConversation {
                         emptyConversation
                     }
                     ForEach(matchingTurns) { entry in
                         chatTurn(prompt: entry.prompt, thinking: entry.thinking, response: entry.response)
+                        if !entry.response.isEmpty || !entry.thinking.isEmpty {
                         HStack {
                             Text(entry.engine + (entry.model.isEmpty ? "" : " · " + entry.model)).lineLimit(1)
                             Spacer()
                             Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(entry.response, forType: .string) } label: {
                                 Image(systemName: "doc.on.doc")
                             }.help(tr("Скопировать ответ", "Copy response"))
-                            Button { branch(from: entry) } label: { Label(tr("Ответвить", "Branch"), systemImage: "arrow.triangle.branch") }
-                                .disabled(runner.working || editorDirty || loadingConversation)
-                                .help(tr("Начать новый диалог с последними пятью репликами до этого ответа", "Start a new chat with up to five turns through this reply"))
                         }.font(.caption).foregroundStyle(.secondary).buttonStyle(.borderless)
                         Divider()
+                        }
                     }
-                    if runner.working && !runner.activity.isEmpty {
+                    if (runner.working || teamEnabled) && !runner.activity.isEmpty {
                         DisclosureGroup(runner.activity.last?.message ?? tr("Ход работы", "Activity")) {
                             ForEach(runner.activity.suffix(30)) { step in
                                 Text("+\(step.elapsed) s   " + step.message).frame(maxWidth: .infinity, alignment: .leading)
@@ -2433,7 +2391,7 @@ struct Panel: View {
                         }.font(.caption).textSelection(.enabled)
                     }
                     if runner.working || chatTurns.isEmpty {
-                        chatTurn(prompt: currentPrompt, thinking: runner.thinking, response: runner.response)
+                        chatTurn(prompt: currentPrompt, thinking: runner.thinking, response: runner.response, live: runner.working)
                     }
                     if (engine == .compatible || runner.status.hasPrefix("Apps Script")) && !runner.working && runner.response.isEmpty &&
                         ["Apps Script", "API ·", "Ошибка API", "API error", "Проверьте", "Check "].contains(where: { runner.status.hasPrefix($0) }) {
@@ -2453,29 +2411,50 @@ struct Panel: View {
                             metric(tr("Кэш", "Cache"), usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? usage.cached_input_tokens)
                             if let label = agentCostLabel { Text(label).font(.caption).foregroundStyle(.secondary) }
                         }
+                        if let receipts=usage.workerReceipts {
+                            ForEach(receipts.indices,id: \.self) { i in
+                                Text(receipts[i]).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     Color.clear.frame(height: 1).id("chat-bottom")
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                }.frame(maxWidth: 820, alignment: .leading).padding(16).frame(maxWidth:.infinity)
             }
             .frame(minHeight: 65, maxHeight: .infinity)
             .onChange(of: runner.response) { _ in if !searching { proxy.scrollTo("chat-bottom", anchor: .bottom) } }
             .onChange(of: runner.thinking) { _ in if !searching { proxy.scrollTo("chat-bottom", anchor: .bottom) } }
+            .onChange(of: importedTurns.count) { _ in if !searching {proxy.scrollTo("chat-bottom",anchor:.bottom)} }
             .onChange(of: selectedSessionID) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
         }
     }
 
-    private func chatTurn(prompt: String, thinking: String, response: String) -> some View {
+    private struct ThoughtSection: View {
+        let thinking: String
+        let live: Bool
+        @State var expandedThoughts = false
+        var body: some View {
+            DisclosureGroup(isExpanded:$expandedThoughts) {
+                AgentResponseView(response:thinking).padding(.leading,12)
+                    .overlay(alignment:.leading) { Rectangle().fill(Color.secondary.opacity(0.25)).frame(width:2) }
+            } label: {
+                Label(live ? tr("Размышляет…","Thinking…") : tr("Размышления","Thinking"),systemImage:"text.alignleft")
+            }.foregroundStyle(.secondary).font(.callout)
+             .onAppear { expandedThoughts=live }
+             .onChange(of:live) { expandedThoughts=$0 }
+        }
+    }
+
+    private func chatTurn(prompt: String, thinking: String, response: String, live:Bool=false) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !prompt.isEmpty {
+            ForEach(Array(CodexConnection.visiblePrompts(prompt).enumerated()),id: \.offset) { _, text in
                 HStack {
                     Spacer(minLength: 30)
-                    Text(prompt).textSelection(.enabled).padding(10)
-                        .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    Text(text).font(.system(size:14, weight:.regular)).textSelection(.enabled).lineSpacing(4).fixedSize(horizontal:false,vertical:true).padding(14)
+                        .background(accent.opacity(workspaceAppearance == "mono" ? 0.26 : 0.15), in: RoundedRectangle(cornerRadius: 18))
                 }
             }
             if !thinking.isEmpty {
-                DisclosureGroup(tr("Размышления", "Thinking")) { AgentResponseView(response: thinking) }
-                    .font(.caption)
+                ThoughtSection(thinking:thinking,live:live && response.isEmpty)
             }
             if !response.isEmpty { AgentResponseView(response: response) }
         }
@@ -2493,7 +2472,6 @@ struct Panel: View {
 
     private var engineRoutingPicker: some View {
         Picker(tr("Движок", "Engine"), selection: routingEngineSelection) {
-            Text(tr("Авто", "Auto")).tag("auto")
             ForEach(Engine.allCases.filter{$0 != .router}, id: \.self) { Text($0 == .compatible ? "Сторонние API":$0.rawValue).tag($0.rawValue) }
         }.pickerStyle(.menu).tint(.primary).disabled(editorDirty || runner.working)
     }
@@ -2508,7 +2486,7 @@ struct Panel: View {
             } else if runner.working {
                 Text(runner.status)
             } else {
-                Text(tr("Что нарисуем?", "What should we draw?")).font(.custom("PTSerif-Regular", size: 36))
+                Text(tr("Что нарисуем?", "What should we draw?")).font(.system(size: 26, weight: .semibold))
                 Text(tr("Опишите картинку или добавьте образец.", "Describe an image or attach a reference.")).foregroundStyle(.secondary)
                 if !runner.response.isEmpty { Text(runner.response).textSelection(.enabled) }
             }
@@ -2519,7 +2497,7 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
                     Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 24, height: 24)
-                    Text("Chernushka").font(.custom("PTSerif-Regular", size: 20))
+                    Text("Chernushka").font(.system(size: 20, weight: .semibold))
                     Text("4.0").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button { paletteOpen = true } label: {
@@ -2587,14 +2565,20 @@ struct Panel: View {
                                 }.disabled(editorDirty)
                                 if !folder.isEmpty {
                                     Text(URL(fileURLWithPath: folder).lastPathComponent)
-                                        .font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline)).lineLimit(1).help(folder)
+                                        .font(.system(size: 16, weight: .semibold)).lineLimit(1).help(folder)
                                 }
                                 Button { performAction(.newChat) } label: {
-                                    Label(tr("Новый разговор", "New conversation"), systemImage: "square.and.pencil")
+                                    Label(tr("Новый чат", "New chat"), systemImage: "square.and.pencil")
                                         .frame(maxWidth: .infinity, alignment: .leading).padding(8)
                                         .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                                 }.buttonStyle(.plain)
                                 Divider().padding(.vertical, 4)
+                                HStack {
+                                    Text(tr("Недавние", "Recent")).foregroundStyle(.secondary).font(.caption)
+                                    Spacer()
+                                    Button { Task { await loadImportedConversations() } } label: { Image(systemName:"arrow.clockwise") }
+                                        .buttonStyle(.plain).help(tr("Импортировать переписки", "Import conversations"))
+                                }
                                 TextField(tr("Найти диалог", "Find a conversation"), text: $sidebarFilter)
                                     .textFieldStyle(.roundedBorder)
                                 if filteredSessions.isEmpty {
@@ -2635,7 +2619,7 @@ struct Panel: View {
                                 }.pickerStyle(.menu).tint(.primary)
                             } else {
                                 engineRoutingPicker
-                                macAXControls
+                                DisclosureGroup(tr("Управление Mac", "Mac controls")) { macAXControls }
                             }
                             Button { showConnectionSettings = true } label: {
                                 Label(tr("Настройки подключения…", "Connection settings…"), systemImage: "gearshape")
@@ -2697,15 +2681,10 @@ struct Panel: View {
                                     }
                                 }
                                 }
-                                Picker(tr("Доступ", "Access"), selection: runSettings.mode) {
-                                    if engine == .gemini { Text(tr("Авто в песочнице", "Automatic in sandbox")).tag("auto") }
-                                    Text(tr("Правки файлов", "Edit files")).tag("accept-edits")
-                                    Text(tr("План", "Plan")).tag("plan")
-                                }
                             }
                             }
                             if !imageMode && (automaticModel || engine == .codex) {
-                                Button(tr("Маршрутизация и подтверждения", "Routing and approvals")) { showFallbackSettings = true }
+                                Button(tr("Подтверждения Codex", "Codex approvals")) { showFallbackSettings = true }
                             }
                             Toggle(tr("Ограничить время задачи", "Limit task time"), isOn: $limitTime)
                             if limitTime {
@@ -2720,7 +2699,7 @@ struct Panel: View {
                     .padding(.trailing, 8)
                     .padding(.bottom, 8)
                     .disabled(runner.working)
-                }.frame(width: showIDESettings ? 320 : 230)
+                }.frame(width: showIDESettings ? 320 : 240)
                 .padding(8)
                 .background(.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
                 }
@@ -2750,25 +2729,37 @@ struct Panel: View {
                             Text(tr("Картинка", "Image")).tag(true)
                         }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working).fixedSize()
                         if isChatLayout {
-                            Button(automaticModel ? tr("Авто", "Auto") : (engine == .compatible && activeAPI != nil ? (activeAPI?.title ?? "")+" · "+model : engine == .compatible && AppsGateway.valid(apiBase) ? gatewayModel : (model.isEmpty ? engine.rawValue : model))) {
+                            engineRoutingPicker.labelsHidden()
+                            if codexAccountMode {
+                                Toggle(tr("Астра · Авто","Astra · Auto"),isOn:$teamEnabled)
+                                    .toggleStyle(.button).disabled(runner.working || loadingConversation)
+                                    .help(tr("Астра работает сама или подключает помощников для независимых задач.","Astra works solo or delegates independent tasks."))
+                            }
+                            if codexAccountMode && teamEnabled {
+                                Picker(tr("Помощники","Helpers"),selection:$teamRoute) {
+                                    Text(tr("Только Codex","Codex only")).tag("off")
+                                    Text("+ Claude Code / Antigravity").tag("cli")
+                                    Text("+ TeamoRouter · Opus / Helium ($)").tag("teamo")
+                                }.labelsHidden().disabled(runner.working || loadingConversation)
+                                .help(tr("Внешние помощники получают подзадачи от Астры. Использование API оплачивается отдельно.","External helpers receive subtasks from Astra. API usage is billed separately."))
+                            } else {
+                            Button((engine == .compatible && activeAPI != nil ? (activeAPI?.title ?? "")+" · "+model : engine == .compatible && AppsGateway.valid(apiBase) ? gatewayModel : (model.isEmpty ? engine.rawValue : model))) {
                                 showUnifiedModels = true
                             }.disabled(runner.working || loadingConversation).focused($modelButtonFocused).lineLimit(1)
+                            }
+                            Picker(tr("Режим работы","Task mode"),selection:$profile) {
+                                ForEach(Profile.allCases,id: \.self) { Text($0.rawValue).tag($0) }
+                            }.labelsHidden().pickerStyle(.segmented).frame(width:124)
+                                .disabled(runner.working || loadingConversation)
+                                .help(tr("Plan — анализ без правок. Build — выполнение задачи с разрешёнными правками.", "Plan inspects without edits. Build can make permitted changes."))
                             Menu {
-                                engineRoutingPicker
-                                Picker(tr("Режим работы", "Task mode"), selection: $profile) {
-                                    ForEach(Profile.allCases, id: \.self) { Text($0.title).tag($0) }
-                                }
-                                if profile != .free {
-                                    Button(tr("Шаблон…", "Template…")) { editingTemplate = true; preview = PromptPreview(content: activeTemplate) }
-                                }
+                                Button(tr("Шаблон…", "Template…")) { editingTemplate = true; preview = PromptPreview(content: activeTemplate) }
                                 if engine == .claude || engine == .router {
                                     Toggle(tr("Веб", "Web"), isOn: $allowAgentWeb)
                                 }
-                                Button(tr("Маршрутизация и подтверждения", "Routing and approvals")) { showFallbackSettings = true }
+                                Button(tr("Подтверждения Codex", "Codex approvals")) { showFallbackSettings = true }
                             } label: { Image(systemName: "ellipsis.circle") }.fixedSize().disabled(runner.working)
                             Spacer()
-                            Button { performAction(.route) } label: { Image(systemName: "point.3.connected.trianglepath.dotted") }
-                                .disabled(!hasTask || runner.working || loadingConversation).help(WorkspaceAction.route.title)
                         } else {
                             Picker(tr("Генератор", "Generator"), selection: engineSelection) {
                                 Text("Google").tag(Engine.gemini)
@@ -2842,7 +2833,7 @@ struct Panel: View {
                             }
                         }
                         .accessibilityLabel(tr("Опишите, что нужно сделать", "Describe what you need done"))
-                    if !imageMode && profile != .free {
+                    if !imageMode && profile == .build {
                         TextField(tr("Файлы, границы и критерий готовности", "Files, scope, and completion criteria"), text: $scope)
                     } else if imageMode && imageProvider != nil {
                         HStack {
@@ -2901,15 +2892,16 @@ struct Panel: View {
                 }
             }
             }
-        }.font(.custom("PTSerif-Regular", size: 14)).padding(18).frame(minWidth: 860, minHeight: 690, alignment: .topLeading)
+        }.font(.system(size: 14)).padding(18).frame(minWidth: 860, minHeight: 690, alignment: .topLeading)
+            .background(workspaceAppearance == "mono" ? Color(white:0.095) : Color.clear)
             .background(WindowCloseObserver { runner.stop() })
             .tint(accent)
     }
 
     var body: some View {
         workspace
-            .environment(\.colorScheme, workspaceAppearance == "dark" ? .dark : workspaceAppearance == "light" ? .light : systemColorScheme)
-            .preferredColorScheme(workspaceAppearance == "dark" ? .dark : workspaceAppearance == "light" ? .light : nil)
+            .environment(\.colorScheme, ["dark","mono"].contains(workspaceAppearance) ? .dark : workspaceAppearance == "light" ? .light : systemColorScheme)
+            .preferredColorScheme(["dark","mono"].contains(workspaceAppearance) ? .dark : workspaceAppearance == "light" ? .light : nil)
             .task(id: isChatLayout ? "\(folder)|\(codexExecutable ?? "")" : "") {
                 if isChatLayout { await loadImportedConversations() }
             }
@@ -3027,7 +3019,7 @@ struct Panel: View {
             }
             .sheet(isPresented: $showSessionID) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(tr("Продолжить разговор по ID", "Resume conversation by ID")).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
+                    Text(tr("Продолжить разговор по ID", "Resume conversation by ID")).font(.system(size: 16, weight: .semibold))
                     TextField(tr("UUID сессии из CLI", "Session UUID from CLI"), text: $typedSessionID)
                     HStack {
                         Button(tr("Отмена", "Cancel")) { showSessionID = false }.keyboardShortcut(.cancelAction)
@@ -3040,7 +3032,10 @@ struct Panel: View {
                     }
                 }.padding(20).frame(width: 440)
             }
+            .onChange(of: teamEnabled) { enabled in repeatLast=nil; if !enabled {teamRoute="off"} }
+            .onChange(of: teamRoute) { _ in repeatLast=nil }
             .onChange(of: engineContext) { _ in
+                teamEnabled=false
                 if observedImageMode != imageMode {
                     observedImageMode = imageMode
                     repeatLast = nil
@@ -3108,7 +3103,7 @@ struct Panel: View {
             }
             .sheet(isPresented: $showKeychain) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(tr("Связка ключей · ", "Keychain · ") + engine.rawValue).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
+                    Text(tr("Связка ключей · ", "Keychain · ") + engine.rawValue).font(.system(size: 16, weight: .semibold))
                     Text(tr("Укажи имя службы и учётную запись существующей записи типа «Пароль приложения». При выборе движка Chernushka будет читать ключ из этой записи.", "Enter the service and account of an existing application password. Chernushka will load the key from this entry when you select the engine."))
                     TextField(tr("Имя службы", "Service name"), text: $keychainService)
                     TextField(tr("Учётная запись", "Account"), text: $keychainAccount)
@@ -3131,7 +3126,7 @@ struct Panel: View {
             }
             .sheet(isPresented: $showCommands) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(tr("Команды Antigravity", "Antigravity commands")).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
+                    Text(tr("Команды Antigravity", "Antigravity commands")).font(.system(size: 16, weight: .semibold))
                     Text(tr("Один префикс на строку, например npm run test или python3 analysis.py. Правило разрешает и дополнительные аргументы после префикса.", "Enter one prefix per line, such as npm run test or python3 analysis.py. The rule also allows arguments after the prefix."))
                     TextEditor(text: $commandText)
                         .font(.system(.body, design: .monospaced))
@@ -3147,14 +3142,15 @@ struct Panel: View {
                 }.padding(20).frame(width: 500, height: 270)
             }
             .onChange(of: scope) { _ in agentOverride = nil }
-            .onChange(of: profile) {
-                UserDefaults.standard.set($0.rawValue, forKey: "selectedProfile")
+            .onChange(of: profile) { _ in
+                repeatLast=nil
+                scope=""
                 editedPrompt = nil
             }
 
             .sheet(item: $preview) { snapshot in
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(editingTemplate ? tr("Шаблон режима", "Mode template") : tr("Текст для отправки", "Text to send")).font(.custom("PTSerif-Regular", size: 16, relativeTo: .headline))
+                    Text(editingTemplate ? tr("Шаблон режима", "Mode template") : tr("Текст для отправки", "Text to send")).font(.system(size: 16, weight: .semibold))
                     TextEditor(text: $promptDraft)
                         .font(.body)
                         .accessibilityLabel(tr("Текст промпта", "Prompt text"))
@@ -3264,6 +3260,25 @@ private struct WindowCloseObserver: NSViewRepresentable {
 }
 
 @main
+enum ChernushkaEntry {
+    static func main() {
+        let args=CommandLine.arguments
+        if args.count==3 && ["--team-mcp","--team-build"].contains(args[1]) && ["teamo","cli"].contains(args[2]) {
+            TeamBridge.serve(args[2],build:args[1]=="--team-build");return
+        }
+        if args.count==2 && args[1]=="--check-team-teamo" {
+            do {try TeamBridge.check()} catch {print("Team check failed");exit(1)}
+            return
+        }
+        if args.count==4 && args[1]=="--check-history" {
+            let turns=RolloutHistory.read(id:args[2],workspace:SavedSession.workspace(args[3]))?.turns ?? []
+            print("Loaded \(turns.count) rows, \(turns.filter{!$0.response.isEmpty}.count) answers")
+            exit(turns.isEmpty ? 1 : 0)
+        }
+        AgentDesk.main()
+    }
+}
+
 struct AgentDesk: App {
     init() {
         // Diagnostic for a signed installation. Never open a window or run a model turn.

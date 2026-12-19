@@ -106,6 +106,7 @@ struct AgentResponseView: View {
         }
         .font(.system(size: 14)).lineSpacing(4)
         .textSelection(.enabled)
+        .tint(.blue)
         .environment(\.openURL, OpenURLAction { url in
             if url.isFileURL {
                 guard url.host == nil || url.host == "" || url.host == "localhost",
@@ -120,9 +121,27 @@ struct AgentResponseView: View {
 
     private func inline(_ source: String) -> Text {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: source, options: options)).map(Text.init)
-            ?? Text(verbatim: source)
+        guard let value=Self.linkedText(source,options:options) else {return Text(verbatim:source)}
+        return Text(value)
     }
+
+    static func linkedText(_ source:String, options:AttributedString.MarkdownParsingOptions = .init(interpretedSyntax:.inlineOnlyPreservingWhitespace)) -> AttributedString? {
+        guard var value = try? AttributedString(markdown:source, options:options) else {return nil}
+        let plain = String(value.characters)
+        if plain.localizedCaseInsensitiveContains("http"), let detector=Self.linkDetector {
+            for match in detector.matches(in:plain,range:NSRange(plain.startIndex...,in:plain)) {
+                guard let url=match.url, ["http","https"].contains(url.scheme?.lowercased() ?? ""),
+                      let range=Range(match.range,in:value),
+                      value[range].runs.allSatisfy({ $0.link == nil && $0.inlinePresentationIntent?.contains(.code) != true }) else {continue}
+                value[range].link=url
+            }
+        }
+        return value
+    }
+
+    private static let linkDetector: NSDataDetector? = {
+        try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue)
+    }()
 }
 
 private struct CodeBlockView: View {

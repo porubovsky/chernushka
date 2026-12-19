@@ -6,10 +6,11 @@ using static L10n;
 
 sealed partial class WorkspaceWindow
 {
-    private async Task ManualCodex(string folder, string modelId, string? thread, bool readOnly, string prompt)
+    private async Task ManualCodex(string folder, string modelId, string? thread, bool readOnly, string prompt, bool team,string externalRoute)
     {
         static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
         List<string> args = ["--cd", folder, "--sandbox", readOnly ? "read-only" : "workspace-write", .. Agent.ApprovalOptions("manual")];
+        if(team){args.AddRange(CodexTeam.Options);args.AddRange(TeamBridge.Options(externalRoute));}
         if (modelId.Length > 0) args.AddRange(["--model", modelId]);
         if (thread is not null) args.AddRange(["resume", thread]);
         var command = "codex " + string.Join(" ", args.Select(Quote));

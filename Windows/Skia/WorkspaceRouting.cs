@@ -16,7 +16,7 @@ sealed partial class WorkspaceWindow
 
     private void ConfigureEngineChoice()
     {
-        engineChoice.ItemsSource = new object[] { T("Авто", "Auto") }.Concat(Engine.All.Where(e=>!e.Router));
+        engineChoice.ItemsSource = Engine.All.Where(e=>!e.Router).ToArray();
         engineChoice.SelectionChanged += (_, _) =>
         {
             if (updatingEngineChoice || engineChoice.SelectedIndex < 0) return;
@@ -24,7 +24,7 @@ sealed partial class WorkspaceWindow
             updatingEngineChoice = true;
             try
             {
-                automatic.IsChecked = selected is null;
+                automatic.IsChecked = false;
                 if (selected is not null) provider.SelectedItem = selected;
             }
             finally { updatingEngineChoice = false; }
@@ -79,7 +79,7 @@ sealed partial class WorkspaceWindow
     private ModelChoice[] AvailableModels()
     {
         var external=connections.Available.SelectMany(row=>row.Models.Select(id=>new ModelChoice(
-            Engine.All.First(e=>e.Compatible),id,row.Title+" · "+id,ConnectionID:row.Id)));
+            Engine.All.First(e=>e.Compatible),id,row.Title+" · "+id,Price:row.Rates?.Estimate(1000,0,300),ConnectionID:row.Id)));
         return Engine.All.Where(e=>!e.Router).SelectMany(engine =>
             (engine.SupportsAccount ? new[]{true,false}:new[]{false})
             .Where(cli=>EnabledForAuto(engine,cli) && (!cli || !engine.Codex || codexSignedIn) && Credential(engine,cli)!=null)
@@ -474,7 +474,7 @@ sealed partial class WorkspaceWindow
                         option.Id != Agent.ResolveGeminiModel(variant.Key.Item1, quality == 0 ? "low" : "medium", modelCatalog))
                         return (Option: option, Quality: (int?)null, Price: (double?)null);
                 }
-                var price = quality is null ? null : option.Price ?? RoutingPrice(option.Provider, option.Id);
+                var price = quality is null ? null : option.ConnectionID!=null ? option.Price : option.Price ?? RoutingPrice(option.Provider, option.Id);
                 if (quality is null)
                     Exclude(codexAccount ? "codex_account_uses_default" : $"{option.Provider.Name}:unclassified");
                 if (quality < minimumQuality || (kind == TaskClass.Complex && quality == 0))
@@ -589,39 +589,31 @@ sealed partial class WorkspaceWindow
     private async Task PickModel()
     {
         if (running is not null) return;
-        var variants=new Dictionary<ModelChoice,ModelChoice[]>();
-        ModelChoice[] Rows()
-        {
-            variants.Clear();
-            var routes=AvailableModels();
-            if(!IsGateway(apiBase)) return routes;
-            var rows=new List<ModelChoice>();
-            foreach(var group in routes.GroupBy(o=>o.ConnectionID==null && (o.Provider.Gemini || o.Provider.Compatible) && gatewayModels.Contains(Agent.GeminiFamily(o.Id))
-                ? Agent.GeminiFamily(o.Id) : null))
-            {
-                if(group.Key==null || !group.Any(o=>o.Provider.Gemini) || !group.Any(o=>o.Provider.Compatible)) { rows.AddRange(group); continue; }
-                var row=group.First(o=>o.Provider.Gemini) with {Label=group.Key+" · Antigravity / Gateway"};
-                variants[row]=group.ToArray();
-                rows.Add(row);
-            }
-            return rows.ToArray();
-        }
+        var scopedId=selectedAPI;
+        ModelChoice[] Rows() => AvailableModels().Where(o=>o.Provider==Engine &&
+            (!Engine.Compatible || o.ConnectionID==scopedId)).ToArray();
         var choices = Rows();
-        var search = new TextBox { PlaceholderText = T("Название модели или провайдера", "Model or provider name") };
+        var search = new TextBox { PlaceholderText = T("Найти модель", "Find model") };
         var list = new ListBox { ItemsSource = choices, MinHeight = 250, MaxHeight = 420, SelectedIndex = 0 };
-        var dialog = Dialog(T("Выбрать модель", "Choose model"), 510);
+        var dialog = Dialog(Engine.Name+" · "+T("Модели", "Models"), 510);
         void Filter()
         {
             list.ItemsSource = choices.Where(option => option.ToString().Contains(search.Text ?? "", StringComparison.OrdinalIgnoreCase)).ToArray();
             list.SelectedIndex = 0;
         }
+        var sources=connections.Available.ToArray();
+        var scopePicker=new ComboBox { IsVisible=Engine.Compatible,
+            ItemsSource=new[]{"Gateway / API"}.Concat(sources.Select(c=>c.Title)).ToArray(),
+            SelectedIndex=1+Array.FindIndex(sources,c=>c.Id==scopedId) };
+        scopePicker.SelectionChanged+=(_,_)=>{
+            scopedId=scopePicker.SelectedIndex>0?sources[scopePicker.SelectedIndex-1].Id:null;
+            choices=Rows();search.Text="";Filter();
+        };
         search.TextChanged += (_, _) => Filter();
         dialog.Opened += async (_, _) =>
         {
             var loads = new List<Task>();
-            if (routerCatalog.Length == 0 && Engine.All.Any(engine => engine.Router && Credential(engine) is not null))
-                loads.Add(RefreshOpenRouter());
-            if (Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
+            if (Engine.Codex && Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
                 EnabledForAuto(codex,true) && codex.Find() is { } executable)
                 loads.Add(RefreshCodex(codex, executable));
             await Task.WhenAll(loads);
@@ -630,7 +622,6 @@ sealed partial class WorkspaceWindow
         void Choose()
         {
             if (list.SelectedItem is not ModelChoice selected) return;
-            if(variants.TryGetValue(selected,out var options)) { list.ItemsSource=options; list.SelectedIndex=0; return; }
             automatic.IsChecked = false;
             SelectModel(selected);
             dialog.Close();
@@ -646,7 +637,7 @@ sealed partial class WorkspaceWindow
         dialog.Content = new StackPanel
         {
             Margin = new Thickness(18), Spacing = 8,
-            Children = { search, list, Row(Action(T("Выбрать", "Choose"), Choose), Action(T("Закрыть", "Close"), () => dialog.Close())) }
+            Children = { scopePicker, search, list, Row(Action(T("Выбрать", "Choose"), Choose), Action(T("Закрыть", "Close"), () => dialog.Close())) }
         };
         await dialog.ShowDialog(this);
         focused?.Focus();
@@ -749,23 +740,8 @@ sealed partial class WorkspaceWindow
     private async Task ConfigureRouting()
     {
         if (running is not null) return;
-        var dialog = Dialog(T("Маршрутизация и подтверждения", "Routing and approvals"), 430);
+        var dialog = Dialog(T("Подтверждения Codex", "Codex approvals"), 430);
         var panel = new StackPanel { Margin = new Thickness(18), Spacing = 8 };
-        var priority = new ComboBox {
-            ItemsSource = new[] { T("Авто · сначала подписки", "Auto · subscriptions first"), "Gemini", T("DeepSeek для коротких текстов · платно", "DeepSeek for short text · paid") },
-            SelectedIndex = settings.DirectShortText ? 2 : settings.PreferGemini ? 1 : 0
-        };
-        priority.SelectionChanged += (_, _) => {
-            settings = settings with { DirectShortText = priority.SelectedIndex == 2, PreferGemini = priority.SelectedIndex == 1 };
-            Save();
-        };
-        var advanced = new StackPanel { Spacing = 6 };
-        advanced.Children.Add(new TextBlock
-        {
-            Text = T("Сначала подписки, затем платные API. Без отметок доступны все подходящие API. Повтор только до запуска инструментов.",
-                "Subscriptions first, then paid APIs. Leave unchecked to allow all eligible APIs. Retry only before tool use."),
-            TextWrapping = Avalonia.Media.TextWrapping.Wrap
-        });
         var approvals = new ComboBox {
             ItemsSource = new[] { T("Автопроверка", "Auto review"), T("Вручную в терминале", "Manual in terminal"), T("Без запросов", "Never ask") },
             SelectedIndex = settings.CodexApproval switch { "manual" => 1, "never" => 2, _ => 0 }
@@ -774,36 +750,7 @@ sealed partial class WorkspaceWindow
             settings = settings with { CodexApproval = approvals.SelectedIndex switch { 1 => "manual", 2 => "never", _ => "automatic" } };
             Save();
         };
-        advanced.Children.AddRange([Heading(T("Подтверждения Codex", "Codex approvals")), approvals]);
-        var retry = new CheckBox { Content = T("Резерв при исчерпании подписки", "Retry on subscription quota"), IsChecked = settings.AutomaticQuotaRetry };
-        retry.IsCheckedChanged += (_, _) => { settings = settings with { AutomaticQuotaRetry = retry.IsChecked == true }; Save(); };
-        advanced.Children.Add(retry);
-        var enabled = (settings.FallbackProviders ?? []).ToHashSet(StringComparer.Ordinal);
-        foreach (var engine in Engine.All.Where(e => !e.Router && !e.Compatible))
-        {
-            var choice = new CheckBox { Content = engine.Name, IsChecked = enabled.Contains(engine.Name) };
-            choice.IsCheckedChanged += (_, _) =>
-            {
-                if (choice.IsChecked == true) enabled.Add(engine.Name);
-                else enabled.Remove(engine.Name);
-                settings = settings with { FallbackProviders = enabled.Order().ToArray() };
-                Save();
-            };
-            advanced.Children.Add(choice);
-        }
-        var contextToggle = new ToggleSwitch
-        {
-            Content = T("Передавать контекст", "Share conversation context"),
-            IsChecked = settings.ShareFallbackContext
-        };
-        contextToggle.IsCheckedChanged += (_, _) =>
-        {
-            settings = settings with { ShareFallbackContext = contextToggle.IsChecked == true };
-            Save();
-        };
-        advanced.Children.Add(contextToggle);
-        panel.Children.AddRange([Heading(T("Приоритет", "Preference")), priority,
-            new Expander { Header = T("Дополнительно", "Advanced"), Content = advanced }, Action(T("Готово", "Done"), () => dialog.Close())]);
+        panel.Children.AddRange([approvals,Action(T("Готово", "Done"), () => dialog.Close())]);
         dialog.Content = panel;
         await dialog.ShowDialog(this);
     }

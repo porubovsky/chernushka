@@ -67,7 +67,7 @@ sealed partial class WorkspaceWindow
     {
         RequestedThemeVariant = settings.Theme switch
         {
-            "dark" => ThemeVariant.Dark, "light" => ThemeVariant.Light, _ => ThemeVariant.Default
+            "dark" or "mono" => ThemeVariant.Dark, "light" => ThemeVariant.Light, _ => ThemeVariant.Default
         };
         RefreshPalette();
     }
@@ -83,6 +83,7 @@ sealed partial class WorkspaceWindow
             ("indigo", false) => "#5950B8", ("indigo", true) => "#AEA4FF",
             (_, false) => "#2467BA", _ => "#79AEFA"
         });
+        if(settings.Theme=="mono")accent=Color.Parse("#70AEFF");
         Resources["SystemAccentColor"] = accent;
         Resources["SystemAccentColorLight1"] = accent;
         Resources["SystemAccentColorDark1"] = accent;
@@ -98,6 +99,16 @@ sealed partial class WorkspaceWindow
         cardBorder.Color = Color.FromArgb(dark ? (byte)62 : (byte)45, accent.R, accent.G, accent.B);
         Background = shell.Background = new SolidColorBrush(Color.Parse(dark ? "#1D2026" : "#F5F7FA"));
 
+        if(settings.Theme=="mono") {
+            Background = shell.Background = new SolidColorBrush(Color.Parse("#181818"));
+            buttonBackground.Color=Color.Parse("#303030");
+            selectorBackground.Color=Color.Parse("#212121");
+            selectorText.Color=Color.Parse("#EEEEEE");
+            hintText.Color=Color.Parse("#AAAAAA");
+            cardBackground.Color=Color.Parse("#202020");
+            cardBorder.Color=Color.Parse("#303030");
+            activeText.Color=Color.Parse("#171717");
+        }
         if (OperatingSystem.IsWindows() && TryGetPlatformHandle() is { HandleDescriptor: "HWND" } handle)
         {
             int useDark = dark ? 1 : 0;
@@ -112,10 +123,10 @@ sealed partial class WorkspaceWindow
 
     private async Task ShowAppearance()
     {
-        string[] themes = ["system", "light", "dark"];
+        string[] themes = ["system", "light", "dark", "mono"];
         var appearance = new ComboBox
         {
-            ItemsSource = new[] { T("Системная", "System"), T("Светлая", "Light"), T("Тёмная", "Dark") },
+            ItemsSource = new[] { T("Системная", "System"), T("Светлая", "Light"), T("Тёмная", "Dark"), T("Графит","Graphite") },
             SelectedIndex = Math.Max(0, Array.IndexOf(themes, settings.Theme))
         };
         var accents = new ComboBox

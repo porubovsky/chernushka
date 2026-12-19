@@ -17,12 +17,17 @@ static class L10n
 
 sealed class DesktopApp : Application
 {
-    internal const string InterfaceFont = "avares://Chernushka/Assets/Fonts#PT Serif";
+    internal const string InterfaceFont = "Segoe UI";
 
     [STAThread]
-    public static void Main(string[] args) => AppBuilder.Configure<DesktopApp>()
+    public static void Main(string[] args) {
+        if(args.Length==2 && args[0]=="--team-mcp" && args[1] is ("cli" or "teamo")) {
+            TeamBridge.Serve(args[1]).GetAwaiter().GetResult();return;
+        }
+        AppBuilder.Configure<DesktopApp>()
         .UsePlatformDetect().With(new FontManagerOptions { DefaultFamilyName = InterfaceFont })
         .StartWithClassicDesktopLifetime(args);
+    }
 
     public override void Initialize()
     {
@@ -76,7 +81,7 @@ sealed class DesktopApp : Application
 
 sealed partial class WorkspaceWindow : Window
 {
-    private static readonly FontFamily DisplayFont = new("avares://Chernushka/Assets/Fonts#PT Serif");
+    private static readonly FontFamily DisplayFont = new("Segoe UI");
     private readonly ProgressBar busy = new() { Width = 46, Height = 3, IsVisible = false, VerticalAlignment = VerticalAlignment.Center };
     private Settings settings;
     private readonly Grid shell = new() { ClipToBounds = true, RowDefinitions = new("Auto,*"), RowSpacing = 14, Margin = new(16) };
@@ -125,7 +130,9 @@ sealed partial class WorkspaceWindow : Window
     private readonly Dictionary<Guid, (string Provider, string Model, string? Session)> routes = new();
     private Guid chatId = Guid.NewGuid();
     private readonly ToggleSwitch account = new();
-    private readonly ToggleSwitch plan = new();
+    private readonly ComboBox reviewers=new(){ItemsSource=new[]{"Codex","+ Claude Code / Antigravity","+ TeamoRouter · Opus / Helium ($)"},SelectedIndex=0,IsVisible=false};
+    private readonly CheckBox teamMode = new() { Content=T("Команда","Team"), IsVisible=false };
+    private bool Planning => !image && profile.SelectedIndex != 1;
     private readonly Button send = new();
     private readonly Button stop = new() { IsVisible = false };
     private readonly Button repeat = new() { IsEnabled = false };
@@ -173,6 +180,7 @@ sealed partial class WorkspaceWindow : Window
 
     public WorkspaceWindow(Settings settings)
     {
+        settings = settings with { AutomaticModel=false };
         this.settings = settings;
         if(settings.GatewayUrl is string url && IsGateway(url)) apiBase=url;
         gatewayModel=settings.GatewayModel ?? gatewayModel;
@@ -191,7 +199,8 @@ sealed partial class WorkspaceWindow : Window
         try { Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://Chernushka/PoruBot.ico"))); }
         catch (IOException) { }
 
-        profile.ItemsSource = new[] { T("Свободный", "Freeform"), T("Код", "Code"), T("Данные", "Data"), T("Вопрос", "Question") };
+        profile.ItemsSource = new[] { "Plan", "Build" };
+        ToolTip.SetTip(profile,T("Plan — анализ без правок. Build — выполнение задачи с разрешёнными правками.","Plan inspects without edits. Build can make permitted changes."));
         profile.SelectedIndex = 0;
         request.PlaceholderText = T("Опишите, что нужно сделать", "Describe what you need done");
         scope.PlaceholderText = T("Файлы, границы и критерий готовности", "Files, scope, and completion criteria");
@@ -204,7 +213,7 @@ sealed partial class WorkspaceWindow : Window
         allCommands.Content = T("Все команды", "All commands");
         allFolders.Content = T("Все доступные папки", "All accessible folders");
         outsideSandbox.Content = T("Команды без песочницы", "Commands outside sandbox");
-        plan.Content = T("Только план", "Plan only");
+
         web.Content = T("Доступ к веб-инструментам", "Allow web tools");
         web.IsChecked = settings.AllowWeb;
         account.Content = T("Вручную · аккаунт CLI", "Manual · CLI account");
@@ -230,8 +239,17 @@ sealed partial class WorkspaceWindow : Window
             Action(T("Обновить каталог", "Refresh catalog"), RefreshImageCatalog) } };
         var composition = new StackPanel { Spacing = 8 };
         var modelBar = new WrapPanel();
-        var previewRoute = Action(T("Как выберет Авто?", "Preview Auto"), () => Run(previewOnly: true));
-        modelBar.Children.AddRange([engineChoice, Action(T("Модели", "Models"), PickModel), profile, previewRoute]);
+        var chooseModel=Action(T("Модели","Models"),PickModel);
+        ToolTip.SetTip(teamMode,T("Астра может подключать Luna и Sol для сложных задач. Расход токенов может вырасти.","Astra may delegate to Luna and Sol. May use more tokens."));
+        reviewers.SelectionChanged+=(_,_)=>{lastPrompt=null;repeat.IsEnabled=false;};
+        teamMode.IsCheckedChanged+=(_,_)=>{
+            chooseModel.IsVisible=teamMode.IsChecked!=true;
+            reviewers.IsVisible=!chooseModel.IsVisible;
+            if(!reviewers.IsVisible)reviewers.SelectedIndex=0;
+            teamMode.Content=teamMode.IsChecked==true?"Astra + Luna + Sol":T("Команда","Team");
+            lastPrompt=null;repeat.IsEnabled=false;
+        };
+        modelBar.Children.AddRange([engineChoice,chooseModel,teamMode,reviewers,profile]);
         foreach (var item in modelBar.Children) item.Margin = new Thickness(0, 2, 6, 2);
         var referenceRow = Row(Action(T("Добавить образец…", "Add reference…"), async () =>
         {
@@ -354,7 +372,7 @@ sealed partial class WorkspaceWindow : Window
         ToolTip.SetTip(appearanceButton, T("Оформление", "Appearance"));
         var appTitle = Row(new Image { Width = 32, Height = 32 }, new TextBlock
         {
-            Text = "Chernushka 4", FontSize = 21, FontFamily = DisplayFont, VerticalAlignment = VerticalAlignment.Center
+            Text = "Chernushka", FontSize = 21, FontFamily = DisplayFont, VerticalAlignment = VerticalAlignment.Center
         });
         using (var iconStream = typeof(WorkspaceWindow).Assembly.GetManifestResourceStream("WorkspaceIcon.png"))
             if (iconStream is not null && appTitle.Children[0] is Image mark)
@@ -392,15 +410,6 @@ sealed partial class WorkspaceWindow : Window
             { e.Handled = true; ResetFilter(); request.Focus(); }
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
 
-        automatic.Content = T("Авто", "Auto");
-        automatic.IsChecked = settings.AutomaticModel;
-        automatic.IsCheckedChanged += (_, _) =>
-        {
-            settings = settings with { AutomaticModel = automatic.IsChecked == true };
-            SynchronizeEngineChoice();
-            Save();
-            RefreshRoutingCatalog();
-        };
         ConfigureEngineChoice();
         request.KeyDown += (_, args) =>
         {
@@ -421,7 +430,14 @@ sealed partial class WorkspaceWindow : Window
             }
         });
         provider.SelectionChanged += (_, _) => { ChangeProvider(); SynchronizeEngineChoice(); RefreshRoutingCatalog(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
-        profile.SelectionChanged += (_, _) => { scope.IsVisible = !image && profile.SelectedIndex > 0; toolbar.Children[5].IsVisible = scope.IsVisible; ClearPromptOverride(); };
+        profile.SelectionChanged += (_, _) => {
+            scope.IsVisible=!image && !Planning;
+            scope.Text="";
+            toolbar.Children[5].IsVisible=!image;
+            lastPrompt=null;
+            repeat.IsEnabled=false;
+            ClearPromptOverride();
+        };
         request.PropertyChanged += (_, args) => { if (args.Property == TextBox.TextProperty && !changingMode) ClearPromptOverride(); };
         scope.TextChanged += (_, _) => { if (!changingMode) ClearPromptOverride(); };
         history.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<object>((item, _) =>
@@ -448,7 +464,7 @@ sealed partial class WorkspaceWindow : Window
         repeat.Click += async (_, _) => await Run(lastPrompt);
         Closing += (_, _) => { clock.Stop(); running?.Cancel(); };
         ActualThemeVariantChanged += (_, _) => RefreshPalette();
-        Opened += (_, _) => { RefreshPalette(); RefreshRoutingCatalog(); };
+        Opened += async (_, _) => { RefreshPalette(); RefreshRoutingCatalog(); await SyncSessions(); };
         ApplyTheme();
         ChangeProvider();
         RefreshLayout();
@@ -512,6 +528,8 @@ sealed partial class WorkspaceWindow : Window
         settings = settings with { AccountModes = accountModes, AllCommands = allCommands.IsChecked == true, AllFolders = allFolders.IsChecked == true,
             OutsideSandbox = outsideSandbox.IsChecked == true, AllowWeb = web.IsChecked == true };
         key.IsVisible = !UsesAccount;
+        teamMode.IsVisible=Engine.Codex && UsesAccount;
+        if(!teamMode.IsVisible)teamMode.IsChecked=false;
         if (previousAccount != UsesAccount && !image)
         {
             lastModels[(Engine,previousAccount)]=ModelId;
@@ -536,7 +554,7 @@ sealed partial class WorkspaceWindow : Window
         var items = sidebarItems = new StackPanel { Spacing = 8 };
         if (sidebarPage == "projects")
         {
-            var folders = (settings.Sessions ?? []).Select(item => item.Folder).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var folders = ConversationSessions().Select(item => item.Folder).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var recent = new ComboBox { ItemsSource = folders, PlaceholderText = T("Недавние проекты", "Recent projects") };
             recent.SelectionChanged += (_, _) => { if (recent.SelectedItem is string path) SetFolder(path); };
             items.Children.AddRange([Heading(T("Проекты", "Projects")), project,
@@ -546,10 +564,6 @@ sealed partial class WorkspaceWindow : Window
                 RefreshProjects();
                 items.Children.AddRange([Action(T("+  Новый разговор", "+  New conversation"), NewConversation), projectFilter, projectRows]);
             }
-            if (Engine.Codex && !image)
-                items.Children.Add(Action(T("Импортировать из Codex", "Import from Codex"), ImportCodex));
-            if (Engine.Gemini && !image)
-                items.Children.Add(Action(T("Импортировать из Antigravity", "Import from Antigravity"), ImportGemini));
             if (!image)
             {
                 items.Children.Add(Action(T("Скрыть разговор", "Hide conversation"), HideConversation));
@@ -566,11 +580,10 @@ sealed partial class WorkspaceWindow : Window
         else
         {
             items.Children.AddRange([Heading(T("Подключение", "Connection")), provider, Action(T("Настройки подключения…", "Connection settings…"), ConnectionSettings), TimeoutPicker()]);
-            if (!image) items.Children.Add(Action(T("Маршрутизация и подтверждения", "Routing and approvals"), ConfigureRouting));
-            if (!image && Engine.DeepSeek) items.Children.AddRange([Heading("DeepSeek API"), model, plan]);
+            if (!image) items.Children.Add(Action(T("Подтверждения Codex", "Codex approvals"), ConfigureRouting));
+            if (!image && Engine.DeepSeek) items.Children.AddRange([Heading("DeepSeek API"), model]);
             else if (!image && !Engine.Compatible) items.Children.AddRange([Heading(T("Запуск", "Run settings")), model, effort,
                 Action(T("Загрузить модели Antigravity", "Load Antigravity models"), LoadModels),
-                plan,
                 Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox, web]);
         }
         // Controls move between cards when the sidebar changes.
@@ -587,6 +600,8 @@ sealed partial class WorkspaceWindow : Window
         if (provider.SelectedItem is not Engine selected) return;
         changingProvider = true;
         account.IsChecked = UsesCliAccount(selected);
+        teamMode.IsVisible=selected.Codex && UsesAccount;
+        if(!teamMode.IsVisible)teamMode.IsChecked=false;
         changingProvider = false;
         if (lastEngine is { } previous && (previous!=selected || lastAccount!=UsesAccount)) {
             if (!string.IsNullOrWhiteSpace(key.Text)) keys[previous] = key.Text;
@@ -713,12 +728,37 @@ sealed partial class WorkspaceWindow : Window
         }
     }
 
+    private SavedSession[] importedSessions = [];
+    private async Task SyncSessions()
+    {
+        var index = await Task.Run(() => {
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".chernushka","sessions.json");
+            try {
+                var options = new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive=true };
+                return (System.Text.Json.JsonSerializer.Deserialize<SavedSession[]>(File.ReadAllText(path),options) ?? [])
+                    .Where(s=>s!=null && s.Engine is ("Codex" or "Claude Code") && Guid.TryParse(s.Id,out _) &&
+                        !string.IsNullOrEmpty(s.Title) && !string.IsNullOrEmpty(s.Folder) && Path.IsPathFullyQualified(s.Folder)).ToArray();
+            } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return Array.Empty<SavedSession>(); }
+        });
+        var rows = new List<SavedSession>(index);
+        var codex = Engine.All.FirstOrDefault(e=>e.Codex);
+        if(codex?.Find() is string cli) {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try { rows.AddRange(await CodexSessions.List(cli,codex.Name,timeout.Token)); }
+            catch(Exception ex) when(ex is IOException or OperationCanceledException or System.ComponentModel.Win32Exception or System.Text.Json.JsonException or InvalidOperationException) {}
+        }
+        try { rows.AddRange(await Task.Run(()=>AntigravityHistory.Sessions())); } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or DllNotFoundException or EntryPointNotFoundException) {}
+        importedSessions=rows.ToArray();
+        RefreshHistory();
+        if(sidebarPage=="projects")RefreshSidebar();
+    }
+
     private SavedSession[] ConversationSessions()
     {
         var groups = (settings.Transcript ?? []).Where(turn => turn.ConversationId is not null || turn.Task is not null)
             .GroupBy(turn => (turn.Provider, turn.Folder.ToUpperInvariant(), turn.Session))
             .ToDictionary(group => group.Key, group => group.Last().ConversationId ?? group.Last().Task?.Id);
-        return (settings.Sessions ?? []).Select(item => item.ConversationId is not null ? item :
+        return (settings.Sessions ?? []).Concat(importedSessions).DistinctBy(item=>(item.Engine,item.Folder.ToUpperInvariant(),item.Id,item.Id==""?item.ConversationId:null)).Select(item => item.ConversationId is not null ? item :
             item with { ConversationId = groups.GetValueOrDefault((item.Engine, item.Folder.ToUpperInvariant(), item.Id)) }).ToArray();
     }
 
@@ -855,7 +895,7 @@ sealed partial class WorkspaceWindow : Window
         if (transcript.Children.Count == 0)
         {
             var welcome = new StackPanel { Spacing = 10, Margin = new Thickness(20, 46), HorizontalAlignment = HorizontalAlignment.Center };
-            welcome.Children.Add(new TextBlock { Text = image ? T("Что нарисуем?", "What should we draw?") : T("С чего начнём?", "Where should we start?"), FontSize = 36, FontFamily = DisplayFont, Margin = new Thickness(0, 0, 0, 12) });
+            welcome.Children.Add(new TextBlock { Text = image ? T("Что нарисуем?", "What should we draw?") : T("С чего начнём?", "Where should we start?"), FontSize = 26, FontFamily = DisplayFont, Margin = new Thickness(0, 0, 0, 12) });
             foreach (var example in image ? new[] { T("Чёрная кошка на фоне звёзд", "A black cat under the stars"), T("Акварельный пейзаж", "Watercolor landscape") } : new[] { T("Объясни устройство проекта", "Explain the project structure"),
                 T("Проверь последние изменения и найди ошибки", "Review the latest changes for bugs"),
                 T("Составь план рефакторинга", "Plan a refactor") })
@@ -874,23 +914,15 @@ sealed partial class WorkspaceWindow : Window
     {
         var text = request.Text?.Trim() ?? "";
         var mode = ProfileKey;
-        if (image || mode.Length == 0) return text;
+        if (image || text.Length==0) return text;
         return string.Join("\n\n", new[] { TemplateFor(mode), text, scope.Text?.Trim() ?? "" }.Where(item => item.Length > 0));
     }
 
-    private string ProfileKey => profile.SelectedIndex switch
-        {
-            1 => "code", 2 => "data", 3 => "question", _ => ""
-        };
+    private string ProfileKey => Planning ? "plan" : "build";
 
     private string TemplateFor(string mode)
     {
-        var fallback = mode switch
-        {
-            "code" => T("Выполни задачу с минимальными правками. Проверь результат.", "Make the smallest relevant changes. Verify the result."),
-            "data" => T("Проанализируй данные и кратко объясни выводы.", "Analyze the data and briefly explain the findings."),
-            _ => T("Ответь прямо и кратко.", "Answer directly and concisely.")
-        };
+        var fallback=mode=="plan" ? T("Изучи задачу и предложи план. Не изменяй файлы и не выполняй действия с побочными эффектами.", "Inspect the task and propose a plan. Do not edit files or take actions with side effects.") : "";
         return settings.PromptTemplates?.GetValueOrDefault(mode) ?? fallback;
     }
 
@@ -928,6 +960,7 @@ sealed partial class WorkspaceWindow : Window
     private async Task Run(string? previous = null, bool keepAutoAccess = false, Guid? routingId = null, bool previewOnly = false, ModelChoice? reserve = null)
     {
         if (running is not null || confirmingEconomyRun || (previewOnly && image)) return;
+        var planning=Planning;
         var text = previous ?? promptOverride ?? Outgoing();
         if (string.IsNullOrWhiteSpace(text) || !Directory.Exists(settings.Folder))
         { status.Text = T("Выберите папку и введите задачу", "Choose a folder and enter a task"); return; }
@@ -1042,10 +1075,16 @@ sealed partial class WorkspaceWindow : Window
             }
             if (proposed is null)
             {
-                var empty=AvailableModels().Length==0;
-                var reason=empty?"no-connections":"no-matching-tier-or-tools";
+                var available=AvailableModels();
+                var empty=available.Length==0;
+                var missingTools=!empty && NeedsTools(text) && !available.Any(o =>
+                    !o.Provider.Compatible || (o.ConnectionID==null ? gatewayFiles :
+                    connections.Available.Any(c=>c.Id==o.ConnectionID && c.Capabilities.Contains("tools"))));
+                var reason=empty?"no-connections":missingTools?"tools-unavailable":"no-matching-tier";
                 RoutingLog.Write(routingId,"no_candidate",new {reason});
-                status.Text=empty?"Авто · нет подключений. Проверьте CLI, ключи и вход.":"Авто · нет доступной модели нужного класса с требуемыми инструментами.";
+                status.Text=empty?T("Авто · нет подключений. Проверьте CLI, ключи и вход.","Auto · check CLI, keys and sign-in."):
+                    missingTools?T("Авто · включите инструменты проекта в подключении.","Auto · enable project tools in connection settings."):
+                    T("Авто · нет доступной модели нужного класса.","Auto · no available model matches this tier.");
                 return;
             }
         }
@@ -1077,6 +1116,16 @@ sealed partial class WorkspaceWindow : Window
         {
             modelName = CodexModel(modelName, useAccount, protectedAuto, codexCatalog.Select(option => option.Id));
             if (modelName.Length == 0) requestedEffort = "";
+        }
+        CodexTeam? team=null;
+        if(selected.Codex && useAccount && teamMode.IsChecked==true && !scopedRetry) {
+            team=CodexTeam.From(codexCatalog.Select(o=>o.Id));
+            if(team==null) {
+                status.Text=T("Для команды нужны Astra, Luna и Sol. Обновите модели Codex.","Team needs Astra, Luna and Sol. Refresh Codex models.");
+                return;
+            }
+            modelName=team.Astra;
+            requestedEffort="";
         }
         if (protectedAuto && !AllowedInAuto(selected.Name, modelName))
         {
@@ -1167,19 +1216,24 @@ sealed partial class WorkspaceWindow : Window
             firstTaskTurns.Select(turn => (turn.Question, turn.Answer)).ToList();
         if (share && resume is null && !selected.Compatible)
             payload = HandoffPrompt(text, handoffTurns, originalTask);
+        var externalRoute=team==null?"off":reviewers.SelectedIndex switch{1=>"cli",2=>"teamo",_=>"off"};
+        if(externalRoute=="teamo" && (TeamBridge.Row() is not Connection accountRow || TeamBridge.Model(accountRow.Models,true)==null || TeamBridge.Model(accountRow.Models,false)==null)){
+            status.Text="TeamoRouter · проверьте подключение и каталог Opus / Helium";return;
+        }
+        if(team!=null)payload=TeamBridge.Instructions(externalRoute)+team.Request(payload,quick || planning);
         if (!image && selected.Codex && settings.CodexApproval == "manual")
         {
-            await ManualCodex(settings.Folder, modelName, resume, quick || plan.IsChecked == true, payload);
+            await ManualCodex(settings.Folder, modelName, resume, quick || planning, payload, team!=null,externalRoute);
             return;
         }
         var taskForSave = proposed is not null && decision.Task is { } chosenTask
             ? chosenTask with { Anchor = Redact(chosenTask.Anchor) } : routingTasks.GetValueOrDefault(source);
-        var requestAccess = scopedRetry || protectedAuto || keepAutoAccess
+        var requestAccess = planning || scopedRetry || protectedAuto || keepAutoAccess
             ? settings with { AllCommands = false, AllFolders = false, OutsideSandbox = false, AllowWeb = !quick && settings.AllowWeb }
             : settings;
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, requestedEffort,
-            quick || (!scopedRetry && plan.IsChecked == true), requestAccess, payload, false,
-            new Dictionary<(string, string), string>(modelCatalog), resume, useAccount);
+            quick || planning, requestAccess, payload, false,
+            new Dictionary<(string, string), string>(modelCatalog), resume, useAccount, team!=null,externalRoute);
         RoutingLog.Write(routingId, "launch", new { provider = selected.Name, model = RoutingLog.Model(modelName),
             connection = useAccount ? "account" : "api_key", context = resume is not null ? "native_session" :
                 payload != text && share ? "excerpt" : "none",
@@ -1198,19 +1252,19 @@ sealed partial class WorkspaceWindow : Window
         send.IsVisible = false;
         stop.IsVisible = true;
         googleImageModel.IsEnabled = false;
-        repeat.IsEnabled = sidebar.IsEnabled = engineChoice.IsEnabled = false;
+        repeat.IsEnabled = sidebar.IsEnabled = reviewers.IsEnabled = teamMode.IsEnabled = profile.IsEnabled = engineChoice.IsEnabled = false;
         var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var progress = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .72, FontSize = 12 };
         var thinking = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, Opacity = .8 };
-        var thoughts = new Expander { Header = T("Размышления агента", "Agent reasoning"), Content = thinking, IsVisible = false };
+        var thoughts = new Expander { Header = T("Размышляет…", "Thinking…"), Content = thinking, IsVisible = false };
         var editList = new StackPanel { Spacing = 6 };
         var details = new Expander { Header = T("Диагностика", "Diagnostics"), IsVisible = false };
         var usage = new TextBlock { Opacity = .75, FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var agentHeading = Heading(selected.Name + (modelName.Length > 0 ? " · " + modelName : ""));
         var card = Card(new StackPanel
         {
-            Spacing = 8,
-            Children = { Heading(T("Вы", "You")), new SelectableTextBlock { Text = Redact(text), TextWrapping = TextWrapping.Wrap },
+            Spacing = 12,
+            Children = { PromptBubble(Redact(text)),
                 progress, agentHeading, thoughts, message, editList, usage, details }
         });
         if (!turns.TryGetValue(source, out var messages)) turns[source] = messages = [];
@@ -1234,6 +1288,7 @@ sealed partial class WorkspaceWindow : Window
             var prior = thinking.Text ?? "";
             if (prior.Length >= 20_000 || prior.EndsWith(line, StringComparison.Ordinal)) return;
             thinking.Text = (prior.Length == 0 ? line : prior + "\n\n" + line)[..Math.Min(20_000, prior.Length == 0 ? line.Length : prior.Length + 2 + line.Length)];
+            if (!thoughts.IsVisible) thoughts.IsExpanded=true;
             thoughts.IsVisible = true;
         }
         var thoughtReports = new Progress<string>(AppendSummary);
@@ -1304,6 +1359,10 @@ sealed partial class WorkspaceWindow : Window
                 ShowBlockedCommands(editList, edits, text, requestData.Folder);
                 ShowEdits(editList, edits, text, requestData.Folder);
                 message.Text = ReadableResponse(reply.Answer);
+                if(reply.Answer.Contains("http",StringComparison.OrdinalIgnoreCase)) {
+                    replyPanel.Children.Insert(replyPanel.Children.IndexOf(message), AnswerView(Redact(reply.Answer)));
+                    message.IsVisible=false;
+                }
                 usage.Text = reply.Usage;
                 var cost = reply.Cost;
                 if (selected.Router && cost is null && reply.ModelUsage.ValueKind == System.Text.Json.JsonValueKind.Object)
@@ -1364,10 +1423,12 @@ sealed partial class WorkspaceWindow : Window
                 .TakeLast(120).ToArray() };
             Save();
             busy.IsIndeterminate = busy.IsVisible = false;
+            thoughts.Header=T("Размышления","Thinking");
+            thoughts.IsExpanded=false;
             stopwatch.Stop();
             clock.Stop();
             UpdateElapsed();
-            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = engineChoice.IsEnabled = true;
+            send.IsVisible = sidebar.IsEnabled = repeat.IsEnabled = reviewers.IsEnabled = teamMode.IsEnabled = profile.IsEnabled = engineChoice.IsEnabled = true;
             stop.IsVisible = false;
             googleImageModel.IsEnabled = true;
             scroll.ScrollToEnd();

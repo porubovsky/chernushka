@@ -109,8 +109,43 @@ enum CodexConnection {
         }
     }
 
+    // One CLI turn can contain several user messages and structured replies.
+    static func visiblePrompts(_ raw: String) -> [String] {
+        let start = "<send_user_message_question_reply>"
+        let end = "</send_user_message_question_reply>"
+        guard raw.contains(start) else { return raw.isEmpty ? [] : [raw] }
+        var result = [String](), buffer = "", inside = false, fenced = false
+        func flush() {
+            let text = buffer.trimmingCharacters(in:.newlines)
+            buffer = ""
+            if !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {result.append(text)}
+        }
+        for line in raw.components(separatedBy:"\n") {
+            if !inside && line.trimmingCharacters(in:.whitespaces).hasPrefix("```") { fenced.toggle() }
+            var rest = line[...]
+            while !fenced, let delimiter = rest.range(of:inside ? end : start) {
+                buffer += rest[..<delimiter.lowerBound]
+                rest = rest[delimiter.upperBound...]
+                if inside {
+                    if let rows = try? JSONSerialization.jsonObject(with:Data(buffer.utf8)) as? [[String:Any]] {
+                        for row in rows {
+                            guard let answer=row["answer"] as? String, !answer.isEmpty else {continue}
+                            let question=row["question"] as? String ?? ""
+                            result.append(question.isEmpty ? answer : question+"\n\n"+answer)
+                        }
+                    }
+                    buffer = ""
+                } else { flush() }
+                inside.toggle()
+            }
+            buffer += rest + "\n"
+        }
+        if !inside {flush()}
+        return result
+    }
+
     static func conversation(executable: String, id: String) throws -> Conversation {
-        try withServer(accountServer(executable)) { server in
+        try withServer(accountServer(executable), experimental:true) { server in
             let turns: [[String: Any]]
             do {
                 let response = try server.request("thread/turns/list", [
@@ -122,21 +157,22 @@ enum CodexConnection {
                 let thread = response["thread"] as? [String: Any]
                 turns = Array((thread?["turns"] as? [[String: Any]] ?? []).suffix(5).reversed())
             }
-            let exchanges: [Conversation.Turn] = turns.reversed().compactMap { turn in
+            let exchanges: [Conversation.Turn] = turns.reversed().flatMap { turn -> [Conversation.Turn] in
                 let items = turn["items"] as? [[String: Any]] ?? []
-                let question = items.filter { $0["type"] as? String == "userMessage" }
+                let questions = items.filter { $0["type"] as? String == "userMessage" }
                     .flatMap { $0["content"] as? [[String: Any]] ?? [] }
                     .filter { $0["type"] as? String == "text" }
-                    .compactMap { $0["text"] as? String }.joined(separator: "\n")
+                    .compactMap { $0["text"] as? String }.flatMap(visiblePrompts)
                 let answers = items.filter { $0["type"] as? String == "agentMessage" }
                 let final = answers.filter { $0["phase"] as? String == "final_answer" }
                 let answer = (final.isEmpty ? answers : final).compactMap { $0["text"] as? String }
                     .filter { !$0.isEmpty }.joined(separator: "\n\n")
                 let thinking = items.filter { $0["type"] as? String == "reasoning" }
                     .flatMap { $0["summary"] as? [String] ?? [] }.joined(separator: "\n\n")
-                guard !question.isEmpty || !answer.isEmpty || !thinking.isEmpty else { return nil }
-                return .init(prompt: String(question.prefix(2000)), response: String(answer.prefix(5000)),
-                             thinking: String(thinking.prefix(65_536)))
+                guard !questions.isEmpty || !answer.isEmpty || !thinking.isEmpty else { return [] }
+                var rows = questions.dropLast().map { Conversation.Turn(prompt:$0,response:"",thinking:"") }
+                rows.append(.init(prompt:questions.last ?? "", response:answer, thinking:String(thinking.prefix(65_536))))
+                return rows
             }
             let last = exchanges.last { !$0.response.isEmpty || !$0.thinking.isEmpty }
             return Conversation(response: last?.response ?? "", thinking: last?.thinking ?? "", turns: exchanges)
@@ -253,9 +289,11 @@ enum CodexConnection {
         }
 
         func read() throws -> [String: Any] {
+            var scanned=0
             while true {
                 try Task.checkCancellation()
-                guard let newline = pending.firstIndex(of: 10) else {
+                guard let newline = pending.dropFirst(scanned).firstIndex(of: 10) else {
+                    scanned=pending.count
                     let chunk = reader.availableData
                     guard !chunk.isEmpty else { throw CocoaError(.fileReadUnknown) }
                     pending.append(chunk)
@@ -263,6 +301,7 @@ enum CodexConnection {
                 }
                 let line = Data(pending.prefix(upTo: newline))
                 pending.removeSubrange(...newline)
+                scanned=0
                 if let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { return event }
             }
         }
@@ -422,5 +461,43 @@ enum RouterModelIndex {
               let catalog = try? JSONDecoder().decode(Catalog.self, from: data) else { return [] }
         return catalog.data.filter { $0.supported_parameters?.contains("tools") == true }
             .sorted { $0.id < $1.id }
+    }
+}
+
+enum ClaudeTranscript {
+    static func read(id:String,workspace:String) -> CodexConnection.Conversation? {
+        guard UUID(uuidString:id) != nil else { return nil }
+        let fm = FileManager.default
+        let home = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath:$0) }
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        let root = home.appendingPathComponent("projects").resolvingSymlinksInPath()
+        guard let dirs = try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) else {return nil}
+        for dir in dirs {
+            let path = dir.appendingPathComponent(id+".jsonl")
+            guard (try? dir.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) == false,
+                  (try? path.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) == false,
+                  let size = (try? fm.attributesOfItem(atPath:path.path))?[.size] as? NSNumber,
+                  size.intValue <= 32*1024*1024, let data=try? Data(contentsOf:path) else {continue}
+            var turns=[CodexConnection.Conversation.Turn]()
+            var prompt="", answer=""
+            func flush() {
+                if !prompt.isEmpty {turns.append(.init(prompt:prompt,response:answer,thinking:""))}
+                prompt="";answer=""
+            }
+            for line in data.split(separator:10) {
+                guard let row=try? JSONSerialization.jsonObject(with:Data(line)) as? [String:Any],
+                      row["sessionId"] as? String == id, row["isSidechain"] as? Bool != true,
+                      let cwd=row["cwd"] as? String, SavedSession.workspace(cwd)==workspace,
+                      let message=row["message"] as? [String:Any], let role=message["role"] as? String else {continue}
+                let blocks=message["content"] as? [[String:Any]] ?? []
+                let text=message["content"] as? String ?? blocks.filter{$0["type"] as? String=="text"}.compactMap{$0["text"] as? String}.joined(separator:"\n")
+                if text.isEmpty {continue}
+                if role=="user" {flush();prompt=text}
+                if role=="assistant" {answer += (answer.isEmpty ? "" : "\n")+text}
+            }
+            flush()
+            if let last=turns.last {return .init(response:last.response,thinking:"",turns:Array(turns.suffix(150)))}
+        }
+        return nil
     }
 }

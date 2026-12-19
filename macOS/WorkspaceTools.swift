@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 enum WorkspaceAction: String, CaseIterable, Identifiable {
-    case newChat, newWindow, search, changes, route, model, history, folder, export, settings
+    case newChat, newWindow, search, changes, model, history, folder, export, settings
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -10,7 +10,6 @@ enum WorkspaceAction: String, CaseIterable, Identifiable {
         case .newWindow: return tr("Новое окно агента", "New agent window")
         case .search: return tr("Поиск по переписке", "Find in conversation")
         case .changes: return tr("Изменения Git", "Git changes")
-        case .route: return tr("Какую модель выберет Авто?", "Preview Auto routing")
         case .model: return tr("Выбрать модель", "Choose model")
         case .history: return tr("История запусков", "Run history")
         case .folder: return tr("Открыть проект", "Open project")
@@ -24,7 +23,6 @@ enum WorkspaceAction: String, CaseIterable, Identifiable {
         case .newWindow: return "macwindow.badge.plus"
         case .search: return "magnifyingglass"
         case .changes: return "plusminus.rectangle"
-        case .route: return "point.3.connected.trianglepath.dotted"
         case .model: return "cpu"
         case .history: return "clock.arrow.circlepath"
         case .folder: return "folder"

@@ -6,6 +6,132 @@ struct RunnerChecks {
 
     @MainActor
     static func main() async throws {
+        do {
+            let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+            let dir=root.appendingPathComponent("projects/demo")
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+            let previous=getenv("CLAUDE_CONFIG_DIR").map {String(cString:$0)}
+            setenv("CLAUDE_CONFIG_DIR",root.path,1)
+            defer {
+                if let previous {setenv("CLAUDE_CONFIG_DIR",previous,1)} else {unsetenv("CLAUDE_CONFIG_DIR")}
+                try? FileManager.default.removeItem(at:root)
+            }
+            let rows = """
+            {"cwd":"\(root.path)","sessionId":"\(id)","message":{"role":"user","content":"Hello"}}
+            {"cwd":"\(root.path)","sessionId":"\(id)","message":{"role":"assistant","content":[{"type":"thinking","text":"private"},{"type":"text","text":"World"}]}}
+            """
+            try rows.write(to:dir.appendingPathComponent(id+".jsonl"),atomically:true,encoding:.utf8)
+            precondition(ClaudeTranscript.read(id:id,workspace:root.path)?.response=="World")
+            precondition(ClaudeTranscript.read(id:id,workspace:"/other")==nil)
+            print("PASS Claude local transcript, workspace isolation and public text")
+        }
+        let reply = #"<send_user_message_question_reply>[{"questionItemId":"internal","question":"Продолжить?","answer":"Да"}]</send_user_message_question_reply>"#
+        precondition(CodexConnection.visiblePrompts("Текст\n"+reply+"\n"+reply+"\nЕщё") == ["Текст","Продолжить?\n\nДа","Продолжить?\n\nДа","Ещё"])
+        precondition(CodexConnection.visiblePrompts("До\n<send_user_message_question_reply>\n[broken") == ["До"])
+        let combined = "До"+reply+reply+"После"
+        precondition(CodexConnection.visiblePrompts(combined)==["До","Продолжить?\n\nДа","Продолжить?\n\nДа","После"])
+        let codeBlock = "```\n"+reply+"\n```"
+        precondition(CodexConnection.visiblePrompts(codeBlock)==[codeBlock])
+        let links = AgentResponseView.linkedText("HTTPS://example.com [wiki](https://example.com/a_(b)) `https://example.com/hidden`")?.runs.compactMap{$0.link}
+        precondition(links?.count==2 && links?.last?.path=="/a_(b)")
+        print("PASS links with parentheses, uppercase scheme and inline code")
+        print("PASS Codex structured replies and truncated history")
+        precondition(TeamBridge.model(["claude-opus-4","claude-opus-5-5","gemini-helium"],claude:true)=="claude-opus-5-5")
+        precondition(TeamBridge.options("off").isEmpty && TeamBridge.model(["gemini-pro"],claude:false)==nil)
+        let externalFlags=TeamBridge.options("teamo").joined()
+        precondition(externalFlags.contains("consult_claude") && externalFlags.contains("consult_gemini") && !externalFlags.contains("approval_policy"))
+        let counters = ["prompt_tokens":52,"completion_tokens":512]
+        let header = "gemini-helium · ↑ 52 ↓ 512"
+        for reason in ["length","stop"] {
+            let empty:[String:Any]=["usage":counters,"choices":[["message":["content":"  "],"finish_reason":reason] as [String:Any]]]
+            do {
+                _ = try TeamBridge.render(empty,id:"gemini-helium",claude:false)
+                preconditionFailure("Accepted empty completion")
+            } catch let failure as TeamBridge.Failure {
+                precondition(failure.code == header+"\n"+(reason=="length" ? "output_limit":"empty_response"))
+                let data=try JSONSerialization.data(withJSONObject:["item":["result":["content":[["text":failure.code]]]]])
+                precondition(TeamBridge.receipt(data)==header)
+            }
+        }
+        let parts=[["type":"thinking","text":"hidden"],["type":"text","text":"module"]]
+        let rendered=try TeamBridge.render(["choices":[["message":["content":parts]]],"usage":counters],id:"gemini-helium",claude:false)
+        precondition(rendered==header+"\nmodule")
+        let longSource=String(repeating:"x",count:6500)
+        let full=try TeamBridge.render(["content":[["type":"text","text":longSource]]],id:"opus",claude:true)
+        precondition(full.hasSuffix(longSource))
+        do {
+            let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
+            defer {try? FileManager.default.removeItem(at:root)}
+            for bad in ["","..",".env","../q","a/b","a\n","/abs","a\\b"] {
+                precondition(!TeamBridge.validName(bad))
+            }
+            let source=header+"\n```py\nprint(123)\n```"
+            let first=try TeamBridge.stage(source,name:"module.py",root:root)
+            let second=try TeamBridge.stage(source,name:"module.py",root:root)
+            precondition(first != second && first.hasPrefix(header) && !first.contains("print(123)"))
+            let folders=try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)
+            precondition(folders.count==2)
+            for dir in folders {
+                let content=try String(contentsOf:dir.appendingPathComponent("module.py"),encoding:.utf8)
+                precondition(content=="print(123)\n")
+            }
+            precondition(TeamBridge.options("teamo",build:true).joined().contains("--team-build"))
+            precondition(!TeamBridge.options("teamo").joined().contains("--team-build"))
+        }
+        do {
+            let pair=TeamBridge.Pair()
+            let entered=DispatchSemaphore(value:0),release=DispatchSemaphore(value:0)
+            for name in ["gemini","claude"] {
+                pair.launch(name) { start in
+                    start()
+                    entered.signal()
+                    guard release.wait(timeout:.now()+8) == .success else {throw TeamBridge.Failure("serial")}
+                    if name=="claude" {throw TeamBridge.Failure("simulated_failure")}
+                    return "successful_module"
+                }
+            }
+            for _ in 0..<2 {precondition(entered.wait(timeout:.now()+4) == .success)}
+            release.signal();release.signal()
+            let answer=pair.collect()
+            precondition(answer.contains("successful_module") && answer.contains("simulated_failure"))
+            let counters="gemini · ↑ 1 ↓ 2\nfile\nclaude · ↑ 3 ↓ 4"
+            let bytes=try JSONSerialization.data(withJSONObject:["item":["result":["content":[["text":counters]]]]])
+            precondition(TeamBridge.pairReceipts(bytes).count==2)
+            precondition(!TeamBridge.options("teamo").joined().contains("start_pair"))
+            print("PASS simultaneous team workers, partial failure, two receipts and plan isolation")
+        }
+        print("PASS external team routes and model isolation")
+        do {
+            let folder=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            defer {try? FileManager.default.removeItem(at:folder)}
+            let file=folder.appendingPathComponent("rollout-sample-"+id+".jsonl")
+            let workspace=SavedSession.workspace(folder.path)
+            let meta="{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"\(workspace)\",\"id\":\"\(id)\"}}"
+            func event(_ type:String,_ text:String,_ phase:String="") -> String {
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"\(type)\",\"phase\":\"\(phase)\",\"content\":[{\"type\":\"Text\",\"text\":\"\(text)\"}]}}}"
+            }
+            let rows=[meta,event("UserMessage","Hello"),String(repeating:"x",count:5*1024*1024),event("AgentMessage","step","commentary"),event("AgentMessage","ok","final_answer")]
+            try rows.joined(separator:"\n").write(to:file,atomically:true,encoding:.utf8)
+            precondition(RolloutHistory.read(id:id,workspace:workspace,root:folder)?.response=="ok")
+            precondition(RolloutHistory.read(id:id,workspace:"/other",root:folder)==nil)
+            print("PASS oversized rollout, final answer, workspace scope")
+        }
+        let crew=CodexTeam(["gpt-6.3-astra","gpt-6.2-sol","gpt-6-luna","gpt-5.6-luna","fake-luna"])!
+        precondition(crew.luna=="gpt-6-luna" && CodexTeam(["gpt-6.3-astra"]) != nil && CodexTeam(["gpt-6-luna"])==nil)
+        precondition(crew.request("test",plan:true).contains("Plan: inspect only") && crew.request("test",plan:false).hasSuffix("test"))
+        precondition(CodexTeam.progress(tool:"spawn_agent",completed:true,status:"completed") != nil)
+        let single=CodexTeam(["gpt-6.3-astra"])!
+        precondition(single.request("Привет!",plan:false,route:"teamo")=="Привет!")
+        precondition(crew.request("Без субагентов, проверь проект",plan:false,route:"cli")=="Без субагентов, проверь проект")
+        precondition(!single.request("inspect",plan:true,route:"teamo").contains("start_pair"))
+        precondition(!single.request("edit",plan:false).contains("Native read-only"))
+        precondition(!crew.request("edit",plan:false).contains("Paid MCP"))
+        precondition(crew.request("edit",plan:false,route:"teamo").contains("start_pair"))
+        precondition(crew.request("edit",plan:false).contains("Default solo"))
+        print("PASS adaptive team, solo override, partial catalog and external opt-in")
+        print("PASS Codex team catalog, plan, build and native progress")
         let windows:[String:Any]=["primary":["usedPercent":35,"windowDurationMins":300,"resetsAt":1797261940],
                                   "secondary":["usedPercent":100,"windowDurationMins":10080]]
         let limits=ServiceReport.quotas(["rateLimitsByLimitId":["codex":windows],"rateLimits":windows])
@@ -72,6 +198,9 @@ struct RunnerChecks {
         precondition(Connection.context([neonTurn],group:UUID(),folder:"/tmp",id:"A").isEmpty)
         precondition(Connection.context([neonTurn],group:group,folder:"/tmp",id:"B").isEmpty)
         precondition(Connection.context([neonTurn],group:group,folder:"/var",id:"A").isEmpty)
+        let tariff = Connection.TokenRates(input:2,cached:0.5,output:4)
+        precondition(tariff.reference == 0.0032 && tariff.estimate(Usage()) == nil)
+        precondition(tariff.estimate(Usage(input_tokens:10,output_tokens:5,cache_read_input_tokens:8,cache_creation_input_tokens:2)) == 0.000048)
         precondition(Connection.tier("unknown-991",nil) == .standard)
         precondition(Connection.tier("test-mini","premium") == .premium)
         precondition(Connection(baseURL:"http://localhost:1234/v1").accepts(""))
@@ -89,7 +218,7 @@ struct RunnerChecks {
             defer {try? FileManager.default.removeItem(at:tmp)}
             try Data("on-disk-745".utf8).write(to:tmp.appendingPathComponent("test.txt"))
             for transport in ["openai","anthropic"] {
-                let row=Connection(protocol:transport,baseURL:base,capabilities:["tools"],maxTokens:768)
+                let row=Connection(protocol:transport,baseURL:base,capabilities:["tools","json","reasoning"],maxTokens:768)
                 let api=Runner()
                 api.chat(base:base,key:"fixture-only",model:"gemini-4-neon",prompt:"Код?",original:"Код?",folder:tmp.path,timeout:10,connection:row,prior:past,scope:"A",tools:DeepSeekTools(folder:tmp.path,writable:false){_,_ in false})
                 while api.working {try await Task.sleep(nanoseconds:10_000_000)}
@@ -298,7 +427,7 @@ struct RunnerChecks {
         precondition(LocalRouting.codexModel(families[1], account: true, automatic: true, available: []) == "")
         for disabled in [false, true] {
             UserDefaults.standard.register(defaults: ["DisableCodexComputerUse": disabled])
-            precondition(Engine.codex.arguments(model: families[1], effort: "", mode: "plan", catalog: false, account: true).contains("computer_use") == disabled)
+            precondition(Engine.codex.arguments(model: families[1], effort: "", mode: "accept-edits", catalog: false, account: true).contains("computer_use") == disabled)
         }
         UserDefaults.standard.register(defaults: ["DisableCodexComputerUse": false])
         print("PASS subscription routing Luna / Sol / Astra")
@@ -311,6 +440,7 @@ struct RunnerChecks {
             for session in [nil, Self.id] {
                 let args = Engine.codex.arguments(model: "", effort: "", mode: "plan", catalog: false,
                                                   sessionID: session, account: true, approval: approval)
+                precondition(args.contains("mcp_servers.macax.enabled=false") && args.contains("computer_use"))
                 precondition(args.contains("read-only") && args.contains("resume") == (session != nil))
                 precondition(args.contains(approval == .never ? #"approval_policy="never""# : #"approval_policy="on-request""#))
                 precondition(args.contains(approval == .automatic ? #"approvals_reviewer="auto_review""# : #"approvals_reviewer="user""#))

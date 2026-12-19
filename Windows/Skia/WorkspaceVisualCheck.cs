@@ -9,22 +9,55 @@ sealed partial class WorkspaceWindow
     {
         var root = Directory.CreateTempSubdirectory("cher-native-").FullName;
         try {
+            const string structured="""<send_user_message_question_reply>[{"questionItemId":"internal","question":"Продолжить?","answer":"Да"}]</send_user_message_question_reply>""";
+            if(!CodexSessions.VisiblePrompts("До\n"+structured+"\n"+structured+"\nПосле").SequenceEqual(new[]{"До","Продолжить?\n\nДа","Продолжить?\n\nДа","После"}) ||
+               CodexSessions.VisiblePrompts("<send_user_message_question_reply>\n[broken").Length!=0)
+                throw new Exception("Codex structured question history");
+            if(!CodexSessions.VisiblePrompts("До"+structured+structured+"После").SequenceEqual(new[]{"До","Продолжить?\n\nДа","Продолжить?\n\nДа","После"}))
+                throw new Exception("adjacent structured replies");
+            var parsedLinks=Links("[wiki](https://example.com/a_(b)) **HTTPS://example.com/test** `https://example.com/hidden`").ToArray();
+            if(parsedLinks.Length!=2 || parsedLinks[0].Url.AbsolutePath!="/a_(b)" || parsedLinks[1].Url.AbsolutePath!="/test")
+                throw new Exception("link formatting");
+            Console.WriteLine("PASS Codex adjacent replies, Markdown links and inline code");
+            var crew=CodexTeam.From(["gpt-6.3-astra","gpt-6.2-sol","gpt-5.6-luna","gpt-6-luna","fake-luna"]);
+            if(crew?.Luna!="gpt-6-luna" || CodexTeam.From(["gpt-6.3-astra"])!=null ||
+                !crew.Request("test",true).Contains("Plan: inspect only") || !crew.Request("test",false).EndsWith("test") ||
+                CodexTeam.Progress("spawn_agent",true,"completed")==null)throw new Exception("Codex team");
+            Console.WriteLine("PASS Codex team catalog, plan, build and native progress");
+            if(TeamBridge.Options("off").Length>0 || TeamBridge.Model(["gemini-helium","claude-opus-5"],false)!="gemini-helium")throw new Exception("external team");
+            Console.WriteLine("PASS external team routes and model isolation");
             int reviews = 0;
             var tools = new DeepSeekTools(root, true, _ => { reviews++; return Task.FromResult(true); });
             var plan = new DeepSeekTools(root, false, _ => throw new Exception("plan requested an edit"));
             var group=Guid.NewGuid();
+            var dir=Directory.CreateDirectory(Path.Combine(root,"projects","demo"));
+            var raw=new object[]{
+                new {cwd=root,sessionId=group,message=new {role="user",content="Hello"}},
+                new {cwd=root,sessionId=group,message=new {role="assistant",content=new[]{new {type="thinking",text="private"},new {type="text",text="World"}}}}};
+            File.WriteAllLines(Path.Combine(dir.FullName,group+".jsonl"),raw.Select(x=>System.Text.Json.JsonSerializer.Serialize(x)));
+            if(ClaudeTranscript.Read(root,group.ToString(),root).Single().Answer!="World" || ClaudeTranscript.Read("other",group.ToString(),root).Length!=0)
+                throw new Exception("Claude local transcript");
+            string Event(string type,string text,string phase="")=>System.Text.Json.JsonSerializer.Serialize(new{type="event_msg",payload=new{type="item_completed",item=new{type,phase,content=new[]{new {type="Text",text}}}}});
+            var metadata=System.Text.Json.JsonSerializer.Serialize(new{type="session_meta",payload=new{cwd=root,id=group}});
+            File.WriteAllLines(Path.Combine(root,"rollout-demo-"+group+".jsonl"),new[]{metadata, Event("UserMessage","Hello"),
+                new string('x',5*1024*1024), Event("AgentMessage","step","commentary"), Event("AgentMessage","ok","final_answer")});
+            if(RolloutHistory.Read(root,group.ToString(),CancellationToken.None,root).Single().Answer!="ok" ||
+               RolloutHistory.Read("other",group.ToString(),CancellationToken.None,root).Length>0)throw new Exception("rollout");
+            Console.WriteLine("PASS oversized rollout, final answer, workspace scope");
             var neon=new LocalTurn(root,"OpenAI Compatible","gemini-4-neon","","Запомни код 931","Принято","private",ConversationId:group,ConnectionID:"A");
             var prior=ConversationMessages([neon],group,root,"A");
             if(prior.Count!=2 || ConversationMessages([neon],Guid.NewGuid(),root,"A").Count!=0 ||
                ConversationMessages([neon],group,root,"B").Count!=0 || ConversationMessages([neon],group,root+"2","A").Count!=0)
                 throw new Exception("Neon conversation isolation");
+            var tariff = new TokenRates(2,0.5,4);
+            if(tariff.Estimate(1000,0,300)!=0.0032 || tariff.Estimate(12,8,5)!=0.000048 || tariff.Estimate(0,0,0)!=null)throw new Exception("tariff");
             if(FallbackQuality("unknown",null)!=1 || FallbackQuality("test-mini","premium")!=2)throw new Exception("tier");
             if(ConnectionStore.Presets().Length!=14)throw new Exception("presets");
             if(Environment.GetEnvironmentVariable("CHERNUSHKA_LOOPBACK") is string endpoint && endpoint.StartsWith("http://127.0.0.1:")) {
                 File.WriteAllText(Path.Combine(root,"test.txt"),"on-disk-745");
                 var req=new AgentRequest(Engine.All.First(e=>e.Compatible),"fixture-only",root,"gemini-4-neon","",true,new Settings(),"Код?",false,new Dictionary<(string,string),string>());
                 foreach(var transport in new[]{"openai","anthropic"}) {
-                    var c=new Connection("A","custom","fixture",transport,endpoint,"key",[req.Model],"manual",["tools"],null,true,768);
+                    var c=new Connection("A","custom","fixture",transport,endpoint,"key",[req.Model],"manual",["tools","json","reasoning"],null,true,768);
                     string summary="";
                     var reply=transport=="openai" ? await Chat(endpoint,req,CancellationToken.None,plan,c,prior,line=>summary=line)
                         : await DirectDeepSeek(req,CancellationToken.None,plan,_=>{},c,prior);

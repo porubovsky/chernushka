@@ -135,23 +135,67 @@ static class CodexSessions
             return new ServiceReport(L10n.T("Вход выполнен","Signed in")+" · ChatGPT",models.Distinct().ToArray(),limits);
         });
 
+    internal static string[] VisiblePrompts(string raw)
+    {
+        const string start="<send_user_message_question_reply>", end="</send_user_message_question_reply>";
+        if (!raw.Contains(start)) return raw.Length==0 ? [] : [raw];
+        var result=new List<string>();
+        var buffer=new System.Text.StringBuilder();
+        bool inside=false, fenced=false;
+        void Flush() {
+            var text=buffer.ToString().Trim('\r','\n');
+            if(!string.IsNullOrWhiteSpace(text)) result.Add(text);
+            buffer.Clear();
+        }
+        foreach(var line in raw.Split('\n')) {
+            if(!inside && line.TrimStart().StartsWith("```",StringComparison.Ordinal)) fenced=!fenced;
+            int pos=0;
+            while(!fenced) {
+                var tag=inside?end:start;
+                int index=line.IndexOf(tag,pos,StringComparison.Ordinal);
+                if(index<0)break;
+                buffer.Append(line,pos,index-pos);
+                pos=index+tag.Length;
+                if(!inside)Flush();
+                else {
+                    try {
+                        using var data=JsonDocument.Parse(buffer.ToString());
+                        if(data.RootElement.ValueKind==JsonValueKind.Array)
+                            foreach(var row in data.RootElement.EnumerateArray()) {
+                                var answer=Text(row,"answer");
+                                var question=Text(row,"question");
+                                if(answer.Length>0)result.Add(question.Length==0?answer:question+"\n\n"+answer);
+                            }
+                    } catch(JsonException) {}
+                    buffer.Clear();
+                }
+                inside=!inside;
+            }
+            buffer.Append(line,pos,line.Length-pos).Append('\n');
+        }
+        if(!inside)Flush();
+        return result.ToArray();
+    }
+
     internal static Task<LocalTurn[]> Transcript(string executable, string provider, string folder, string id, CancellationToken token) =>
         Connect<LocalTurn[]>(executable, token, async call =>
         {
             var result = await call("thread/read", new { threadId = id, includeTurns = true });
             if (!result.TryGetProperty("thread", out var thread)) return [];
-            return ArrayOf(thread, "turns").TakeLast(20).Select(turn =>
+            return ArrayOf(thread, "turns").TakeLast(20).SelectMany(turn =>
             {
                 var items = ArrayOf(turn, "items").ToArray();
-                var question = string.Join("\n", items.Where(item => Text(item, "type") == "userMessage")
-                    .SelectMany(item => ArrayOf(item, "content")).Select(content => Text(content, "text")));
-                var answer = string.Join("\n", items.Where(item => Text(item, "type") == "agentMessage")
-                    .Select(item => Text(item, "text")));
+                var questions = items.Where(item => Text(item, "type") == "userMessage")
+                    .SelectMany(item => ArrayOf(item, "content")).Select(content => Text(content, "text")).SelectMany(VisiblePrompts).ToArray();
+                var messages = items.Where(item => Text(item,"type")=="agentMessage").ToArray();
+                var final = messages.Where(item=>Text(item,"phase")=="final_answer").ToArray();
+                var answer = string.Join("\n\n",(final.Length>0?final:messages).Select(item=>Text(item,"text")));
                 var thinking = string.Join("\n", items.Where(item => Text(item, "type") == "reasoning")
                     .SelectMany(item => ArrayOf(item, "summary")).Where(item => item.ValueKind == JsonValueKind.String)
                     .Select(item => item.GetString()));
-                return new LocalTurn(folder, provider, "", id, question, answer, thinking);
-            }).Where(turn => turn.Question.Length + turn.Answer.Length > 0).ToArray();
+                return questions.SkipLast(1).Select(q=>new LocalTurn(folder,provider,"",id,q,"",""))
+                    .Append(new LocalTurn(folder,provider,"",id,questions.LastOrDefault()??"",answer,thinking));
+            }).Where(turn => turn.Question.Length + turn.Answer.Length + turn.Thinking.Length > 0).ToArray();
         });
 
     private static IEnumerable<JsonElement> ArrayOf(JsonElement value, string name) =>

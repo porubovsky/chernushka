@@ -34,6 +34,11 @@ class Handler(BaseHTTPRequestHandler):
         assert data['model']=='gemini-4-neon'
         assert self.headers.get('x-api-key' if a else 'Authorization')==('fixture-only' if a else 'Bearer fixture-only')
         assert data['max_tokens']==768
+        if a:
+            assert 'response_format' not in data and 'reasoning_effort' not in data
+        else:
+            assert data['response_format']=={'type':'json_object'} and data['reasoning_effort']=='high'
+            assert any(m['role']=='system' and 'JSON' in m['content'] for m in data['messages'])
         messages=data['messages']
         assert 'private' not in str(messages)
         assert any(m['role']=='user' and '931' in str(m['content']) for m in messages)

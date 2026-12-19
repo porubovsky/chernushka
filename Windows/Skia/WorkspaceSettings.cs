@@ -43,7 +43,7 @@ sealed partial class WorkspaceWindow
                 catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {status.Text="Проверьте connections.json";}
             }
             foreach(bool cli in new[]{true,false}) {
-                var toggle=new CheckBox{Content=cli?T("В Авто · подписка CLI","Auto · CLI subscription"):T("В Авто · ключ API","Auto · API key"),
+                var toggle=new CheckBox{Content=cli?T("подписка CLI","CLI subscription"):T("ключ API","API key"),
                     IsChecked=EnabledForAuto(Engine,cli)};
                 toggle.Click+=(_,_)=>{
                     try {connections.Enable(Engine,cli,toggle.IsChecked==true);RefreshRoutingCatalog();}
@@ -181,19 +181,23 @@ sealed partial class WorkspaceWindow
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            if (engine.Gemini) entries = await Task.Run(() => AntigravityHistory.Transcript(folder, id));
-            else if (engine.Codex && engine.Find() is { } executable)
-                entries = await CodexSessions.Transcript(executable, engine.Name, folder, id, timeout.Token);
+            if (engine.Name=="Claude Code") entries=await Task.Run(()=>ClaudeTranscript.Read(folder,id));
+            else if (engine.Gemini) entries = await Task.Run(() => AntigravityHistory.Transcript(folder, id));
+            else if(engine.Codex) {
+                entries=await Task.Run(()=>RolloutHistory.Read(folder,id,timeout.Token));
+                if(entries.Length==0 && engine.Find() is { } executable)
+                    entries=await CodexSessions.Transcript(executable,engine.Name,folder,id,timeout.Token);
+            }
             else return;
         }
-        catch (Exception error) when (error is IOException or OperationCanceledException or System.Text.Json.JsonException or
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException or OperationCanceledException or System.Text.Json.JsonException or
             InvalidOperationException or System.ComponentModel.Win32Exception) { return; }
         finally { if (loadingConversation == conversation) loadingConversation = null; }
         if (entries.Length == 0 || conversation != chatId || running is not null) return;
         chats[(engine.Name, folder.ToUpperInvariant(), id)] = conversation;
         turns[conversation] = entries.Select(turn => (Control)StoredTurn(turn)).ToList();
         context[conversation] = entries.TakeLast(5).Select(turn => (turn.Question, turn.Answer)).ToList();
-        settings = settings with { Transcript = (settings.Transcript ?? []).Concat(entries.Select(entry =>
+        if(engine.Name!="Claude Code") settings = settings with { Transcript = (settings.Transcript ?? []).Concat(entries.Select(entry =>
             entry with { ConversationId = conversation })).TakeLast(120).ToArray() };
         Save();
         RefreshHistory();
