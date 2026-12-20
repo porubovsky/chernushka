@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 private enum AppVersion {
-    static let full = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "4.2.0"
+    static let full = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "4.2.1"
     static let display = full.hasSuffix(".0") && full.split(separator:".").count == 3 ? String(full.dropLast(2)) : full
     static let title = "Chernushka " + display
 }
@@ -1762,7 +1762,7 @@ struct Panel: View {
                 Button {showTeam.toggle()} label:{
                     HStack(spacing:5) {
                         Image(systemName:"crown")
-                        Text(teamLeader==nil ? tr("Выбрать","Choose") : model).lineLimit(1).truncationMode(.middle)
+                        Text(teamLeader==nil ? tr("Выбрать","Choose") : model).lineLimit(1).truncationMode(.middle).frame(maxWidth:240,alignment:.leading)
                         if !helperKeys.isEmpty {Text("+\(helperKeys.count)").foregroundStyle(.secondary)}
                         Image(systemName:"chevron.down").font(.caption2)
                     }
@@ -2071,7 +2071,7 @@ struct Panel: View {
                 }
             }
             Button(tr("Закрыть", "Close")) { showUnifiedModels = false }.keyboardShortcut(.cancelAction)
-        }.padding(16).frame(width: 520, height: 440).onDisappear { modelSearch = "" }
+        }.font(.system(size: 13, weight: .regular)).padding(16).frame(width: 520, height: 440).onDisappear { modelSearch = "" }
             .background(ModelPickerEscape { showUnifiedModels = false })
     }
 
@@ -2506,7 +2506,7 @@ struct Panel: View {
                          tr("Составь план рефакторинга", "Plan a refactor")], id: \.self) { example in
                     Button { request = example; editedPrompt = nil } label: {
                         HStack {
-                            Text(example)
+                            Text(example).font(.system(size: 14, weight: .regular))
                             Spacer()
                             Image(systemName: "arrow.up.left").foregroundStyle(.secondary)
                         }.padding(12).background(.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
@@ -2685,9 +2685,87 @@ struct Panel: View {
         content()
     }
 
+    private var composerMode: some View {
+        Picker(tr("Режим", "Mode"), selection: $imageMode) {
+            Text(tr("Агент", "Agent")).tag(false)
+            Text(tr("Картинка", "Image")).tag(true)
+        }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working).fixedSize()
+    }
+
+    private var composerActions: some View {
+        HStack(spacing: 8) {
+            Picker(tr("Режим работы","Task mode"),selection:$profile) {
+                ForEach(Profile.allCases,id: \.self) { Text($0.rawValue).tag($0) }
+            }.labelsHidden().pickerStyle(.segmented).frame(width:124)
+                .disabled(runner.working || loadingConversation)
+                .help(tr("Plan — анализ без правок. Build — выполнение задачи с разрешёнными правками.", "Plan inspects without edits. Build can make permitted changes."))
+            Menu {
+                Button(tr("Шаблон…", "Template…")) { editingTemplate = true; preview = PromptPreview(content: activeTemplate) }
+                if engine == .claude || engine == .router {
+                    Toggle(tr("Веб", "Web"), isOn: $allowAgentWeb)
+                }
+                Button(tr("Подтверждения Codex", "Codex approvals")) { showFallbackSettings = true }
+            } label: { Image(systemName: "ellipsis.circle") }.fixedSize().disabled(runner.working)
+        }.fixedSize()
+    }
+
+    private var composerModels: some View {
+        HStack(spacing: 8) {
+            teamControls
+            if !teamEnabled {
+                engineRoutingPicker.labelsHidden().fixedSize()
+                let label = engine == .compatible && activeAPI != nil ? (activeAPI?.title ?? "") + " · " + model
+                    : engine == .compatible && AppsGateway.valid(apiBase) ? gatewayModel
+                    : model.isEmpty ? tr("Выбрать модель", "Select model") : model
+                Button { showUnifiedModels = true } label: {
+                    HStack(spacing: 5) {
+                        Text(verbatim: label).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }.frame(maxWidth: 240, alignment: .leading)
+                }.disabled(runner.working || loadingConversation)
+                    .focused($modelButtonFocused).help(label)
+                    .accessibilityLabel(tr("Модель", "Model") + " · " + label)
+            }
+        }
+    }
+
+    private var composerToolbar: some View {
+        Group {
+            if isChatLayout {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        composerMode
+                        composerModels
+                        composerActions
+                    }.fixedSize()
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            composerMode
+                            composerActions
+                        }
+                        composerModels
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    composerMode
+                    Picker(tr("Генератор", "Generator"), selection: engineSelection) {
+                        Text("Google").tag(Engine.gemini)
+                        Text("OpenAI").tag(Engine.codex)
+                    }.labelsHidden().disabled(runner.working)
+                    Spacer()
+                    Button { showConnectionSettings = true } label: { Image(systemName: "key") }.disabled(runner.working)
+                }
+            }
+        }
+        .font(.system(size: 13, weight: .regular))
+        .controlSize(.regular)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var engineRoutingPicker: some View {
         Picker(tr("Движок", "Engine"), selection: routingEngineSelection) {
-            ForEach(Engine.allCases.filter{$0 != .router}, id: \.self) { Text($0 == .compatible ? "Сторонние API":$0.rawValue).tag($0.rawValue) }
+            ForEach(Engine.allCases.filter{$0 != .router}, id: \.self) { Text($0 == .compatible ? tr("Сторонние API","External APIs") : $0.rawValue).tag($0.rawValue) }
         }.pickerStyle(.menu).tint(.primary).disabled(editorDirty || runner.working)
     }
 
@@ -2938,41 +3016,7 @@ struct Panel: View {
                         }.buttonStyle(.borderless)
                         imageCanvas
                     }
-                    HStack {
-                        Picker(tr("Режим", "Mode"), selection: $imageMode) {
-                            Text(tr("Агент", "Agent")).tag(false)
-                            Text(tr("Картинка", "Image")).tag(true)
-                        }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working).fixedSize()
-                        if isChatLayout {
-                            teamControls
-                            if !teamEnabled {
-                                engineRoutingPicker.labelsHidden()
-                                Button((engine == .compatible && activeAPI != nil ? (activeAPI?.title ?? "")+" · "+model : engine == .compatible && AppsGateway.valid(apiBase) ? gatewayModel : (model.isEmpty ? engine.rawValue : model))) {
-                                showUnifiedModels = true
-                                }.disabled(runner.working || loadingConversation).focused($modelButtonFocused).lineLimit(1)
-                            }
-                            Picker(tr("Режим работы","Task mode"),selection:$profile) {
-                                ForEach(Profile.allCases,id: \.self) { Text($0.rawValue).tag($0) }
-                            }.labelsHidden().pickerStyle(.segmented).frame(width:124)
-                                .disabled(runner.working || loadingConversation)
-                                .help(tr("Plan — анализ без правок. Build — выполнение задачи с разрешёнными правками.", "Plan inspects without edits. Build can make permitted changes."))
-                            Menu {
-                                Button(tr("Шаблон…", "Template…")) { editingTemplate = true; preview = PromptPreview(content: activeTemplate) }
-                                if engine == .claude || engine == .router {
-                                    Toggle(tr("Веб", "Web"), isOn: $allowAgentWeb)
-                                }
-                                Button(tr("Подтверждения Codex", "Codex approvals")) { showFallbackSettings = true }
-                            } label: { Image(systemName: "ellipsis.circle") }.fixedSize().disabled(runner.working)
-                            Spacer()
-                        } else {
-                            Picker(tr("Генератор", "Generator"), selection: engineSelection) {
-                                Text("Google").tag(Engine.gemini)
-                                Text("OpenAI").tag(Engine.codex)
-                            }.labelsHidden().disabled(runner.working)
-                            Spacer()
-                            Button { showConnectionSettings = true } label: { Image(systemName: "key") }.disabled(runner.working)
-                        }
-                    }
+                    composerToolbar
                     if isChatLayout {
                         HStack(spacing: 8) {
                             Button { chooseFolder() } label: {
@@ -2984,7 +3028,7 @@ struct Panel: View {
                                 allFoldersEnabled && !automaticModel && engine != .deepseek ? tr("Все папки", "All folders") : tr("Правки в проекте", "Project edits"),
                                   systemImage: mode == "plan" ? "eye" : "pencil")
                                 .foregroundStyle(.secondary) }
-                        }.font(.caption).buttonStyle(.borderless)
+                        }.font(.system(size: 12, weight: .regular)).buttonStyle(.borderless)
                     } else if !imageMode { projectAccessSummary }
                     if let entry = retryableEdit {
                         Button(tr("Повторить правку в этой папке", "Retry edit in this folder")) { retryScopedEdit(entry) }
