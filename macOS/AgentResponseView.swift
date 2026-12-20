@@ -8,13 +8,56 @@ enum ResponseBlock: Equatable {
     case item(String, Int, String)
     case code(String, String)
     case separator
+    enum Column: Equatable { case left, center, right }
+    case table([Column], [[String]])
+
+    // Optional outer pipes. Escapes and code spans may contain literal pipes.
+    private static func cells(_ source: String) -> [String]? {
+        let line = source.trimmingCharacters(in: .whitespaces)
+        guard line.contains("|") else { return nil }
+        var rest = line[...]
+        var fields: [String] = []
+        var field = ""
+        var ticks = 0
+        if rest.first == "|" { rest.removeFirst() }
+        while let char = rest.popFirst() {
+            if char == "\\", let next = rest.popFirst() {
+                if next != "|" { field.append(char) }
+                field.append(next)
+            } else if char == "`" {
+                let more = rest.prefix { $0 == "`" }
+                let count = 1 + more.count
+                if ticks == 0 { ticks = count } else if ticks == count { ticks = 0 }
+                field.append(char)
+                field += more
+                rest = rest.dropFirst(more.count)
+            } else if char == "|", ticks == 0 {
+                fields.append(field.trimmingCharacters(in: .whitespaces))
+                field = ""
+            } else {
+                field.append(char)
+            }
+        }
+        if !field.isEmpty { fields.append(field.trimmingCharacters(in: .whitespaces)) }
+        return fields.isEmpty ? nil : fields
+    }
+
+    private static func columns(_ line: String, count: Int) -> [Column]? {
+        guard let markers = cells(line), markers.count == count,
+              markers.allSatisfy({ $0.wholeMatch(of: /:?-+:?/) != nil }) else { return nil }
+        return markers.map { marker in
+            guard marker.hasSuffix(":") else { return .left }
+            return marker.hasPrefix(":") ? .center : .right
+        }
+    }
+
 
     static func parse(_ response: String) -> [Self] {
         var blocks: [Self] = []
         var paragraph: [String] = []
         var quote: [String] = []
         var code: (fence: String, language: String, lines: [String])?
-        let lines = response.components(separatedBy: .newlines)
+        let lines = response.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines)
         let escaped = lines.contains {
             $0.trimmingCharacters(in: .whitespaces).hasPrefix("\\#") ||
             $0.range(of: #"^\s*(?:\\[*+-]|\d+\\\.)\s"#, options: .regularExpression) != nil
@@ -23,7 +66,10 @@ enum ResponseBlock: Equatable {
             if !paragraph.isEmpty { blocks.append(.paragraph(paragraph.joined(separator: "\n"))); paragraph = [] }
             if !quote.isEmpty { blocks.append(.quote(quote.joined(separator: "\n"))); quote = [] }
         }
-        for original in lines {
+        var index = 0
+        while index < lines.count {
+            let original = lines[index]
+            index += 1
             let line = escaped && code == nil
                 ? original.replacingOccurrences(of: #"\\([#*_`\[\]().+!-])"#, with: "$1", options: .regularExpression)
                 : original
@@ -47,6 +93,19 @@ enum ResponseBlock: Equatable {
                 if !paragraph.isEmpty { blocks.append(.paragraph(paragraph.joined(separator: "\n"))); paragraph = [] }
                 let text = String(clean.dropFirst()).trimmingCharacters(in: .whitespaces)
                 if !text.isEmpty { quote.append(text) }
+            } else if index < lines.count, lines[index].contains("-"),
+                      let header = cells(clean), let layout = columns(lines[index], count: header.count) {
+                flush()
+                index += 1
+                var rows = [header]
+                while index < lines.count {
+                    let next = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard !next.hasPrefix("```"), !next.hasPrefix("~~~"),
+                          let row = cells(next), row.count == header.count else { break }
+                    rows.append(row)
+                    index += 1
+                }
+                blocks.append(.table(layout, rows))
             } else if let heading = clean.wholeMatch(of: /(#{1,6})\s+(.+)/) {
                 flush()
                 blocks.append(.heading(heading.1.count, String(heading.2)))
@@ -70,7 +129,7 @@ enum ResponseBlock: Equatable {
     }
 }
 
-struct AgentResponseView: View {
+struct AgentResponseView: View, Equatable {
     let response: String
 
     var body: some View {
@@ -99,6 +158,8 @@ struct AgentResponseView: View {
                     }.padding(.leading, CGFloat(depth) * 14)
                 case let .code(language, text):
                     CodeBlockView(language: language, code: text)
+                case let .table(columns, rows):
+                    table(columns, rows)
                 case .separator:
                     Divider().padding(.vertical, 4)
                 }
@@ -117,6 +178,34 @@ struct AgentResponseView: View {
             return ["https", "http"].contains(url.scheme?.lowercased() ?? "")
                 ? .systemAction : .discarded
         })
+    }
+
+    private func table(_ columns: [ResponseBlock.Column], _ rows: [[String]]) -> some View {
+        ScrollView(.horizontal) {
+            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+                ForEach(rows.indices, id: \.self) { row in
+                    GridRow(alignment: .top) {
+                        ForEach(columns.indices, id: \.self) { column in
+                            let alignment: HorizontalAlignment = columns[column] == .left ? .leading :
+                                (columns[column] == .right ? .trailing : .center)
+                            inline(rows[row][column])
+                                .fontWeight(row == 0 ? .semibold : nil)
+                                .multilineTextAlignment(columns[column] == .left ? .leading :
+                                    (columns[column] == .right ? .trailing : .center))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: 300, alignment: Alignment(horizontal: alignment, vertical: .top))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .gridColumnAlignment(alignment)
+                        }
+                    }
+                    .background(Color.secondary.opacity(row == 0 ? 0.15 : (row.isMultiple(of: 2) ? 0.055 : 0)))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.25)))
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func inline(_ source: String) -> Text {

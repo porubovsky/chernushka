@@ -13,6 +13,15 @@ final class DeepSeekTools {
     var tests: [PytestRun] = []
     private let consent: @MainActor (String, String) -> Bool
 
+    enum Review { case deny, once, commandsForTask }
+    private var commandsForTask = false
+    private var review: (@MainActor (String, String, Bool) -> Review)?
+
+    convenience init(folder: String, writable: Bool, review: @escaping @MainActor (String, String, Bool) -> Review) {
+        self.init(folder: folder, writable: writable) { _,_ in false }
+        self.review = review
+    }
+
     init(folder: String, writable: Bool, consent: @escaping @MainActor (String, String) -> Bool) {
         root = URL(fileURLWithPath: folder, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         self.writable = writable
@@ -68,8 +77,16 @@ final class DeepSeekTools {
         guard !pending.isEmpty || command != nil else { return }
         guard !declined else { throw Failure() }
         var preview = patches.map { $0.path + "\n" + ($0.diff ?? "") }.joined(separator: "\n\n")
+        try Task.checkCancellation()
+        if command != nil && commandsForTask && pending.isEmpty { return }
+        let askCommand = command != nil && !commandsForTask
         if let command { preview = command + tr("\nЛокальная команда вне песочницы. Вывод будет отправлен выбранной модели.", "\nLocal command outside the sandbox. Output goes to the selected model.") + "\n\n" + preview }
-        guard consent(root.path, preview) else { declined = true; throw CancellationError() }
+        let decision = review?(root.path, preview, askCommand) ?? (consent(root.path, preview) ? .once : .deny)
+        switch decision {
+        case .deny: declined = true; throw CancellationError()
+        case .commandsForTask: if askCommand && writable { commandsForTask = true }
+        case .once: break
+        }
         try Task.checkCancellation()
         func checked(_ path: String) throws -> URL {
             let url = try resolve(path)

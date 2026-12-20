@@ -188,7 +188,7 @@ sealed partial class WorkspaceWindow : Window
         gatewayRetry=settings.GatewayRetry;
         InstallWorkspaceStyles();
 
-        Title = "Chernushka 4.1";
+        Title = "Chernushka 4.2";
         Width = 1160;
         Height = 800;
         MinWidth = 800;

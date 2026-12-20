@@ -1,9 +1,80 @@
 """One local fixture for the macOS and Windows API clients. No provider credentials."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-import json,sys
+import json,sys,time
 
 class Handler(BaseHTTPRequestHandler):
+    def live(self, data):
+        anthropic = self.path == '/v1/messages'
+        assert anthropic or self.path == '/v1/chat/completions'
+        result = any(m.get('role') == 'tool' or
+                     (isinstance(m.get('content'), list) and
+                      any(b.get('type') == 'tool_result' for b in m['content']))
+                     for m in data['messages'])
+        tool = data['model'] == 'fixture-live-tools' and not result
+        if tool:
+            for t in data["tools"]:
+                assert "progress" in (t["input_schema"] if anthropic else t["function"]["parameters"])["properties"]
+            assert {t.get("function",t)["name"] for t in data["tools"]} == {"read_file","list_files"}
+        if result:
+            assert "on-disk-745" in str(data["messages"][-1])
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+
+        def send(obj):
+            event = 'event: ' + obj['type'] + '\n' if anthropic else ''
+            payload = obj if isinstance(obj, str) else json.dumps(obj)
+            self.wfile.write(f'{event}data: {payload}\n\n'.encode())
+            self.wfile.flush()
+
+        def chunk(delta, finish=None):
+            send(dict(choices=[dict(index=0, delta=delta, finish_reason=finish)]))
+
+        def text(value):
+            if anthropic:
+                send(dict(type='content_block_delta', index=0, delta=dict(type='text_delta', text=value)))
+            else:
+                chunk(dict(content=value))
+
+        if anthropic:
+            send(dict(type='message_start', message=dict(id='msg_c', type='message', role='assistant',
+                      model=data['model'], content=[], usage=dict(input_tokens=2, output_tokens=0))))
+            block = dict(type='tool_use', id='c', name='read_file', input={}) if tool else dict(type='text', text='')
+            send(dict(type='content_block_start', index=0, content_block=block))
+        else:
+            chunk(dict(role='assistant'))
+        if tool:
+            for i, part in enumerate(('{"progress":"Checking files","path":"te', 'st.txt"}')):
+                if anthropic:
+                    send(dict(type='content_block_delta', index=0,
+                              delta=dict(type='input_json_delta', partial_json=part)))
+                else:
+                    call = dict(index=0, function=dict(arguments=part))
+                    if i == 0:
+                        call.update(id='c', type='function')
+                        call['function']['name'] = 'read_file'
+                    chunk(dict(tool_calls=[call]))
+        else:
+            if not anthropic:
+                chunk(dict(reasoning_summary='Visible summary'))
+            text('First')
+            if data['model'] == 'fixture-broken':
+                return
+            time.sleep(1)
+            text(' answer')
+        if anthropic:
+            send(dict(type='content_block_stop', index=0))
+            send(dict(type='message_delta', delta=dict(stop_reason='tool_use' if tool else 'end_turn'),
+                      usage=dict(output_tokens=1)))
+            send(dict(type='message_stop'))
+        else:
+            chunk({}, 'tool_calls' if tool else 'stop')
+            send(dict(choices=[], usage=dict(prompt_tokens=2, completion_tokens=1, total_tokens=3)))
+            send('[DONE]')
+
     def do_POST(self):
         if self.headers.get('Transfer-Encoding')=='chunked':
             body=bytearray()
@@ -16,6 +87,27 @@ class Handler(BaseHTTPRequestHandler):
         else:
             data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         scenario=data['model']
+        if data.get('stream') is True and scenario in ('fixture-live', 'fixture-broken', 'fixture-live-tools'):
+            return self.live(data)
+        if scenario in ('role-planner','role-worker'):
+            assert 'tools' not in data or not data['tools']
+            assert len(data['messages'])==1
+            if scenario=='role-planner':
+                assert self.path=='/v1/chat/completions'
+                answer=json.dumps({'tasks':[{'slot':1,'task':'verify syntax'}]})
+                reply={'choices':[{'message':{'content':answer},'finish_reason':'stop'}]}
+            else:
+                assert self.path=='/v1/messages'
+                text=data['messages'][0]['content']
+                assert 'verify syntax' in text and 'private-input' not in text
+                reply={'content':[{'type':'text','text':'validated'}],'stop_reason':'end_turn'}
+            body=json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if scenario.startswith('fixture-'):
             case=scenario[8:]
             status=int(case) if case.isdigit() else 200

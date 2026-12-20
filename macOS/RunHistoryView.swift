@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RunHistoryView: View {
     @ObservedObject var store: HistoryStore
+    let readingOnly: Bool
     let open: (HistoryEntry) -> Void
     let canBrowseCodex: Bool
     let browseCodex: () -> Void
@@ -61,7 +62,7 @@ struct RunHistoryView: View {
                 NSWorkspace.shared.activateFileViewerSelecting([RoutingLog.url])
             }.disabled(!FileManager.default.fileExists(atPath: RoutingLog.url.path))
             if !store.entries.isEmpty {
-                Button(tr("Очистить историю…", "Clear history…"), role: .destructive) { confirmClear = true }
+                Button(tr("Очистить историю…", "Clear history…"), role: .destructive) { confirmClear = true }.disabled(readingOnly)
             }
         }
         .padding(18).frame(width: 810, height: 560)
@@ -80,7 +81,7 @@ struct RunHistoryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Button(tr("Открыть в окне", "Open in window")) { open(entry) }
+                    Button(tr("Открыть в окне", "Open in window")) { open(entry) }.disabled(readingOnly)
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(entry.response, forType: .string)
@@ -88,7 +89,7 @@ struct RunHistoryView: View {
                         .disabled(entry.response.isEmpty)
                         .help(tr("Копировать ответ", "Copy response"))
                     Spacer()
-                    Button(role: .destructive) { pendingDelete = entry.id } label: { Image(systemName: "trash") }
+                    Button(role: .destructive) { pendingDelete = entry.id } label: { Image(systemName: "trash") }.disabled(readingOnly)
                         .help(tr("Удалить запись", "Delete entry"))
                 }
                 HStack {

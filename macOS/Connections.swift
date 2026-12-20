@@ -15,6 +15,7 @@ struct Connection: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
     var provider = "openai", title = "OpenAI", `protocol` = "openai", baseURL = "https://api.openai.com/v1"
     var auth = "key", models: [String] = [], modelSource = "manual", capabilities: [String] = []
+    var projectFiles: Bool { capabilities.contains("tools") || capabilities.contains("files") }
     var rates: TokenRates?
     struct TokenRates: Codable, Equatable {
         let input, cached, output: Double
@@ -294,7 +295,17 @@ struct ProviderEditor:View {
                 TextField("Кэш",text:$prices[1])
                 TextField("Вывод",text:$prices[2])
             }
-            Toggle("Инструменты проекта с подтверждением команд",isOn:capability("tools"))
+            Toggle("Файлы проекта",isOn:Binding(get:{draft.projectFiles},set:{ enabled in
+                draft.capabilities.removeAll { $0 == "files" || $0 == "tools" }
+                if enabled { draft.capabilities.append("files") }
+            }))
+            if draft.projectFiles {
+                Text("Модель и её субагенты с этим подключением могут читать файлы выбранной папки. Правки в Build требуют подтверждения.").font(.caption)
+                Toggle("Команды с подтверждением",isOn:Binding(get:{draft.capabilities.contains("tools")},set:{ enabled in
+                    draft.capabilities.removeAll { $0 == "files" || $0 == "tools" }
+                    draft.capabilities.append(enabled ? "tools" : "files")
+                }))
+            }
             if draft.protocol == "openai" {
                 HStack {
                     Toggle("Ответ в JSON",isOn:capability("json"))

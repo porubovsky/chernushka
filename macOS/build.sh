@@ -26,8 +26,8 @@ target="$architecture-apple-macos13.0"
 swift_flags=(-swift-version 5)
 if [[ "${PORUBOT_PRIVATE_ROUTING_TEXT:-0}" == "1" ]]; then swift_flags+=(-D PRIVATE_ROUTING_TEXT); fi
 swiftc "${swift_flags[@]}" -enable-bare-slash-regex -target "$target" -parse-as-library \
-  "$here/DeepSeekTools.swift" "$here/WorkspaceTools.swift" "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/AgentResponseView.swift" \
-  "$here/Providers.swift" "$here/CodexConnection.swift" "$here/RolloutHistory.swift" "$here/TeamBridge.swift" "$here/CodexHistoryView.swift" \
+  "$here/DeepSeekTools.swift" "$here/WorkspaceTools.swift" "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/ChatStream.swift" "$here/AgentResponseView.swift" \
+  "$here/Providers.swift" "$here/CodexConnection.swift" "$here/RolloutHistory.swift" "$here/TeamBridge.swift" "$here/TeamRoles.swift" "$here/CodexHistoryView.swift" \
   "$here/HistoryStore.swift" "$here/RunHistoryView.swift" \
   "$here/ConnectionStatus.swift" "$here/Connections.swift" "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \
   -o "$app/Contents/MacOS/Chernushka"

@@ -625,15 +625,17 @@ enum Engine: String, CaseIterable {
 }
 
 struct CodexTeam {
-    let astra, luna, sol: String
-    init?(_ catalog:[String]) {
+    let leader, luna, sol: String
+    init?(_ catalog:[String],leader:String?=nil) {
         func latest(_ family:String) -> String? {
             catalog.filter { id in
                 id.wholeMatch(of:/gpt-[0-9]+(?:\.[0-9]+)?-(?:astra|luna|sol)/) != nil && id.hasSuffix("-"+family)
             }.max { $0.compare($1,options:.numeric) == .orderedAscending }
         }
-        guard let a=latest("astra") else {return nil}
-        astra=a; luna=latest("luna") ?? ""; sol=latest("sol") ?? ""
+        guard let a=leader ?? latest("astra") else {return nil}
+        self.leader=a
+        luna=latest("luna").flatMap{$0==a ? nil : $0} ?? ""
+        sol=latest("sol").flatMap{$0==a ? nil : $0} ?? ""
     }
 
     static let options=["-c","agents.enabled=true","-c","agents.max_concurrent_threads_per_session=2","-c","agents.max_depth=1"]
@@ -648,7 +650,7 @@ struct CodexTeam {
         let native=[(luna,"lookup"),(sol,"analysis")].compactMap { $0.0.isEmpty ? nil : $0.0+" "+$0.1 }.joined(separator:", ")
         let local=native.isEmpty ? "" : "Native read-only: "+native+"."
         return """
-        Astra: \(policy) Choose once without a separate planning call. Default solo for questions, small fixes or coupled work. Delegate only substantial independent work that saves time after review. Use the fewest helpers; one wave, no duplicates or nesting. \(local)
+        Coordinator: \(policy) Choose once without a separate planning call. Default solo for questions, small fixes or coupled work. Delegate only substantial independent work that saves time after review. Use the fewest helpers; one wave, no duplicates or nesting. \(local)
         \(TeamBridge.instructions(route,build:!plan))
         Give only minimal safe contracts. No secrets, private data, history or external actions by helpers. Batch checks, show failures only. Await and verify results, finish missing work yourself. Mention actual contributors briefly.
 
@@ -659,7 +661,7 @@ struct CodexTeam {
         if completed && status=="failed" {return tr("Ошибка вызова субагента","Subagent call failed")}
         switch tool {
         case "spawn_agent":
-            if !completed {return tr("Астра запускает помощника…","Astra is starting a helper…")}
+            if !completed {return tr("Оркестратор запускает помощника…","Starting a helper…")}
             return status=="completed" ? tr("Помощник запущен","Helper started") : nil
         case "wait","wait_agent":
             return completed ? tr("Ожидание завершено","Wait finished") : tr("Ожидаю помощников…","Waiting for helpers…")

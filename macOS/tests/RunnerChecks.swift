@@ -217,12 +217,57 @@ struct RunnerChecks {
             try FileManager.default.createDirectory(at:tmp,withIntermediateDirectories:true)
             defer {try? FileManager.default.removeItem(at:tmp)}
             try Data("on-disk-745".utf8).write(to:tmp.appendingPathComponent("test.txt"))
+            func member(_ model:String,_ transport:String)->TeamEndpoint {
+                let row=Connection(protocol:transport,baseURL:base,models:[model])
+                return TeamEndpoint(title:model,engine:.compatible,model:model,account:false,executable:"",
+                                    base:base,connection:row,key:"fixture-only")
+            }
+            let leadRunner=Runner()
+            var report=""
+            leadRunner.coordinate(lead:member("role-planner","openai"),workers:[member("role-worker","anthropic")],
+                                  request:"private-input",plan:false,timeout:10) { brief,_ in report=brief }
+            try await wait("API team",seconds:12){!leadRunner.working}
+            precondition(report.contains("validated"),leadRunner.teamReport.joined(separator:" | "))
+            print("PASS OpenAI-compatible coordinator and Anthropic worker over loopback")
             for transport in ["openai","anthropic"] {
                 let row=Connection(protocol:transport,baseURL:base,capabilities:["tools","json","reasoning"],maxTokens:768)
+                for scenario in ["fixture-live","fixture-live-tools","fixture-broken"] {
+                    let stream = Runner()
+                    stream.chat(base:base,key:"fixture-only",model:scenario,prompt:"Live",original:"Live",folder:tmp.path,
+                                timeout:10,connection:row,tools:DeepSeekTools(folder:tmp.path,writable:false){_,_ in false})
+                    if scenario != "fixture-broken" {
+                        try await wait("live " + transport + scenario) { stream.response == "First" && stream.working }
+                        if transport == "openai" { precondition(stream.thinking.hasSuffix("Visible summary")) }
+                    }
+                    try await wait("stream completion") { !stream.working }
+                    if scenario == "fixture-broken" {
+                        precondition(stream.completedEntry == nil)
+                    } else {
+                        precondition(stream.completedEntry?.response == "First answer",stream.status)
+                        precondition(stream.usage?.output_tokens == (scenario == "fixture-live-tools" ? 2 : 1))
+                        if scenario == "fixture-live-tools" { precondition(stream.activity.contains { $0.message.contains("test.txt") }) }
+                    }
+                    print("PASS SSE",transport,scenario)
+                }
+                let helper = Runner()
+                var files = row
+                files.capabilities = ["files"]
+                let endpoint = TeamEndpoint(title:"helper",engine:.compatible,model:"fixture-live-tools",account:false,
+                                            executable:"",base:base,connection:files,key:"fixture-only")
+                endpoint.submit("inspect",to:helper,folder:"",timeout:10,projectFolder:tmp.path)
+                try await wait("read-only API helper",seconds:8) { !helper.working }
+                precondition(helper.thinking.contains("Checking files"))
+                precondition(helper.response == "First answer" && helper.activity.contains { $0.message.contains("test.txt") })
+                files.capabilities = []
+                precondition(!files.projectFiles)
+                print("PASS read-only API helper",transport)
                 let api=Runner()
                 api.chat(base:base,key:"fixture-only",model:"gemini-4-neon",prompt:"Код?",original:"Код?",folder:tmp.path,timeout:10,connection:row,prior:past,scope:"A",tools:DeepSeekTools(folder:tmp.path,writable:false){_,_ in false})
                 while api.working {try await Task.sleep(nanoseconds:10_000_000)}
                 if transport=="openai" {precondition(api.thinking=="Summary ***" && api.completedEntry?.thinking==api.thinking)}
+                precondition(api.activity.contains { $0.message.contains("test.txt") })
+                precondition(!api.activity.contains { $0.message.contains("fixture-only") || $0.message.contains("on-disk-745") })
+                precondition(api.activity.last?.message == api.status)
                 precondition(api.response=="931 · on-disk-745 · ***",api.status)
                 for (id,kind) in [("401","auth"),("403","auth"),("429","quota"),("504","timeout"),("invalid","protocol"),("partial","partial")] {
                     let check=Runner()
@@ -530,6 +575,42 @@ struct RunnerChecks {
             try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
             return file.path
         }
+        do {
+            let allocation = #"{"tasks":[{"slot":1,"task":"check graph"},{"slot":2,"task":"check dates"}]}"#
+            let invalid = #"{"tasks":[{"slot":1,"task":"a"},{"slot":1,"task":"b"},{"slot":0,"task":"zero"},{"slot":3,"task":"c"},{"slot":2,"task":" "}]}"#
+            precondition(TeamPlan.parse(invalid,count:2)==[TeamPlan.Job(slot:1,task:"a")])
+            precondition(TeamPlan.parse("not json",count:2).isEmpty)
+            precondition(CodexTeam(["gpt-6-luna"],leader:"gpt-6-luna")?.leader=="gpt-6-luna")
+            precondition(CodexTeam(["gpt-6-luna"],leader:"gpt-6-luna")?.luna=="")
+            let json=try JSONSerialization.data(withJSONObject:["type":"result","is_error":false,"result":allocation])
+            let leadPath=try fixture("lead", """
+                cat >/dev/null
+                case "$*" in *"--model lead-x"*) ;; *) exit 2 ;; esac
+                printf '%s\\n' '\(String(decoding:json,as:UTF8.self))'
+                """)
+            let workerPath=try fixture("member", #"""
+                case "$*" in *"--model helper-a"*|*"--model helper-b"*) ;; *) exit 2 ;; esac
+                case "$(cat)" in *"private-input"*) exit 3 ;; *"check graph"*) label=GRAPH ;; *"check dates"*) label=DATES ;; *) exit 4 ;; esac
+                printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$label"
+                printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+                """#)
+            func endpoint(_ m:String,_ path:String,_ engine:Engine)->TeamEndpoint {
+                TeamEndpoint(title:m,engine:engine,model:m,account:true,executable:path,base:"",connection:nil,key:"")
+            }
+            let lead=endpoint("lead-x",leadPath,.claude)
+            let members=["helper-a","helper-b"].map{endpoint($0,workerPath,.codex)}
+            let manager=Runner()
+            var brief=""
+            manager.coordinate(lead:lead,workers:members,request:"private-input",plan:false,timeout:10) { text,_ in brief=text }
+            try await wait("custom team",seconds:12){!manager.working}
+            precondition(brief.contains("GRAPH") && brief.contains("DATES") && manager.teamReport.count==3,manager.teamReport.joined(separator:" | "))
+            precondition(manager.completedEntry==nil)
+            manager.coordinate(lead:lead,workers:members,request:"private-input",plan:true,timeout:10) { _,_ in preconditionFailure("cancelled team resumed") }
+            manager.stop()
+            try await wait("team stop",seconds:5){!manager.working}
+            print("PASS custom non-Astra lead, selected worker models, task isolation, cancellation")
+        }
+
         func start(_ runner: Runner, at path: String, engine: Engine = .codex,
                    prompt: String? = "Test task", key: String = "", timeout: Int = 8) {
             runner.start(engine: engine, path: path, folder: folder.path, key: key,
@@ -589,6 +670,11 @@ struct RunnerChecks {
         let detachedOutput = try fixture("detached-output", """
             printf '%s\n' '{"type":"thread.started","thread_id":"\(id)"}'
             printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"A visible summary"}}'
+            printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking changes"}}'
+            printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Inspecting project"}}'
+            printf '%s\n' '{"type":"item.started","item":{"type":"command_execution","command":"/bin/zsh -lc \\"git diff -- private-arg\\""}}'
+            printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"git diff -- private-arg","exit_code":0}}'
+            printf '%s\n' '{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"/tmp/project/Example.swift"}]}}'
             printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"First message"}}'
             /bin/sleep 1
             (/bin/sleep 6) &
@@ -596,6 +682,11 @@ struct RunnerChecks {
             """)
         start(runner, at: detachedOutput)
         try await wait("live response") { runner.working && runner.response == "First message" }
+        let liveEvents = runner.activity.map { $0.message }
+        precondition(liveEvents.contains("Checking changes") && liveEvents.contains("Inspecting project"))
+        precondition(liveEvents.contains { $0.contains("git diff") && $0.contains("exit 0") })
+        precondition(liveEvents.contains { $0.contains("Example.swift") })
+        precondition(!liveEvents.contains { $0.contains("private-arg") || $0.contains("/tmp/project") })
         try await wait("completion with inherited stdout", seconds: 3) { !runner.working }
         precondition(runner.status == tr("Завершено", "Done"))
         precondition(runner.usage == nil)
@@ -777,6 +868,22 @@ struct RunnerChecks {
         precondition(retained == invalid)
         print("PASS history reload, deletion, private permissions, and damaged file preservation")
 
+        do {
+            let blocks = ResponseBlock.parse("""
+            Текст
+            | Метрика | Соло | Последовательно | Параллельно |
+            |---|---:|:---:|---:|
+            | Время | **92,8 с** | 162,5 с | 118,9 с |
+            | Токены | 63 217 | 171 502 | 143 324 |
+            После
+            """)
+             guard blocks.count == 3, case let .table(cols, rows) = blocks[1] else { fatalError() }
+             precondition(cols == [.left,.right,.center,.right] && rows.count == 3)
+             precondition(String(AgentResponseView.linkedText(rows[1][1])!.characters) == "92,8 с")
+             precondition(ResponseBlock.parse("A|B\r\n:-|-:\r\na\\|b|`c|d`") == [.table([.left,.right],[["A","B"],["a|b","`c|d`"]])])
+             precondition(ResponseBlock.parse("```\na|b\n---|---\n```") == [.code("","a|b\n---|---")])
+        }
+        print("PASS benchmark Markdown tables and literal pipes")
         let markdown = ResponseBlock.parse("> Quote\n> More\n\n````swift\nlet value = 1\n```\n````")
         precondition(markdown == [.quote("Quote\nMore"), .code("swift", "let value = 1\n```")])
         print("PASS rendered quotes and matching Markdown code fences")
@@ -841,6 +948,20 @@ struct RunnerChecks {
         precondition(!names.contains("run_command"))
         let cmd = try await writer.perform("run_command",["program":"printf","arguments":["%s","literal *"]])
         precondition(cmd.contains("literal *"))
+        var prompts = [Bool]()
+        let reviewed = DeepSeekTools(folder: folder.path, writable: true, review: { _,_,command in
+            prompts.append(command)
+            return command ? .commandsForTask : .deny
+        })
+        let commandArgs: [String:Any] = ["program":"printf","arguments":["ok"]]
+        for _ in 0..<2 { _ = try await reviewed.perform("run_command",commandArgs) }
+        precondition(prompts == [true])
+        _ = try await reviewed.perform("edit_file",["path":"not-written.txt","old_text":"","new_text":"x"])
+        do { try reviewed.flush(); fatalError() } catch is CancellationError {}
+        precondition(prompts == [true,false])
+        let fresh = DeepSeekTools(folder: folder.path,writable:true,review:{ _,_,_ in .deny })
+        do { _ = try await fresh.perform("run_command",commandArgs); fatalError() } catch is CancellationError {}
+        print("PASS per-task command approval, edit review and reset")
         print("PASS DeepSeek large UTF-8 files and literal arguments")
         print("PASS native DeepSeek batch, read-only, path protection, refusal and conflict")
     }
