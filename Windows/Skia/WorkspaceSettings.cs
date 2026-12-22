@@ -33,7 +33,7 @@ sealed partial class WorkspaceWindow
         return await dialog.ShowDialog<MissingCliChoice>(this);
     }
 
-    private bool EnabledForAuto(Engine engine,bool account) =>
+    private bool ConnectionEnabled(Engine engine,bool account) =>
         connections.Enabled(engine,account,UsesCliAccount(engine));
 
     private async Task ConnectionSettings()
@@ -61,11 +61,11 @@ sealed partial class WorkspaceWindow
             }
             foreach(bool cli in new[]{true,false}) {
                 var toggle=new CheckBox{Content=cli?T("подписка CLI","CLI subscription"):T("ключ API","API key"),
-                    IsChecked=EnabledForAuto(Engine,cli)};
+                    IsChecked=ConnectionEnabled(Engine,cli)};
                 toggle.Click+=(_,_)=>{
                     try {connections.Enable(Engine,cli,toggle.IsChecked==true);RefreshRoutingCatalog();}
                     catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {
-                        toggle.IsChecked=EnabledForAuto(Engine,cli);help.Text="Проверьте connections.json";
+                        toggle.IsChecked=ConnectionEnabled(Engine,cli);help.Text="Проверьте connections.json";
                     }
                 };
                 panel.Children.Add(toggle);

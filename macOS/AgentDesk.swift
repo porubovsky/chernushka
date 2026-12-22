@@ -290,7 +290,6 @@ struct Panel: View {
         cancelConversationLoad()
         transferredTurns = []
         importedTurns = []
-        pendingPytestOffer = nil
         searchText = ""
         searching = false
         repeatLast = nil
@@ -727,261 +726,10 @@ struct Panel: View {
         editedPrompt = nil
     }
 
-    private func routingPrice(_ provider: Engine, model: String) -> Double? {
-
-        return LocalRouting.referenceCost(provider: provider, id: model)
-    }
-
-    private enum RouteDecision { case currentRequest, withContext, keepCurrent }
-
-    private func confirmAutoRoute(_ provider: Engine, model: String, simple: Bool, canShare: Bool,
-                                  current: String, restoreTask: Bool = false, repeatedFailure: Bool = false) -> RouteDecision? {
-        if provider != .compatible && current.hasPrefix(provider.rawValue + " · ") { return canShare ? .withContext : .currentRequest }
-        let alert = NSAlert()
-        alert.messageText = tr("Авто · подбор модели", "Auto · model selection")
-        let upgrade = simple && !repeatedFailure && !restoreTask && LocalRouting.quality(provider: provider, id: model) != .economical
-            ? tr("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
-                 "An economy model is unavailable. A higher-tier model was selected.\n\n") : ""
-        let label = model.isEmpty ? tr("По умолчанию", "Default") : model
-        let estimate = routingPrice(provider, model: model).map {
-            let dollars = String(format: "$%.6f", $0)
-            return tr("Ориентир за 1 000 входных и 300 выходных токенов: \(dollars).\n",
-                      "Reference for 1,000 input and 300 output tokens: \(dollars).\n")
-        } ?? ""
-        let rationale = repeatedFailure
-            ? tr("Те же тесты упали повторно. Предлагаю более сильную модель.\n\n",
-                 "The same tests failed again. A stronger model is available.\n\n") : ""
-        alert.informativeText = provider.rawValue + " · " + label + "\n\n" + rationale + upgrade + estimate +
-            tr("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
-               "The task cost is unknown. The CLI may call the model more than once during a task.") +
-            (canShare ? "\n" + tr("Выбери, приложить ли контекст разговора.",
-                                 "Choose whether to include conversation context.") : "")
-        alert.addButton(withTitle: restoreTask ? tr("Возобновить первую задачу", "Resume first task")
-            : canShare ? tr("Только текущий запрос", "Current request only") : tr("Запустить задачу", "Run task"))
-        alert.addButton(withTitle: tr("Отмена", "Cancel"))
-        let keep = alert.addButton(withTitle: tr("Остаться на текущей модели", "Keep current model"))
-        keep.toolTip = current
-        if canShare && !restoreTask { alert.addButton(withTitle: tr("Запустить с контекстом", "Run with context")) }
-        let result = alert.runModal()
-        switch result {
-        case .alertFirstButtonReturn: return restoreTask ? .withContext : .currentRequest
-        case .alertThirdButtonReturn: return .keepCurrent
-        default:
-            let withContext = NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1
-            return canShare && result.rawValue == withContext ? .withContext : nil
-        }
-    }
-
-    private var lastConversationRoute: (Engine, String)? {
-        if let selection = selectedSession { return (selection.provider, selection.model ?? "") }
-        guard let turn = chatTurns.last(where: { !$0.response.isEmpty }), let provider = Engine(rawValue: turn.engine) else { return nil }
-        return (provider, turn.model)
-    }
-
-    private func continueManually(_ prompt: String, on route: (Engine, String), routingID: UUID? = nil) {
-        let lastScope=chatTurns.last?.connectionID
-        let previous=connections.available.first{$0.scope==lastScope}
-        if route.0 == .compatible && lastScope != nil && previous == nil && lastScope != AppsGateway.scope(apiBase,token:apiKey) {
-            runner.status="Подключение прошлого диалога недоступно";return
-        }
-        let choice = UnifiedModel(provider: route.0, name: route.1, id: route.1,connectionID:previous?.id)
-        if route.0 != engine {
-            pendingAutoRun = (prompt, choice, mode, true, false, routingID, nil, false, nil)
-            switchAgentProvider(to: route.0)
-            return
-        }
-        model = route.1
-        launch(prompt, routed: choice, scopedRetry: true, autoConsent: true, routingID: routingID)
-    }
-
-    private struct PytestOffer {
-        let conversation: UUID
-        let task: LocalRouting.TaskState
-        let tests: PytestRun
-        let model: UnifiedModel
-    }
-
-    private struct TaskResume {
-        let route: HistoryEntry
-        let turns: [HistoryEntry]
-    }
-
     private func launch(_ prompt: String?, routed: UnifiedModel? = nil, preservedMode: String? = nil,
-                        scopedRetry: Bool = false, autoConsent: Bool? = nil, quickGreeting: Bool = false,
-                        routingID: UUID? = nil, taskState: LocalRouting.TaskState? = nil, escalation: Bool = false, taskResume: TaskResume? = nil, pytestOffer: PytestOffer? = nil, previewOnly: Bool = false) {
+                        scopedRetry: Bool = false) {
         if let prompt, prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
-        if previewOnly && (imageMode || scopedRetry || routed != nil || prompt == nil) { return }
         if !imageMode, prompt != nil, loadingConversation { return }
-        if !imageMode, !scopedRetry, automaticModel || previewOnly, routed == nil, let prompt {
-            if let path=codexExecutable, enabled(.codex,true), codexCatalog == nil, checkedCodexPath != path {
-                guard !checkingSubscription else {return}
-                checkingSubscription=true
-                let source=conversationID, workspace=folder
-                runner.status=tr("Проверяю подписку Codex…","Checking Codex subscription…")
-                Task { @MainActor in
-                    await refreshUnifiedModels()
-                    checkingSubscription=false
-                    guard source==conversationID, workspace==folder, !runner.working, !imageMode,
-                          automaticModel || previewOnly, checkedCodexPath==path else {return}
-                    launch(prompt,pytestOffer:pytestOffer,previewOnly:previewOnly)
-                }
-                return
-            }
-            let task = prompt
-            let turns = chatTurns
-            let firstID = LocalRouting.returnsToFirstTask(task) ? turns.first(where: { $0.routingTask != nil })?.routingTask?.id : nil
-            let firstTurns = firstID.map { id in turns.filter { $0.routingTask?.id == id } } ?? []
-            let target = firstTurns.last
-            let resume = target.map { TaskResume(route: $0, turns: firstTurns) }
-            let decision = pytestOffer.map { offer in
-                LocalRouting.TurnDecision(task: offer.task, kind: offer.task.kind, reason: "repeated_pytest_output")
-            } ?? LocalRouting.taskDecision(task, state: turns.reversed().compactMap(\.routingTask).first,
-                                           previous: Array(turns.suffix(12)).map(\.prompt),
-                                           firstTask: target?.routingTask)
-            let kind = decision.kind
-            let id: UUID? = previewOnly ? nil : UUID()
-            var classification: [String: Any] = ["taskClass": String(describing: kind),
-                                                 "inputBytes": task.utf8.count, "availableTurns": turns.count,
-                                                 "reason": decision.reason]
-            classification["taskID"] = decision.task?.id.uuidString
-            if decision.reason == "retry_same_agent" || decision.reason == "repeated_test_failure" {
-                classification["attempt"] = decision.reason == "retry_same_agent" ? 1 : 2
-            }
-            classification.merge(RoutingLog.text(prompt, secrets: routingSecrets)) { first, _ in first }
-            RoutingLog.write(id, "classified", classification)
-            guard kind != .unclear else {
-                RoutingLog.write(id, "needs_clarification")
-                if previewOnly { routeNote = tr("Недостаточно данных или нет подходящей модели.", "Insufficient information or no matching model."); return }
-                runner.status = decision.reason == "task_not_found"
-                    ? tr("Авто · в этой переписке нет сохранённой первой задачи.", "Auto · there is no saved first task in this conversation.")
-                    : tr("Авто · что нужно исправить или сделать?", "Auto · what should I fix or do?")
-                return
-            }
-            let previous = resume.flatMap { saved in Engine(rawValue: saved.route.engine).map { ($0, saved.route.model) } }
-                ?? lastConversationRoute
-            let blocked = previous.map { !LocalRouting.allowedInAuto($0.0, $0.1) } ?? false
-            let current = previous.flatMap { route -> UnifiedModel? in
-                if route.0 == .compatible,let scope=(target ?? turns.last)?.connectionID {
-                    if let row=connections.available.first(where:{$0.scope==scope && $0.models.contains(route.1)}) {
-                        guard !blocked, !LocalRouting.isCoding(task) || row.projectFiles,
-                              row.protocol != "gateway" || LocalRouting.gatewayQuality(route.1) != nil else {return nil}
-                        return .init(provider:.compatible,name:row.title+" · "+route.1,id:route.1,connectionID:row.id)
-                    }
-                    guard scope==AppsGateway.scope(apiBase,token:apiKey) else {return nil}
-                }
-                if let auth=route.0.authMode(for:(target ?? turns.last)?.connectionID) {
-                    guard !blocked, !auth || (quotaUntil[route.0] ?? .distantPast)<=Date() else {return nil}
-                    return unifiedModels.first{$0.provider==route.0 && $0.account==auth && $0.id==route.1}
-                }
-                guard !blocked, route.0 == .compatible || enabled(route.0,subscription(route.0)), route.0 != .compatible || (gatewayConnected && gatewayModels.contains(route.1) && LocalRouting.gatewayQuality(route.1) != nil), (quotaUntil[route.0] ?? .distantPast) <= Date(), isConnected(route.0), route.0 != .gemini || !LocalRouting.retiredGeminiModel(route.1) else { return nil }
-                let id = route.0 == .codex && codexCLIAccount ? LocalRouting.codexModel(route.1, account: true, automatic: true, available: Set(codexModels.map(\.id))) : route.1
-                return .init(provider: route.0, name: id, id: id, account:route.0.supportsAccount ? subscription(route.0):nil)
-            }
-            if resume != nil && current == nil && !blocked {
-                RoutingLog.write(id, "restore_unavailable")
-                if previewOnly { routeNote = tr("Недостаточно данных или нет подходящей модели.", "Insufficient information or no matching model."); return }
-                runner.status = tr("Авто · подключи провайдера первой задачи.", "Auto · reconnect the provider for the first task.")
-                return
-            }
-            let repeatedTests = ["repeated_test_failure", "repeated_pytest_output"].contains(decision.reason)
-            let failureEscalation = decision.reason == "reported_failure" || repeatedTests
-            let quality: LocalRouting.Quality? = previous.flatMap { route in
-                if route.0 == .codex && (current?.account ?? codexCLIAccount) { return LocalRouting.subscriptionQuality(route.1) ?? .standard }
-                let label = route.0 == .gemini ? geminiCatalog.first { $0.selector == route.1 }?.label ?? "" : ""
-                return LocalRouting.quality(provider: route.0, id: route.1, label: label)
-            }
-            let minimum = blocked ? (decision.escalates ? 1 : 0) : decision.keepsRoute && previous != nil
-                ? quality?.rawValue ?? (kind == .simple ? 0 : 1)
-                : LocalRouting.minimumQuality(decision, current: quality)
-            let ranked: UnifiedModel?
-            if decision.keepsRoute, current != nil {
-                ranked = current
-                RoutingLog.write(id, "ranking_skipped", ["reason": decision.reason])
-            } else if decision.escalates, current != nil, quality == nil {
-                ranked = failureEscalation ? nil : current
-                RoutingLog.write(id, "ranking_skipped", ["reason": "unrated_current_model"])
-            } else {
-                ranked = localModel(for: kind, routingID: id, minimumQuality: minimum,
-                                    escalating: decision.escalates, repeatedTests: repeatedTests, text: decision.keepsRoute ? "" : task)
-            }
-            if ranked == nil && failureEscalation {
-                RoutingLog.write(id, "escalation_unavailable")
-                if previewOnly { routeNote = tr("Недостаточно данных или нет подходящей модели.", "Insufficient information or no matching model."); return }
-                runner.status = tr("Авто · нет доступной модели более высокого класса.", "Auto · no higher-tier model is available.")
-                return
-            }
-            guard let candidate = ranked ?? (decision.escalates ? current : nil) else {
-                let available = unifiedModels
-                let empty = available.isEmpty
-                let tools = !empty && LocalRouting.isCoding(task) && !available.contains { choice in
-                    guard choice.provider == .compatible else { return true }
-                    guard let id = choice.connectionID else { return gatewayFiles }
-                    return connections.available.contains { $0.id == id && $0.projectFiles }
-                }
-                let reason = empty ? "no-connections" : tools ? "tools-unavailable":"no-matching-tier"
-                RoutingLog.write(id, "no_candidate",["reason":reason])
-                let info = empty ? "Авто · нет включённых подключений. Проверьте CLI, вход и ключи." : tools ? "Авто · включите инструменты проекта в подключении." : "Авто · нет модели подходящего класса."
-                if previewOnly {routeNote=info} else {runner.status=info}
-                return
-            }
-            if ranked == nil { RoutingLog.write(id, "escalation_unavailable") }
-            if previewOnly {
-                let reason: String
-                if decision.keepsRoute && current != nil { reason = tr("Продолжение текущей задачи", "Continuing the active task") }
-                else if decision.escalates { reason = tr("Запрошена более сильная модель", "A stronger model was requested") }
-                else if kind == .complex { reason = tr("Сложная задача", "Complex task") }
-                else if kind == .working { reason = tr("Работа с проектом", "Project task") }
-                else { reason = tr("Простой запрос", "Simple request") }
-                let name = candidate.id.isEmpty ? tr("По умолчанию", "Default") : candidate.id + (candidate.direct ? " · API" : "")
-                routeNote = candidate.provider.rawValue + " · " + (candidate.account == nil ? name : candidate.label) + "\n" + reason
-                return
-            }
-            let quick = !decision.keepsRoute && LocalRouting.isGreeting(task) &&
-                LocalRouting.quality(provider: candidate.provider, id: candidate.id) == .economical
-            let nativeContext = candidate.provider == engine && !selectedSessionID.isEmpty
-            let canShare = nativeContext || !chatTurns.isEmpty || runner.completedEntry.map {
-                !$0.isImage && !$0.response.isEmpty && SavedSession.workspace($0.folder) == SavedSession.workspace(folder)
-            } == true
-            var consent = !quick && !decision.resetsContext
-            RoutingLog.write(id, "proposed", ["provider": candidate.provider.rawValue, "model": RoutingLog.model(candidate.id),
-                                             "quickGreeting": quick])
-            let targetScope = candidate.connectionID.flatMap { key in connections.available.first{$0.id==key}?.scope } ?? AppsGateway.scope(apiBase,token:apiKey)
-            let previousScope=turns.last?.connectionID
-            let continuingPaid = decision.keepsRoute && current?.source == candidate.source && previousScope != nil
-            let paidSwitch = !continuingPaid && candidate.account != true && (quotaUntil.values.contains(where:{$0>Date()}) ||
-                previousScope?.hasPrefix("cli-")==true)
-            if paidSwitch && !confirmPaid(candidate) {return}
-            let changedAPI = (candidate.provider == .compatible && previousScope != targetScope) ||
-                (candidate.provider.authMode(for:previousScope).map{$0 != candidate.account} ?? false)
-            if paidSwitch {consent=shareFallbackContext}
-            if !paidSwitch, let current = lastConversationRoute,
-               changedAPI || LocalRouting.routeChanged(from: current, to: candidate.provider, model: candidate.id) {
-                guard let decision = confirmAutoRoute(candidate.provider, model: candidate.label,
-                                                      simple: kind == .simple, canShare: canShare && !quick && !decision.resetsContext,
-                                                      current: current.0.rawValue + " · " + current.1,
-                                                      restoreTask: resume != nil,
-                                                      repeatedFailure: repeatedTests) else {
-                    RoutingLog.write(id, "cancelled")
-                    return
-                }
-                RoutingLog.write(id, "switch_decision", ["choice": String(describing: decision),
-                                                        "previousProvider": current.0.rawValue, "previousModel": RoutingLog.model(current.1)])
-                if decision == .keepCurrent { continueManually(prompt, on: current, routingID: id); return }
-                consent = decision == .withContext
-            }
-            if candidate.provider == .compatible {selectedAPI=candidate.connectionID}
-            let changingAuth = candidate.account.map{$0 != subscription(candidate.provider)} ?? false
-            activate(candidate)
-            if candidate.provider != engine || changingAuth {
-                ensureConversation(prompt: prompt)
-                pendingAutoRun = (prompt, candidate, mode, consent, quick, id, decision.task, decision.escalates, resume)
-                switchAgentProvider(to: candidate.provider)
-                return
-            }
-            launch(prompt, routed: candidate, autoConsent: consent, quickGreeting: quick, routingID: id,
-                   taskState: decision.task, escalation: decision.escalates, taskResume: resume)
-            return
-        }
         if prompt != nil, !accountMode, rememberAPIKeys, changedKeys.contains(engine) { saveCurrentKey() }
         if imageMode, prompt != nil {
             guard let provider = imageProvider else { return }
@@ -1004,30 +752,27 @@ struct Panel: View {
         let apiID = routed == nil ? selectedAPI : routed?.connectionID
         let custom = engine == .compatible ? connections.available.first{$0.id==apiID} : nil
         if engine == .compatible && apiID != nil && custom == nil {runner.status="Подключение отключено";return}
-        let selectedAutomatically = routed?.id
-        let name = selectedAutomatically ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let retryModel = routed?.id
+        let name = retryModel ?? model.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosen = engine
         if let auth=routed?.account, chosen.supportsAccount && auth != accountMode {
             runner.status=tr("Изменился способ входа. Повторите запрос.","Sign-in changed. Retry the request.")
             return
         }
-        let oldScope=(taskResume?.route ?? chatTurns.last)?.connectionID
+        let oldScope=chatTurns.last?.connectionID
         let authChanged=chosen.supportsAccount && oldScope != nil && oldScope != chosen.nativeID(routed?.account ?? accountMode)
-        let existingSession = chosen == .deepseek || authChanged ? nil : taskResume == nil
-            ? (!selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil)
-            : (taskResume?.route.engine == chosen.rawValue ? taskResume?.route.sessionID : nil)
-        let protectedAuto = automaticModel && prompt != nil
-        let selectedMode = quickGreeting || mode == "plan" ? "plan" : preservedMode ?? mode
+        let existingSession = chosen == .deepseek || authChanged ? nil : (!selectedSessionID.isEmpty && chosen.supportsSessions && prompt != nil ? selectedSessionID : nil)
+        let selectedMode = mode == "plan" ? "plan" : preservedMode ?? mode
         let useCommands = chosen == .gemini && prompt != nil && selectedMode != "plan"
-        let allowAll = useCommands && allowAllCommands && !protectedAuto && !scopedRetry
+        let allowAll = useCommands && allowAllCommands && !scopedRetry
         guard !useCommands || allowAll || activeCommands != nil else {
             runner.status = tr("Проверь список команд Antigravity.", "Review the Antigravity command list.")
             showCommands = true
             return
         }
         let commands = allowAll ? ["*"] : (useCommands ? (activeCommands ?? []) : [])
-        let allFolders = !scopedRetry && !protectedAuto && prompt != nil && selectedMode != "plan" && allFoldersEnabled
-        let outsideSandbox = !scopedRetry && !protectedAuto && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
+        let allFolders = !scopedRetry && prompt != nil && selectedMode != "plan" && allFoldersEnabled
+        let outsideSandbox = !scopedRetry && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
         let preferred = (path.wrappedValue as NSString).expandingTildeInPath
         let workingFolder = folder
         let account = routed?.account ?? accountMode
@@ -1040,63 +785,43 @@ struct Panel: View {
             showTeam=true
             return
         }
-        let manualCrew=useTeam && !helperKeys.isEmpty && !quickGreeting && !CodexTeam.soloOnly(prompt ?? "")
+        let manualCrew=useTeam && !helperKeys.isEmpty && !CodexTeam.soloOnly(prompt ?? "")
         let coordinator = useTeam && helperKeys.isEmpty && chosen == .codex && account
             ? CodexTeam(codexModels.map(\.id),leader:leader?.id) : nil
-        let team = quickGreeting || CodexTeam.soloOnly(prompt ?? "") ? nil : coordinator
+        let team = CodexTeam.soloOnly(prompt ?? "") ? nil : coordinator
         var route = team == nil ? "off" : teamRoute
         if route=="teamo" {
             let ids=TeamBridge.teamoRow()?.models ?? []
             if TeamBridge.model(ids,claude:true)==nil || TeamBridge.model(ids,claude:false)==nil {route="off"}
         }
         let externalRoute=route
-        let selectedEffort = team == nil && selectedAutomatically == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
-        let selectedModel = leader?.id ?? (chosen == .compatible && custom == nil && AppsGateway.valid(apiBase) ? (selectedAutomatically ?? gatewayModel) : chosen == .deepseek && name.isEmpty ? "deepseek-flash" : chosen == .gemini ? ModelChoice.resolve(name, effort: selectedAutomatically == nil ? effort : "",
+        let selectedEffort = team == nil && retryModel == nil && chosen != .gemini && reasoningEfforts.contains(effort) ? effort : ""
+        let selectedModel = leader?.id ?? (chosen == .compatible && custom == nil && AppsGateway.valid(apiBase) ? (retryModel ?? gatewayModel) : chosen == .deepseek && name.isEmpty ? "deepseek-flash" : chosen == .gemini ? ModelChoice.resolve(name, effort: retryModel == nil ? effort : "",
                                                                    in: geminiCatalog)
-            : chosen == .codex ? LocalRouting.codexModel(name, account: account, automatic: protectedAuto,
+            : chosen == .codex ? LocalRouting.codexModel(name, account: account, automatic: false,
                                                         available: Set(codexModels.map(\.id))) : name)
         let localTurns = chatTurns
         let completed = runner.completedEntry.flatMap { entry in
             entry.isImage || entry.response.isEmpty || localTurns.contains(where: { $0.id == entry.id })
                 || SavedSession.workspace(entry.folder) != SavedSession.workspace(folder) ? nil : entry
         }
-        let recentTurns = taskResume?.turns ?? (localTurns + (completed.map { [$0] } ?? []))
-        let canShare = existingSession != nil || !recentTurns.isEmpty
-        func confirm() -> Bool? {
-            guard protectedAuto, let current = lastConversationRoute,
-                  LocalRouting.routeChanged(from: current, to: chosen, model: selectedModel)
-            else { return !quickGreeting }
-            let simple = prompt.map { LocalRouting.classify($0) == .simple } ?? false
-            guard let decision = confirmAutoRoute(chosen, model: selectedModel, simple: simple,
-                                                  canShare: canShare && !quickGreeting,
-                                                  current: current.0.rawValue + " · " + current.1) else { return nil }
-            if decision == .keepCurrent, let prompt {
-                continueManually(prompt, on: current)
-                return nil
-            }
-            return decision == .withContext
-        }
-        guard let initialConsent = autoConsent ?? confirm() else { return }
+        let recentTurns = (localTurns + (completed.map { [$0] } ?? []))
         if prompt != nil { cancelConversationLoad() }
-        let previousModel = taskResume != nil ? selectedModel : selectedSession?.model
+        let previousModel = selectedSession?.model
         let run: (String) -> Void = { executable in
-            let runTask = { (shareContext: Bool, id: UUID?) in
+            let runTask = { (shareContext: Bool) in
                 let resumedID = ConversationHandoff.resumeID(existingSession, previousModel: previousModel,
-                                                              model: selectedModel, share: shareContext && !quickGreeting)
+                                                              model: selectedModel, share: shareContext)
                 let priorTurns = resumedID == nil && shareContext && chosen != .compatible ? recentTurns : []
                 guard (!allowAll || allowAllCommands), (!allFolders || allFoldersEnabled),
                       (!outsideSandbox || outsideSandboxEnabled),
                       (!useCommands || allowAll || activeCommands == commands) else {
-                    RoutingLog.write(id, "permissions_changed")
                     runner.status = tr("Доступ агента изменился. Запусти задачу с текущими настройками.", "Agent access has changed. Run the task with the current settings.")
                     return
                 }
                 let ordinary = prompt.map { original in
-                    if quickGreeting {
-                        return original + tr("\n\nОтветь кратко, без инструментов.", "\n\nReply briefly without using tools.")
-                    }
                     return ConversationHandoff.prompt(original, turns: priorTurns,
-                        originalTask: (escalation || taskResume != nil) && shareContext && resumedID == nil ? taskState?.anchor : nil)
+                        originalTask: nil)
                 }
                 let deliver: (String,Int?)->Void = { brief,limit in
                     let outgoing = ordinary.map { (team?.request($0,plan:selectedMode=="plan",route:externalRoute) ?? $0) + brief }
@@ -1123,20 +848,11 @@ struct Panel: View {
                         return
                     }
                     if let prompt {
-                        pendingPytestOffer = nil
                         ensureConversation(prompt: prompt)
                         if resumedID == nil { preserveConversation() }
                     }
                     sentModel = selectedModel
-                    runningRoutingID = id
-                    gatewayPrompt = !retryingSubscription && chosen == .gemini && !account && !scopedRetry && gatewayRetry && gatewayReady && (!protectedAuto || automaticQuotaRetry) ? prompt : nil
-                    fallbackRequest = !retryingSubscription && protectedAuto && (account || chosen == .gemini) && !scopedRetry && taskState != nil ? prompt : nil
-                    retryingSubscription=false
-                    runningTaskState = taskState
-                    RoutingLog.write(id, "launch", ["provider": chosen.rawValue, "model": RoutingLog.model(selectedModel),
-                                                   "connection": account ? "account" : "api_key",
-                                                   "context": resumedID != nil ? "native_session" : priorTurns.isEmpty ? "none" : "excerpt",
-                                                   "excerptTurns": min((escalation || taskResume != nil) && taskState != nil ? 2 : 5, priorTurns.count)])
+                    gatewayPrompt = chosen == .gemini && !account && !scopedRetry && gatewayRetry && gatewayReady ? prompt : nil
                     if chosen == .deepseek, !deepSeekUsesClaude, let outgoing {
                         let tools = routed?.direct == true || LocalRouting.directText(outgoing) ? nil :
                             DeepSeekTools(folder: workingFolder, writable: selectedMode != "plan", review: Self.reviewDeepSeek)
@@ -1164,11 +880,7 @@ struct Panel: View {
                                  key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                                  model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
                                  prompt: outgoing, commands: commands, allFolders: allFolders,
-                                 outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: !quickGreeting && allowAgentWeb, historyPrompt: prompt, approval: approval, team:team != nil,externalRoute:externalRoute)
-                    if !runner.working {
-                        RoutingLog.write(id, "launch_failed")
-                        runningRoutingID = nil
-                    }
+                                 outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb, historyPrompt: prompt, approval: approval, team:team != nil,externalRoute:externalRoute)
                 }
                 if manualCrew,let lead=leader,let original=prompt {
                     let workers=helperKeys.compactMap { key in roster.first{$0.key==key && $0.key != lead.key} }.compactMap { teamEndpoint($0) }
@@ -1180,16 +892,9 @@ struct Panel: View {
                 } else {deliver("",limit)}
             }
             if prompt != nil {
-                repeatLast = {
-                    guard let share = confirm() else { return }
-                    let repeatID = (protectedAuto || routingID != nil) ? UUID() : nil
-                    var fields = RoutingLog.text(prompt ?? "", secrets: routingSecrets)
-                    fields["originalDecision"] = routingID?.uuidString
-                    RoutingLog.write(repeatID, "repeat", fields)
-                    runTask(share, repeatID)
-                }
+                repeatLast = { runTask(true) }
             }
-            runTask(initialConsent, routingID)
+            runTask(true)
         }
         if chosen == .compatible || (chosen == .deepseek && !deepSeekUsesClaude) { run("") } else if let executable = chosen.resolve(preferred) {
             run(executable)
@@ -1454,7 +1159,7 @@ struct Panel: View {
     private func apiContext(scope:String,model:String,destination:String)->[[String:Any]] {
         let turns=chatTurns
         let recent=Connection.context(turns,group:conversationID,folder:folder,id:scope)
-        guard recent.isEmpty, !automaticModel else {return recent}
+        guard recent.isEmpty else {return recent}
         let old=Connection.legacyTurns(turns,group:conversationID,folder:folder,model:model,scope:scope)
         guard !old.isEmpty else {return []}
         let alert=NSAlert()
@@ -1473,7 +1178,6 @@ struct Panel: View {
         runner.chat(base:apiBase,key:apiKey,model:id,prompt:prompt+brief,original:prompt,folder:folder,
                     timeout:budget ?? (limitTime ? timeout : nil),prior:prior,scope:scope,tools:project,desktop:writable)
     }
-    private var automaticModel: Bool { false }
     @State private var showConnectionSettings = UserDefaults.standard.string(forKey: "AppsScriptGatewayURL") != nil && UserDefaults.standard.string(forKey:"agentEngine") == Engine.compatible.rawValue
     @State private var editorDirty = false
     @State private var showProjectEditor = false
@@ -1486,14 +1190,10 @@ struct Panel: View {
     @State private var importedTurns: [HistoryEntry] = []
     @State private var loadingConversation = false
     @State private var sentModel: String?
-    @State private var runningRoutingID: UUID?
-    @State private var runningTaskState: LocalRouting.TaskState?
-    @State private var pendingPytestOffer: PytestOffer?
     @State private var conversationID: UUID?
     @State private var conversationWorkspace: String?
     @State private var conversationTitle: String?
     @State private var runningConversationID: UUID?
-    private var routingSecrets: [String] { [apiKey] + connections.available.map{connections.key($0)} + Array(keys.values) + Engine.allCases.compactMap { Engine.inherited[$0.keyName] } }
     @AppStorage("allowAgentWeb") private var allowAgentWeb = false
 
     private func cancelConversationLoad() {
@@ -1691,9 +1391,6 @@ struct Panel: View {
     @State private var unifiedCodexModels: [CodexConnection.Model] = []
     @State private var unifiedGeminiModels: [ModelChoice] = []
     @State private var showFallbackSettings = false
-    @AppStorage("fallbackProviderList") private var fallbackProviderList = ""
-    @AppStorage("shareFallbackContext") private var shareFallbackContext = false
-    @State private var pendingAutoRun: (prompt: String, model: UnifiedModel, mode: String, consent: Bool, quick: Bool, routingID: UUID?, taskState: LocalRouting.TaskState?, escalation: Bool, taskResume: TaskResume?)?
     @State private var showUnifiedModels = false
     @FocusState private var modelButtonFocused: Bool
     @State private var modelSearch = ""
@@ -1828,15 +1525,6 @@ struct Panel: View {
         default: break
         }
     }
-    private func confirmPaid(_ choice:UnifiedModel)->Bool {
-        let alert=NSAlert()
-        alert.messageText=tr("Перейти на платный API?", "Switch to a paid API?")
-        alert.informativeText=choice.provider.rawValue+" · "+choice.label
-        alert.addButton(withTitle:tr("Отмена","Cancel"))
-        alert.addButton(withTitle:tr("Продолжить","Continue"))
-        return alert.runModal() == .alertSecondButtonReturn
-    }
-
     private var unifiedModels: [UnifiedModel] {
         var seen = Set<String>()
         let external = connections.available.flatMap { row in
@@ -1917,12 +1605,6 @@ struct Panel: View {
     }
 
     @AppStorage("codexApproval") private var approval = CodexApproval.automatic
-    @AppStorage("directShortText") private var directShortText = false
-    @AppStorage("preferGemini") private var preferGemini = false
-    @State private var quotaUntil: [Engine: Date] = [:]
-    @AppStorage("automaticQuotaRetry") private var automaticQuotaRetry = true
-    @State private var fallbackRequest: String?
-    @State private var retryingSubscription=false
 
     private func subscription(_ provider: Engine) -> Bool {
         switch provider {
@@ -1931,99 +1613,6 @@ struct Panel: View {
         case .claude: return claudeCLIAccount ?? legacyCLIAccount
         default: return false
         }
-    }
-
-    private func localModel(for kind: LocalRouting.TaskClass, routingID: UUID?, minimumQuality: Int,
-                            escalating: Bool, repeatedTests: Bool, reserve: Bool = false, text: String = "") -> UnifiedModel? {
-        var excluded: [String: Int] = [:]
-        var rejected: [[String: Any]] = []
-        let catalog = geminiCatalog
-        let visual = preferGemini || LocalRouting.prefersGemini(text)
-        let short = !escalating && kind == .simple && minimumQuality == 0 && LocalRouting.directText(text)
-        let choices = unifiedModels.compactMap { choice -> (UnifiedModel, LocalRouting.Quality, Double?)? in
-            if !LocalRouting.allowedInAuto(choice.provider, choice.id) { return nil }
-            let custom=connections.available.first{$0.id==choice.connectionID}
-            if let custom {
-                if LocalRouting.isCoding(text) && !custom.projectFiles {excluded["tools",default:0]+=1;return nil}
-                if custom.protocol=="gateway" && LocalRouting.gatewayQuality(choice.id)==nil {return nil}
-            } else if choice.provider == .compatible {
-                guard gatewayConnected, gatewayModels.contains(choice.id), LocalRouting.gatewayQuality(choice.id) != nil else { return nil }
-                if LocalRouting.isCoding(text) && !gatewayFiles { excluded["tools",default:0]+=1;return nil }
-            }
-            if (choice.account ?? subscription(choice.provider)) && (quotaUntil[choice.provider] ?? .distantPast) > Date() { return nil }
-            if reserve && choice.account != true && !fallbackProviders.isEmpty && !fallbackProviders.contains(choice.provider.rawValue) { return nil }
-            if choice.provider == .codex && choice.account == true {
-                if let quality = LocalRouting.subscriptionQuality(choice.id), quality.rawValue >= minimumQuality,
-                   kind != .complex || quality != .economical { return (choice, quality, nil) }
-                if codexModels.contains(where: { LocalRouting.subscriptionQuality($0.id) != nil }) { return nil }
-                if choice.id.isEmpty && minimumQuality <= LocalRouting.Quality.standard.rawValue { return (choice, .standard, nil) }
-                excluded[choice.id.isEmpty ? "below_escalation_tier" : "codex_account_uses_default", default: 0] += 1
-                return nil
-            }
-            let id = choice.provider == .gemini ? ModelChoice.resolve(choice.id, effort: "", in: geminiCatalog) : choice.id
-            let paired = choice.provider == .gemini && LocalRouting.gatewayMatch(id,catalog:gatewayModels) != nil
-            let known=(paired ? LocalRouting.gatewayQuality(id) : nil) ?? LocalRouting.quality(provider:choice.provider,id:id,label:choice.name)
-            guard known != nil || Connection.textModel(id) else {excluded["not-text",default:0]+=1;return nil}
-            let quality = known ?? Connection.tier(id,custom?.tierOverride)
-            if choice.provider == .gemini, let variant = catalog.first(where: { $0.selector == id }), !variant.effort.isEmpty,
-               id != ModelChoice.resolve(variant.name, effort: quality == .economical ? "low" : "medium", in: catalog) {
-                return nil
-            }
-            let price = custom == nil ? routingPrice(choice.provider, model: id) : custom?.rates?.reference
-            if quality.rawValue < minimumQuality || (kind == .complex && quality == .economical) {
-                let reason = quality.rawValue < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex"
-                rejected.append(["provider": choice.provider.rawValue, "model": RoutingLog.model(id),
-                                 "reason": reason, "referenceUSD": price as Any? ?? NSNull()])
-                return nil
-            }
-            return (UnifiedModel(provider: choice.provider, name: choice.name, id: id, account:choice.account,connectionID:choice.connectionID), quality, price)
-        }.sorted { lhs, rhs in
-            let left = lhs.0.account == true, right = rhs.0.account == true
-            if left != right { return left }
-            if !left && !escalating {
-                let goal: LocalRouting.Quality = kind == .complex ? .premium : kind == .simple ? .economical : .standard
-                func preferred(_ item: (UnifiedModel, LocalRouting.Quality, Double?)) -> Int {
-                    guard item.0.provider == .compatible || item.0.provider == .gemini,
-                          LocalRouting.gatewayQuality(item.0.id) == goal else { return 2 }
-                    return item.0.provider == .gemini ? 0 : 1
-                }
-                if preferred(lhs) != preferred(rhs) { return preferred(lhs) < preferred(rhs) }
-            }
-            if short && directShortText {
-                let x = lhs.0.provider == .deepseek && lhs.0.id == "deepseek-flash"
-                let y = rhs.0.provider == .deepseek && rhs.0.id == "deepseek-flash"
-                if x != y { return x }
-            }
-            if left {
-                let a = LocalRouting.subscriptionRank(lhs.1, kind: kind, escalating: escalating)
-                let b = LocalRouting.subscriptionRank(rhs.1, kind: kind, escalating: escalating)
-                if a != b { return a < b }
-                if visual && (lhs.0.provider == .gemini) != (rhs.0.provider == .gemini) { return lhs.0.provider == .gemini }
-                let x = lhs.0.provider == .codex && !lhs.0.id.isEmpty
-                let y = rhs.0.provider == .codex && !rhs.0.id.isEmpty
-                if x != y { return x }
-                if x { return lhs.0.id.compare(rhs.0.id, options: .numeric) == .orderedDescending }
-            }
-            return LocalRouting.prefers((lhs.0.provider, lhs.0.id, lhs.1), over: (rhs.0.provider, rhs.0.id, rhs.1),
-                                 for: kind, current: engine, candidatePrice: lhs.2, otherPrice: rhs.2,
-                                 escalating: escalating, repeatedTests: repeatedTests)
-        }
-        let ranked: [[String: Any]] = choices.map { choice, quality, price in
-            ["provider": choice.provider.rawValue, "connectionID":choice.source,
-             "reason":LocalRouting.quality(provider:choice.provider,id:choice.id,label:choice.name)==nil ? "unknown-model-fallback":"known-model",
-             "model": RoutingLog.model(choice.id), "quality": String(describing: quality),
-             "tier": LocalRouting.tier(for: kind, quality: quality, escalating: escalating), "referenceUSD": price as Any? ?? NSNull()]
-        }
-        RoutingLog.write(routingID, "ranking", ["ranked": ranked, "excluded": excluded, "rejected": rejected,
-                                                "unavailableProviders": Engine.allCases.filter { !isConnected($0) }.map(\.rawValue),
-                                                "currentProvider": engine.rawValue])
-        guard var winner = choices.first?.0 else { return nil }
-        winner.direct = short && winner.provider == .deepseek && winner.id == "deepseek-flash"
-        return winner
-    }
-
-    private var fallbackProviders: Set<String> {
-        Set(fallbackProviderList.split(separator: "|").map(String.init))
     }
 
     private static func reviewDeepSeek(_ root: String, _ details: String, _ askCommand: Bool) -> DeepSeekTools.Review {
@@ -2344,20 +1933,10 @@ struct Panel: View {
     private func recordCompletedRun(_ completed: HistoryEntry) {
         let retryGateway = gatewayPrompt
         gatewayPrompt = nil
-        let retryPrompt = fallbackRequest
-        let retryTask = runningTaskState
-        fallbackRequest = nil
         var entry = completed
         if let p=Engine(rawValue:entry.engine),p.supportsAccount,!entry.isImage {
             entry.connectionID=p.nativeID(subscription(p))
         }
-        if entry.pytestRuns != nil || (!entry.response.isEmpty && (runner.finishedSession != nil || entry.status == tr("Завершено", "Done"))) {
-            if let task = runningTaskState {
-                let anchor = routingSecrets.filter { !$0.isEmpty }.reduce(task.anchor) { $0.replacingOccurrences(of: $1, with: "[redacted]") }
-                entry.routingTask = .init(id: task.id, kind: task.kind, anchor: anchor, active: task.active, testFailure: task.testFailure)
-            }
-        }
-        runningTaskState = nil
         if !entry.isImage { entry.conversationID = runningConversationID }
         runningConversationID = nil
         if !runner.activity.isEmpty && !entry.isImage {
@@ -2366,92 +1945,22 @@ struct Panel: View {
             recentActivity[entry.id] = runner.activity
         }
         history.insert(entry)
-        var result: [String: Any] = ["status": entry.status, "provider": entry.engine,
-                                     "model": RoutingLog.model(entry.model), "durationSeconds": entry.duration as Any? ?? NSNull()]
-        result.merge(RoutingLog.text(entry.response, secrets: routingSecrets)) { first, _ in first }
-        RoutingLog.write(runningRoutingID, "finished", result)
-        if let tests = entry.pytestRuns {
-            RoutingLog.write(runningRoutingID, "pytest_results", ["runs": tests.map { ["failedCount": $0.failed.count] }])
-            offerPytestEscalation(after: entry, tests: tests)
-        }
-        runningRoutingID = nil
         if !entry.isImage, !entry.response.isEmpty,
            SavedSession.workspace(entry.folder) == SavedSession.workspace(folder),
            entry.sessionID != selectedSession?.id || entry.sessionID == nil {
             transferredTurns = Array((transferredTurns + [entry]).suffix(150))
         }
-        if runner.quotaBlocked || (runner.regionBlocked && accountMode), automaticModel, !entry.isImage, let prompt = retryPrompt,
-           let task = retryTask, entry.conversationID == conversationID, entry.engine == engine.rawValue {
-            quotaUntil[engine] = Date().addingTimeInterval(300)
-            if automaticQuotaRetry, let next = localModel(for: task.kind, routingID: nil, minimumQuality: 0,
-                    escalating: false, repeatedTests: false, reserve: true, text: prompt), next.provider != engine || next.account == false {
-                guard next.account == true || (!runner.regionBlocked && confirmPaid(next)) else {currentPrompt="";return}
-                retryingSubscription=true
-                activate(next)
-                if next.provider == .compatible {selectedAPI=next.connectionID}
-                runner.status = (runner.regionBlocked ? tr("Gemini недоступен в регионе · ", "Gemini unavailable in region · ") : tr("Лимит исчерпан · ", "Quota reached · ")) + next.provider.rawValue
-                pendingAutoRun = (prompt, next, mode, shareFallbackContext, false, UUID(), task, false, nil)
-                switchAgentProvider(to: next.provider)
-                return
-            }
-        }
         if let original = retryGateway, engine == .gemini, entry.engine == Engine.gemini.rawValue,
            entry.conversationID == conversationID, gatewayReady, gatewayRetry,
            runner.regionBlocked || runner.canRetryWithAnotherProvider {
-            if automaticModel, let alternate = localModel(for: retryTask?.kind ?? .working, routingID:nil,
-                    minimumQuality:0, escalating:false, repeatedTests:false, reserve:true, text:original),
-               alternate.account == true, alternate.provider != .gemini {
-                activate(alternate)
-                pendingAutoRun = (original,alternate,mode,shareFallbackContext,false,UUID(),retryTask,false,nil)
-                switchAgentProvider(to:alternate.provider)
-                return
-            }
             runningConversationID = conversationID
-            runningTaskState = retryTask
             let matching = LocalRouting.gatewayMatch(entry.model,catalog:gatewayModels)
             let manual = gatewayModel.hasPrefix("gemini-") ? gatewayModel : "gemini-3.8-flash"
-            let target = automaticModel
-                ? (matching.flatMap { LocalRouting.gatewayQuality($0) == nil ? nil : $0 } ?? "gemini-3.8-flash")
-                : (matching ?? manual)
+            let target = matching ?? manual
             startGateway(original,id:target,writable:mode != "plan")
             return
         }
-        if pendingAutoRun == nil { currentPrompt = "" }
-    }
-
-    private func offerPytestEscalation(after entry: HistoryEntry, tests: [PytestRun]) {
-        guard automaticModel, entry.engine == Engine.deepseek.rawValue,
-              let group = entry.conversationID, group == conversationID,
-              let task = entry.routingTask,
-              let quality = LocalRouting.quality(provider: .deepseek, id: entry.model) else { return }
-        let priorRuns = chatTurns.reversed().filter { $0.id != entry.id && $0.routingTask?.id == task.id }
-            .prefix { $0.engine == entry.engine && $0.model == entry.model }.reversed()
-            .flatMap { $0.pytestRuns ?? [] }
-        guard let failure = PytestRun.repeatedFailure(priorRuns + tests) else { return }
-        guard let candidate = localModel(for: task.kind, routingID: nil, minimumQuality: quality.rawValue + 1,
-                                         escalating: true, repeatedTests: true) else {
-            RoutingLog.write(runningRoutingID, "pytest_escalation_unavailable")
-            return
-        }
-        pendingPytestOffer = .init(conversation: group, task: task, tests: failure, model: candidate)
-        RoutingLog.write(runningRoutingID, "pytest_escalation_offered", ["provider": candidate.provider.rawValue,
-                          "model": RoutingLog.model(candidate.id), "taskID": task.id.uuidString])
-    }
-
-    @ViewBuilder
-    private var pytestEscalationView: some View {
-        if let offer = pendingPytestOffer, automaticModel, conversationID == offer.conversation, !runner.working {
-            HStack {
-                Text(tr("Те же тесты упали дважды.", "The same tests failed twice."))
-                Button(tr("Продолжить с \(offer.model.provider.rawValue)…", "Continue with \(offer.model.provider.rawValue)…")) {
-                    let names = offer.tests.failed.joined(separator: ", ")
-                    let prompt = "The same pytest tests failed in two actual runs: " + names +
-                        ". Continue the current task. Reproduce the failures, fix the cause and verify the result."
-                    launch(prompt, pytestOffer: offer)
-                }
-                Button(tr("Скрыть", "Dismiss")) { pendingPytestOffer = nil }
-            }.font(.caption)
-        }
+        currentPrompt = ""
     }
 
     @State private var paletteOpen = false
@@ -3022,7 +2531,7 @@ struct Panel: View {
                                 }
                             }
                             }
-                            if !imageMode && (automaticModel || engine == .codex) {
+                            if !imageMode && (engine == .codex) {
                                 Button(tr("Подтверждения Codex", "Codex approvals")) { showFallbackSettings = true }
                             }
                             Toggle(tr("Ограничить время задачи", "Limit task time"), isOn: $limitTime)
@@ -3070,8 +2579,8 @@ struct Panel: View {
                                     .lineLimit(1).truncationMode(.middle)
                             }.help(folder).disabled(runner.working || editorDirty)
                             Spacer()
-                            if engine == .compatible && !automaticModel { Button(activeAPI?.title ?? (AppsGateway.valid(apiBase) ? "Gateway" : tr("Подключение", "Connection"))) { showConnectionSettings = true }.disabled(runner.working) } else { Label(mode == "plan" ? tr("Только чтение", "Read only") :
-                                allFoldersEnabled && !automaticModel && engine != .deepseek ? tr("Все папки", "All folders") : tr("Правки в проекте", "Project edits"),
+                            if engine == .compatible { Button(activeAPI?.title ?? (AppsGateway.valid(apiBase) ? "Gateway" : tr("Подключение", "Connection"))) { showConnectionSettings = true }.disabled(runner.working) } else { Label(mode == "plan" ? tr("Только чтение", "Read only") :
+                                allFoldersEnabled && engine != .deepseek ? tr("Все папки", "All folders") : tr("Правки в проекте", "Project edits"),
                                   systemImage: mode == "plan" ? "eye" : "pencil")
                                 .foregroundStyle(.secondary) }
                         }.font(.system(size: 12, weight: .regular)).buttonStyle(.borderless)
@@ -3145,7 +2654,6 @@ struct Panel: View {
                         }
                         .disabled(runner.working)
                     }
-                    if !imageMode { pytestEscalationView }
                     if editedPrompt != nil {
                         Text(tr("Будет отправлен изменённый текст. «Повторить» использует предыдущую отправку.",
                                 "The edited text will be sent. Repeat uses the previous submission."))
@@ -3172,7 +2680,7 @@ struct Panel: View {
                             Button {
                                 let outgoing = text
                                 launch(outgoing)
-                                if !imageMode && (runner.working || pendingAutoRun != nil) {
+                                if !imageMode && (runner.working) {
                                     currentPrompt = outgoing
                                     request = ""
                                     editedPrompt = nil
@@ -3180,7 +2688,7 @@ struct Panel: View {
                             } label: { Label(tr("Запустить ⌘↵", "Run ⌘↵"), systemImage: "play.fill") }
                                 .keyboardShortcut(.return, modifiers: .command)
                                 .buttonStyle(.borderedProminent)
-                                .disabled((imageMode && imageProvider == nil) || (!canUseConnection && !(!imageMode && automaticModel)) || (!imageMode && loadingConversation) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled((imageMode && imageProvider == nil) || !canUseConnection || (!imageMode && loadingConversation) || !hasTask || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                 }
@@ -3218,9 +2726,9 @@ struct Panel: View {
                 }
             }
         }
-            .task(id: isChatLayout || automaticModel) { if isChatLayout || automaticModel { await refreshUnifiedModels() } }
+            .task(id: isChatLayout) { if isChatLayout { await refreshUnifiedModels() } }
             .onChange(of: isConnected(.gemini)) { connected in
-                if connected && (isChatLayout || automaticModel) { refreshGeminiRoutingCatalog() }
+                if connected && (isChatLayout) { refreshGeminiRoutingCatalog() }
             }
             .task(id: imageMode && engine == .gemini && !googleImageKey.isEmpty) {
                 await refreshGoogleImageCatalog()
@@ -3351,7 +2859,7 @@ struct Panel: View {
                     if !accountMode { loadKeychain(for: engine) }
                     return
                 }
-                if pendingImported == nil && pendingCodexSession == nil && pendingAutoRun == nil { preserveConversation() }
+                if pendingImported == nil && pendingCodexSession == nil { preserveConversation() }
                 cancelConversationLoad()
                 repeatLast = nil
                 selectedSession = nil
@@ -3369,13 +2877,6 @@ struct Panel: View {
                     selectSession(session.id, title: session.title, group: session.conversationID)
                 }
                 if !accountMode { loadKeychain(for: engine) }
-                if let pending = pendingAutoRun, pending.model.provider == engine {
-                    pendingAutoRun = nil
-                    if !automaticModel { model = pending.model.id }
-                    launch(pending.prompt, routed: pending.model, preservedMode: pending.mode, scopedRetry: !automaticModel,
-                           autoConsent: pending.consent, quickGreeting: pending.quick, routingID: pending.routingID,
-                           taskState: pending.taskState, escalation: pending.escalation, taskResume: pending.taskResume)
-                }
             }
             .alert(tr("Вход в CLI", "Sign in to the CLI"), isPresented: $showAccountHelp) {
                 Button(tr("Скопировать команду", "Copy command")) {

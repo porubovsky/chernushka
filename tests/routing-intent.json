@@ -1,11 +1,11 @@
 [
-  {"text":"Привет!", "direct":true, "visual":false},
-  {"text":"37 × 19 − 8?", "direct":true, "visual":false},
-  {"text":"Переведи hello", "direct":true, "visual":false},
-  {"text":"Переведи файл README.md", "direct":false, "visual":false},
-  {"text":"Переведи hello\r\nИсправь файл", "direct":false, "visual":false},
-  {"text":"Исправь вёрстку в проекте", "direct":false, "visual":true},
-  {"text":"Review CSS layout", "direct":false, "visual":true},
-  {"text":"Проверь безопасность авторизации", "direct":false, "visual":false},
-  {"text":"Продолжай", "direct":false, "visual":false}
+  {"text":"Привет!", "direct":true},
+  {"text":"37 × 19 − 8?", "direct":true},
+  {"text":"Переведи hello", "direct":true},
+  {"text":"Переведи файл README.md", "direct":false},
+  {"text":"Переведи hello\r\nИсправь файл", "direct":false},
+  {"text":"Исправь вёрстку в проекте", "direct":false},
+  {"text":"Review CSS layout", "direct":false},
+  {"text":"Проверь безопасность авторизации", "direct":false},
+  {"text":"Продолжай", "direct":false}
 ]

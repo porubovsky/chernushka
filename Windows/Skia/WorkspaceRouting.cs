@@ -82,7 +82,7 @@ sealed partial class WorkspaceWindow
             Engine.All.First(e=>e.Compatible),id,row.Title+" · "+id,Price:row.Rates?.Estimate(1000,0,300),ConnectionID:row.Id)));
         return Engine.All.Where(e=>!e.Router).SelectMany(engine =>
             (engine.SupportsAccount ? new[]{true,false}:new[]{false})
-            .Where(cli=>EnabledForAuto(engine,cli) && (!cli || !engine.Codex || codexSignedIn) && Credential(engine,cli)!=null)
+            .Where(cli=>ConnectionEnabled(engine,cli) && (!cli || !engine.Codex || codexSignedIn) && Credential(engine,cli)!=null)
             .SelectMany(cli=>Options(engine,cli).Select(o=>o with {Account=engine.Compatible?null:cli})))
             .Where(option => !option.Provider.Gemini || !Agent.RetiredGeminiModel(option.Id, option.Label))
             .Concat(external).DistinctBy(option => option.Route).ToArray();
@@ -106,53 +106,6 @@ sealed partial class WorkspaceWindow
             return options.Append(new ModelChoice(engine, "", T("По умолчанию", "Default")));
         }
     }
-
-    private static bool Economy(ModelChoice choice) =>
-        Regex.IsMatch(choice.Id, "flash|mini|haiku", RegexOptions.IgnoreCase);
-
-    internal static bool PrefersEconomy(string prompt, bool coding)
-    {
-        var words = Regex.Matches(prompt.ToLowerInvariant(), @"\p{L}+").Select(match => match.Value).ToArray();
-        if (coding || Encoding.UTF8.GetByteCount(prompt) > 1600 || words.Length > 110 || prompt.Contains("```")) return false;
-        string[] demanding = ["рефактор", "отлад", "исправ", "реализ", "архитектур", "миграц", "докаж", "аудит", "проанализ",
-            "refactor", "debug", "fix", "implement", "architect", "migrat", "prove", "audit", "analyz", "analys"];
-        if (words.Any(word => demanding.Any(prefix => word.StartsWith(prefix, StringComparison.Ordinal)))) return false;
-        return words.Length <= 18 || words[0] is "translate" or "summarize" or "explain" or "переведи" or "объясни" or "резюмируй";
-    }
-
-    private static readonly string[] EconomyProviderOrder = ["DeepSeek", "Antigravity", "Codex", "Claude Code", "OpenRouter"];
-
-    // Standard public USD per million tokens. See AUTO-ROUTING.md for the tariff sources.
-    internal static double? ReferenceCost(string provider, string model, DateTimeOffset? date = null)
-    {
-        var id = provider == "Antigravity" ? Agent.GeminiFamily(model) : model.ToLowerInvariant();
-        (double Input, double Output)? rates = (provider, id) switch
-        {
-            ("DeepSeek", "deepseek-flash") => (0.30, 1.20),
-            ("DeepSeek", "deepseek-v4-pro") => (1.32, 3.96),
-            ("Codex", "gpt-5.4-mini") => (0.75, 4.50),
-            ("Codex", "gpt-5.4") => (2.50, 15.00),
-            ("Claude Code", "haiku" or "claude-haiku-5-5") => (0.10, 0.50),
-            ("Claude Code", "sonnet" or "claude-sonnet-5-5") => (2.00, 10.00),
-            ("Claude Code", "opus" or "claude-opus-5-5") => (4.00, 20.00),
-            ("Antigravity", "gemini-4-neon") => (3.00, 15.00),
-            ("Antigravity", "gemini-4-carbon") => (4.00, 20.00),
-            ("Antigravity", "gemini-3.8-flash") =>
-                (date ?? DateTimeOffset.UtcNow).UtcDateTime.Year < 2027 ? (0.75, 3.75) : (1.50, 7.50),
-            _ => null
-        };
-        return rates is { } value ? (1000 * value.Input + 300 * value.Output) / 1_000_000 : null;
-    }
-
-    internal static int RouteTier(TaskClass kind, int quality, bool escalating = false) => escalating ? quality : kind switch
-    {
-        TaskClass.Working => quality == 1 ? 0 : quality == 0 ? 1 : 2,
-        TaskClass.Complex => quality == 0 ? 1 : 0,
-        _ => quality
-    };
-
-    private double? RoutingPrice(Engine provider, string id) => provider.Router
-        ? routerCatalog.FirstOrDefault(item => item.Id == id)?.Price : ReferenceCost(provider.Name, id);
 
     internal static string CodexModel(string requested, bool account, bool automatic, IEnumerable<string> available) =>
         account && ((automatic && SubscriptionQuality(requested) is null) || !available.Contains(requested, StringComparer.Ordinal)) ? "" : requested;
@@ -181,11 +134,6 @@ sealed partial class WorkspaceWindow
         return string.Join("\n\n", sections);
     }
 
-    internal static string[] RoutingOrder(bool economy, bool coding) =>
-        economy ? EconomyProviderOrder
-        : coding ? ["Codex", "Claude Code", "Antigravity", "DeepSeek", "OpenRouter"]
-        : ["Antigravity", "Claude Code", "Codex", "DeepSeek", "OpenRouter"];
-
     internal enum TaskClass { Simple, Working, Complex, Unclear }
     internal static TaskClass ClassifyTask(string text, int historyBytes = 0)
     {
@@ -212,106 +160,6 @@ sealed partial class WorkspaceWindow
         return prior is null ? TaskClass.Unclear : ClassifyTask(prior, 1);
     }
 
-    internal sealed record TurnDecision(RoutingTask? Task, TaskClass Kind, string Reason)
-    {
-        public bool ResetsContext => Reason == "new_task";
-        public bool Escalates => Reason is "reported_failure" or "repeated_test_failure" or "increased_complexity";
-        public bool KeepsRoute => Reason is "active_task" or "explanation" or "task_closed" or "retry_same_agent" or "return_to_task";
-    }
-
-    private static string RoutingWords(string text)
-    {
-        var words = Words(text);
-        return string.Join(' ', words.Length > 0 && IsRoutingAcknowledgement(words[0]) ? words[1..] : words);
-    }
-
-    private static bool IsRoutingAcknowledgement(string word) => word is "ок" or "окей" or "хорошо" or "okay" or "ok";
-
-    private static string TaskContent(string text, string boundary)
-    {
-        var tokens = Regex.Matches(text, @"[\p{L}\p{N}]+");
-        int prefixLength = boundary.Split(' ').Length +
-            (IsRoutingAcknowledgement(tokens[0].Value.ToLowerInvariant()) ? 1 : 0);
-        var lastPrefixWord = tokens[prefixLength - 1];
-        int start = lastPrefixWord.Index + lastPrefixWord.Length;
-        while (start < text.Length && (char.IsWhiteSpace(text[start]) || ":,.–—-".Contains(text[start]))) start++;
-        return text[start..];
-    }
-
-    internal static bool ReturnsToFirstTask(string text)
-    {
-        var normalized = RoutingWords(text);
-        string[] phrases = ["вернись к первой задаче", "вернемся к первой задаче", "вернёмся к первой задаче",
-            "return to the first task", "go back to the first task"];
-        return phrases.Any(phrase => normalized == phrase || normalized.StartsWith(phrase + " ", StringComparison.Ordinal));
-    }
-
-    internal static string? TestFailureSignature(string text)
-    {
-        var lower = text.ToLowerInvariant();
-        if (Regex.IsMatch(lower, @"\b(401|403|429|unauthorized|quota|timeout|rate limit|invalid api key)\b|неверный ключ|таймаут|квота") ||
-            !Regex.IsMatch(lower, "упал|провал|failed|failure|assertionerror")) return null;
-        var output = Regex.Replace(text, @"\x1B\[[0-9;]*m", "");
-        var nodes = Regex.Matches(output, @"^FAILED[ \t]+([^\[\r\n]+?::[^\[\s]+?(?:\[[^\r\n]*?\])?)(?:[ \t]+-[ \t]+|\r?$)",
-                RegexOptions.Multiline | RegexOptions.CultureInvariant)
-            .Select(match => match.Groups[1].Value).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-        if (nodes.Length > 0) return "pytest:" + JsonSerializer.Serialize(nodes);
-        var names = Regex.Matches(lower, @"\btest_[a-z0-9_]+\b(?!\.py)").Select(match => match.Value)
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-        return names.Length == 0 ? null : string.Join(',', names);
-    }
-
-    internal static TurnDecision TaskDecision(string text, RoutingTask? existing, IEnumerable<string> previous, RoutingTask? firstTask = null)
-    {
-        var normalized = RoutingWords(text);
-        if (ReturnsToFirstTask(text))
-            return firstTask is null ? new(null, TaskClass.Unclear, "task_not_found") :
-                new(firstTask with { Active = true }, (TaskClass)firstTask.Kind, "return_to_task");
-        string[] boundaries = ["новая задача", "другая задача", "давай про другое", "сменим тему", "new task", "new topic"];
-        var boundary = boundaries.FirstOrDefault(StartsWith);
-        string[] explanations = ["ничего не понял", "не понял", "не поняла", "объясни проще", "поясни", "почему",
-            "а почему", "а если", "переформулируй", "explain again", "explain more simply", "i don t understand", "why", "what if"];
-        string[] failures = ["не работает", "решение неверное", "ответ неверный", "ошибка осталась", "снова ошибка",
-            "модель мощнее", "возьми модель мощнее", "это неверно", "попробуй сильнее", "still broken", "wrong answer",
-            "use a stronger model", "that did not work"];
-        string[] closing = ["задача решена", "задача закрыта", "задача выполнена", "task done", "task solved"];
-
-        bool StartsWith(string phrase) => normalized == phrase || normalized.StartsWith(phrase + " ", StringComparison.Ordinal);
-        static string Clip(string value) => value[..Math.Min(value.Length, 1500)];
-        var anchor = existing is null
-            ? previous.LastOrDefault(prompt => ClassifyTask(prompt) is TaskClass.Working or TaskClass.Complex)
-            : null;
-        var inherited = existing ?? (anchor is null ? null : new RoutingTask(Guid.NewGuid(), (int)ClassifyTask(anchor), Clip(anchor), true));
-        bool explanation = explanations.Any(StartsWith) || normalized is "во блин ничего не понял" or "блин ничего не понял";
-        string? testFailure = TestFailureSignature(text);
-        bool reportedFailure = failures.Any(StartsWith);
-        if (boundary is null && inherited is { } task && (task.Active || explanation || reportedFailure || testFailure is not null))
-        {
-            var raw = ClassifyTask(text, 1);
-            var reason = closing.Contains(normalized) ? "task_closed"
-                : explanation ? "explanation"
-                : testFailure is not null ? (testFailure == task.TestFailure ? "repeated_test_failure" : "retry_same_agent")
-                : reportedFailure ? "reported_failure"
-                : raw != TaskClass.Unclear && (int)raw > task.Kind ? "increased_complexity"
-                : "active_task";
-            var kind = reason == "increased_complexity" ? raw : (TaskClass)task.Kind;
-            var pendingFailure = reason == "retry_same_agent" ? testFailure : explanation ? task.TestFailure : null;
-            return new(task with { Kind = (int)kind, Active = reportedFailure || testFailure is not null ||
-                (task.Active && reason != "task_closed"), TestFailure = pendingFailure }, kind, reason);
-        }
-
-        var content = boundary is null ? text : TaskContent(text, boundary);
-        var classification = boundary is null ? ClassifyTurn(content, previous) : ClassifyTask(content);
-        var fresh = boundary is null && inherited is null ? "initial_task" : "new_task";
-        bool greeting = IsGreeting(content);
-        if (classification == TaskClass.Unclear || (greeting && fresh == "initial_task"))
-            return new(null, classification, fresh);
-        return new(new RoutingTask(Guid.NewGuid(), (int)classification, Clip(text), !greeting), classification, fresh);
-    }
-
-    internal static int MinimumQuality(TurnDecision decision, int? currentQuality) =>
-        decision.Escalates ? (currentQuality ?? 0) + 1 : 0;
-
     private static string[] Words(string text) =>
         Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}]+").Select(match => match.Value).ToArray();
 
@@ -330,34 +178,10 @@ sealed partial class WorkspaceWindow
         };
     }
 
-    private static bool NeedsTools(string text) => Regex.IsMatch(text,@"файл|команд|проект|код\b|тест|сборк|папк|\b(file|build|code|test|git|command)s?\b",RegexOptions.IgnoreCase);
-    private bool GatewayEligible(string id,string text) =>
-        IsGateway(apiBase) && gatewayModels.Contains(id) && GatewayQuality(id)!=null &&
-        (gatewayFiles || !NeedsTools(text) && !Regex.IsMatch(text,@"файл|проект|репозитор|папк|код\b|\b(files?|projects?|code|repo|readme|git)\b|[/\\]",RegexOptions.IgnoreCase));
-
     static int FallbackQuality(string id,string? tier) => tier switch {
         "premium"=>2,"economical"=>0,"standard"=>1,
         _=>Regex.IsMatch(id,"mini|nano|flash|haiku|-lite",RegexOptions.IgnoreCase)?0:
             Regex.IsMatch(id,"-pro|opus|large",RegexOptions.IgnoreCase)?2:1 };
-    private int? Quality(ModelChoice choice)
-    {
-        if(choice.ConnectionID!=null) {
-            var c=connections.Available.FirstOrDefault(c=>c.Id==choice.ConnectionID);
-            return c==null?null:GatewayQuality(choice.Id)??ModelQuality("Codex",choice.Id)??ModelQuality("Claude Code",choice.Id)??ModelQuality("DeepSeek",choice.Id)??FallbackQuality(choice.Id,c.TierOverride);
-        }
-        if(choice.Provider.Compatible || choice.Provider.Gemini && gatewayModels.Contains(Agent.GeminiFamily(choice.Id))) return GatewayQuality(choice.Id);
-        var label = choice.Provider.Gemini && choice.Label == choice.Id
-            ? modelCatalog.FirstOrDefault(entry => entry.Value == choice.Id).Key.Item1 ?? choice.Label
-            : choice.Label;
-        return ModelQuality(choice.Provider.Name, choice.Id, label);
-    }
-
-    private static bool AllowedInAuto(string provider, string id) =>
-        !((provider == "Antigravity" || id.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)) &&
-          Agent.GeminiFamily(id).Split('-').Contains("pro")) &&
-        (!(provider == "DeepSeek" || id.Contains("deepseek", StringComparison.OrdinalIgnoreCase)) ||
-         !id.Contains("pro", StringComparison.OrdinalIgnoreCase));
-
     private static int? ModelQuality(string provider, string id, string label = "")
     {
         if (provider == "Codex" && SubscriptionQuality(id) is int level) return level;
@@ -392,24 +216,6 @@ sealed partial class WorkspaceWindow
         };
     }
 
-    private static (ModelChoice Option, int Quality, double? Price)[] RankCandidates(
-        IEnumerable<(ModelChoice Option, int? Quality, double? Price)> candidates, TaskClass kind, int minimumQuality,
-        bool escalating, bool repeatedTests, Engine current)
-    {
-        return candidates.Where(candidate => AllowedInAuto(candidate.Option.Provider.Name, candidate.Option.Id) && candidate.Quality >= minimumQuality &&
-                (kind != TaskClass.Complex || candidate.Quality > 0))
-            .OrderByDescending(candidate=>candidate.Option.Account==true)
-            .ThenBy(candidate => RouteTier(kind, candidate.Quality!.Value, escalating))
-            .ThenBy(candidate => candidate.Price ?? double.PositiveInfinity)
-            .ThenBy(candidate => repeatedTests && candidate.Option.Provider.Codex ? 0 : 1)
-            .ThenBy(candidate => candidate.Option.Provider == current ? 0 : 1)
-            .ThenBy(candidate => $"{candidate.Option.Provider.Name}/{candidate.Option.Id}", StringComparer.Ordinal)
-            .Select(candidate => (candidate.Option, candidate.Quality!.Value, candidate.Price))
-            .ToArray();
-    }
-
-    private readonly Dictionary<Engine, DateTime> quotaUntil = new();
-    private bool Cooling(Engine engine) => UsesCliAccount(engine) && quotaUntil.GetValueOrDefault(engine) > DateTime.UtcNow;
     private static int? SubscriptionQuality(string id) =>
         Regex.IsMatch(id, @"^gpt-[0-9]+(?:\.[0-9]+)?-(luna|sol|astra)$") ?
             id.EndsWith("-luna") ? 0 : id.EndsWith("-sol") ? 1 : 2 : null;
@@ -434,134 +240,11 @@ sealed partial class WorkspaceWindow
         return Regex.IsMatch(errors.ToString(), @"insufficient_quota|usage_limit_reached|usage limit|quota exceeded|exceeded your quota|rate limit exceeded|resource_exhausted|api error: 429|http 429|лимит запросов исчерпан", RegexOptions.IgnoreCase);
     }
 
-    private static int AccountTier(TaskClass kind, int level, bool escalating) => escalating ? level : kind switch {
-        TaskClass.Complex => 2 - level,
-        TaskClass.Working => level == 1 ? 0 : level == 2 ? 1 : 2,
-        _ => level
-    };
-
     internal static bool DirectText(string text)
     {
         var value = text.Trim().ToLowerInvariant();
         return value.Length <= 600 && !Regex.IsMatch(value, @"\b(файл\w*|проект\w*|папк\w*|files?|folders?|projects?|readme)\b|[/\\]") && !Regex.IsMatch(value, @"[\r\n\u0085\u2028\u2029]") && ClassifyTurn(value, []) == TaskClass.Simple &&
             (IsGreeting(value) || Regex.IsMatch(value, @"^(переведи|translate|резюмируй|summarize)\s+\S|^(сколько будет |вычисли |calculate )?[0-9][0-9., +×÷*/()−-]*\??$"));
-    }
-
-    internal static bool PrefersGemini(string text) => Regex.IsMatch(text, @"\b(UI|UX)\b") || Regex.IsMatch(text.ToLowerInvariant(),
-        @"\b(интерфейс\w*|дизайн\w*|вёрстк\w*|верстк\w*|макет\w*|frontend|css|layout|design|ui/ux)\b");
-
-    private ModelChoice? AutomaticModel(TaskClass kind, Guid? routingId, int minimumQuality, bool escalating, bool repeatedTests, bool reserve = false, string text = "")
-    {
-        var excluded = new Dictionary<string, int>();
-        void Exclude(string reason) => excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
-
-        var rejected = new List<object>();
-        var candidates = AvailableModels().Where(o => (!o.Provider.Compatible || (o.ConnectionID==null ? GatewayEligible(o.Id,text) :
-            connections.Available.Any(row=>row.Id==o.ConnectionID && (row.Protocol!="gateway" || GatewayQuality(o.Id)!=null) &&
-              (row.Capabilities.Contains("tools") || !NeedsTools(text))))) && !(o.Account==true && quotaUntil.GetValueOrDefault(o.Provider)>DateTime.UtcNow) && (!reserve || o.Account==true ||
-            settings.FallbackProviders is not { Length: > 0 } || settings.FallbackProviders.Contains(o.Provider.Name))).Select(option => option.Provider.Gemini
-                ? option with { Id = Agent.ResolveGeminiModel(option.Id, "", modelCatalog) } : option)
-            .Select(option =>
-            {
-                bool codexAccount = option.Provider.Codex && option.Account==true;
-                int? quality = codexAccount ? (option.Id.Length == 0 && !codexCatalog.Any(o => SubscriptionQuality(o.Id) != null) ? 1 : SubscriptionQuality(option.Id)) : Quality(option);
-                if(!codexAccount && option.Id.Length>0 && !Regex.IsMatch(option.Id,"embedding|-image|-video|-audio|-tts|-realtime",RegexOptions.IgnoreCase))
-                    quality??=FallbackQuality(option.Id,null);
-                if (option.Provider.Gemini && quality is not null)
-                {
-                    var variant = modelCatalog.FirstOrDefault(entry => entry.Value == option.Id);
-                    if (variant.Key.Item2 is { Length: > 0 } &&
-                        option.Id != Agent.ResolveGeminiModel(variant.Key.Item1, quality == 0 ? "low" : "medium", modelCatalog))
-                        return (Option: option, Quality: (int?)null, Price: (double?)null);
-                }
-                var price = quality is null ? null : option.ConnectionID!=null ? option.Price : option.Price ?? RoutingPrice(option.Provider, option.Id);
-                if (quality is null)
-                    Exclude(codexAccount ? "codex_account_uses_default" : $"{option.Provider.Name}:unclassified");
-                if (quality < minimumQuality || (kind == TaskClass.Complex && quality == 0))
-                    rejected.Add(new { provider = option.Provider.Name, model = RoutingLog.Model(option.Id),
-                        reason = quality < minimumQuality ? "below_escalation_tier" : "economical_excluded_for_complex", referenceUSD = price });
-                return (Option: option, Quality: quality, Price: price);
-            });
-        bool visual = settings.PreferGemini || PrefersGemini(text);
-        bool shortText = !escalating && kind == TaskClass.Simple && minimumQuality == 0 && DirectText(text);
-        var choices = RankCandidates(candidates, kind, minimumQuality, escalating, repeatedTests, Engine)
-            .OrderByDescending(c=>c.Option.Account==true)
-            .ThenBy(c => c.Option.Account==true ? AccountTier(kind, c.Quality, escalating) :
-                !escalating && (c.Option.Provider.Gemini || c.Option.Provider.Compatible) &&
-                GatewayQuality(c.Option.Id)==(kind==TaskClass.Simple ? 0 : kind==TaskClass.Complex ? 2 : 1)
-                    ? (c.Option.Provider.Gemini ? 5 : 6) :
-                shortText && settings.DirectShortText && c.Option.Provider.DeepSeek && c.Option.Id == "deepseek-flash" ? 9 : 10)
-            .ThenBy(c => visual && c.Option.Account==true && c.Option.Provider.Gemini ? 0 : 1)
-            .ThenBy(c => c.Option.Account==true && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null ? 0 : 1)
-            .ThenByDescending(c => c.Option.Account==true && c.Option.Provider.Codex && SubscriptionQuality(c.Option.Id) != null
-                ? Version.Parse(c.Option.Id.Split('-')[1] + (c.Option.Id.Contains('.') ? "" : ".0")) : null).ToArray();
-        var ranked = choices.Select(candidate => new
-        {
-            connectionID=candidate.Option.Source,reason=ModelQuality(candidate.Option.Provider.Name,candidate.Option.Id)==null ? "unknown-model-fallback":"known-model",
-            provider = candidate.Option.Provider.Name, model = RoutingLog.Model(candidate.Option.Id),
-            quality = candidate.Quality switch { 0 => "economical", 1 => "standard", _ => "premium" },
-            tier = RouteTier(kind, candidate.Quality, escalating), referenceUSD = candidate.Price
-        });
-        RoutingLog.Write(routingId, "ranking", new { ranked, excluded, rejected,
-            unavailableProviders = Engine.All.Where(provider => Credential(provider) is null).Select(provider => provider.Name),
-            currentProvider = Engine.Name });
-        var winner = choices.FirstOrDefault().Option;
-        return shortText && winner is { Provider.DeepSeek: true, Id: "deepseek-flash" } ? winner with { Direct = true } : winner;
-    }
-
-    private async Task<bool> ConfirmPaid(ModelChoice target)
-    {
-        var dialog=Dialog(T("Перейти на платный API?", "Switch to a paid API?"),460);
-        dialog.Content=new StackPanel{Margin=new Thickness(18),Spacing=10,Children={
-            Heading(target.ToString()),Row(Action(T("Отмена","Cancel"),()=>dialog.Close(false)),
-            Action(T("Продолжить","Continue"),()=>dialog.Close(true)))}};
-        confirmingEconomyRun=true;
-        try {return await dialog.ShowDialog<bool>(this);}
-        finally {confirmingEconomyRun=false;}
-    }
-
-    private bool confirmingEconomyRun;
-
-    private enum RouteDecision { CurrentRequest, WithContext, KeepCurrent }
-
-    private async Task<RouteDecision?> ConfirmEconomyRun(Engine provider, string modelId, bool upgrade, bool canShare,
-                                                         string current, bool restoreTask = false, bool repeatedFailure = false)
-    {
-        confirmingEconomyRun = true;
-        var dialog = Dialog(T("Авто · подбор модели", "Auto · model selection"), 475);
-        var start = new Button { Content = restoreTask ? T("Возобновить первую задачу", "Resume first task") :
-            canShare ? T("Только запрос", "Current request only") : T("Запустить задачу", "Run task") };
-        start.Click += (_, _) => dialog.Close(restoreTask ? RouteDecision.WithContext : RouteDecision.CurrentRequest);
-        var cancel = new Button { Content = T("Отмена", "Cancel") };
-        cancel.Click += (_, _) => dialog.Close();
-        var keep = new Button { Content = T("Остаться на текущей модели", "Keep current model") };
-        ToolTip.SetTip(keep, current);
-        keep.Click += (_, _) => dialog.Close(RouteDecision.KeepCurrent);
-        var actions = new StackPanel { Spacing = 6 };
-        actions.Children.AddRange([start, keep, cancel]);
-        if (canShare && !restoreTask)
-        {
-            var share = new Button { Content = T("Запустить с контекстом", "Run with context") };
-            share.Click += (_, _) => dialog.Close(RouteDecision.WithContext);
-            actions.Children.Insert(1, share);
-        }
-        var estimate = RoutingPrice(provider, modelId) is { } price
-            ? T($"Ориентир за 1 000 входных и 300 выходных токенов: ${price:0.000000}.\n",
-                $"Reference for 1,000 input and 300 output tokens: ${price:0.000000}.\n") : "";
-        dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 9,
-            Children = { Heading(provider.Name + " · " + (modelId.Length == 0 ? T("По умолчанию", "Default") : modelId)),
-                new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Text =
-                    (repeatedFailure ? T("Те же тесты упали повторно. Предлагаю более сильную модель.\n\n",
-                                         "The same tests failed again. A stronger model is available.\n\n") : "") +
-                    (upgrade && !repeatedFailure && !restoreTask ? T("Экономичная модель недоступна. Выбрана модель более высокого класса.\n\n",
-                                 "An economy model is unavailable. A higher-tier model was selected.\n\n") : "") + estimate +
-                    T("Стоимость задачи неизвестна. За один запуск CLI может обратиться к модели несколько раз.",
-                      "The task cost is unknown. The CLI may call the model more than once during a task.") +
-                    (canShare ? "\n" + T("Выберите, приложить ли контекст разговора.",
-                                          "Choose whether to include conversation context.") : ""),
-                }, actions } };
-        try { return await dialog.ShowDialog<RouteDecision?>(this); }
-        finally { confirmingEconomyRun = false; }
     }
 
     private void SelectModel(ModelChoice choice)
@@ -614,7 +297,7 @@ sealed partial class WorkspaceWindow
         {
             var loads = new List<Task>();
             if (Engine.Codex && Engine.All.FirstOrDefault(engine => engine.Codex) is { } codex &&
-                EnabledForAuto(codex,true) && codex.Find() is { } executable)
+                ConnectionEnabled(codex,true) && codex.Find() is { } executable)
                 loads.Add(RefreshCodex(codex, executable));
             await Task.WhenAll(loads);
             if (dialog.IsVisible) { choices = Rows(); Filter(); }
@@ -671,7 +354,7 @@ sealed partial class WorkspaceWindow
     {
         var codex = Engine.All.First(engine => engine.Codex);
         if ((automatic.IsChecked == true || Engine.Codex) &&
-            EnabledForAuto(codex,true) && !codexSignedIn && codex.Find() is { } executable)
+            ConnectionEnabled(codex,true) && !codexSignedIn && codex.Find() is { } executable)
             _ = RefreshCodex(codex, executable);
 
         if (automatic.IsChecked == true && modelCatalog.Count == 0)
@@ -761,47 +444,4 @@ sealed partial class WorkspaceWindow
         RequestedThemeVariant = RequestedThemeVariant, WindowStartupLocation = WindowStartupLocation.CenterOwner
     };
 
-}
-
-
-static class RoutingLog
-{
-    internal static readonly string PathToLog = Path.Combine(
-        Settings.DirectoryPath, "routing.jsonl");
-    private const long SizeLimit = 2 * 1024 * 1024;
-    private static readonly object gate = new();
-
-    internal static string Model(string? id)
-    {
-        if (string.IsNullOrEmpty(id)) return "default";
-        return id.Length <= 120 && !id.StartsWith("sk-", StringComparison.OrdinalIgnoreCase) &&
-            !id.StartsWith("AIza", StringComparison.Ordinal) &&
-            Regex.IsMatch(id, @"^[~a-zA-Z0-9][a-zA-Z0-9 ._~:/()\[\]-]*$") ? id : "[redacted]";
-    }
-
-    internal static void Write(Guid? id, string kind, object? fields = null, string? file = null)
-    {
-        if (id is null) return;
-        file ??= PathToLog;
-        var row = new Dictionary<string, object?>
-        {
-            ["id"] = id, ["event"] = kind, ["time"] = DateTimeOffset.UtcNow
-        };
-        if (fields is not null)
-            foreach (var property in JsonSerializer.SerializeToElement(fields).EnumerateObject())
-                row[property.Name] = property.Value;
-        var line = JsonSerializer.Serialize(row) + "\n";
-        lock (gate)
-        {
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                var info = new FileInfo(file);
-                if (info.Exists && info.Length + Encoding.UTF8.GetByteCount(line) > SizeLimit)
-                    File.Move(file, Path.ChangeExtension(file, "previous.jsonl"), overwrite: true);
-                File.AppendAllText(file, line, Encoding.UTF8);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        }
-    }
 }

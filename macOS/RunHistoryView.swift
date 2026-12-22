@@ -58,9 +58,6 @@ struct RunHistoryView: View {
                     }
                 }
             }
-            Button(tr("Показать журнал «Авто» в Finder", "Show Auto routing log in Finder")) {
-                NSWorkspace.shared.activateFileViewerSelecting([RoutingLog.url])
-            }.disabled(!FileManager.default.fileExists(atPath: RoutingLog.url.path))
             if !store.entries.isEmpty {
                 Button(tr("Очистить историю…", "Clear history…"), role: .destructive) { confirmClear = true }.disabled(readingOnly)
             }

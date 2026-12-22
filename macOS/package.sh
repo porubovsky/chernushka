@@ -12,8 +12,8 @@ mkdir -p "$(dirname "$output")"
 build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
 
-PORUBOT_ARCH=arm64 PORUBOT_PRIVATE_ROUTING_TEXT=0 bash "$here/build.sh" "$build/arm64"
-PORUBOT_ARCH=x86_64 PORUBOT_PRIVATE_ROUTING_TEXT=0 bash "$here/build.sh" "$build/x86_64"
+PORUBOT_ARCH=arm64 bash "$here/build.sh" "$build/arm64"
+PORUBOT_ARCH=x86_64 bash "$here/build.sh" "$build/x86_64"
 mkdir "$build/package"
 app="$build/package/Chernushka.app"
 ditto "$build/arm64/Chernushka.app" "$app"

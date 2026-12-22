@@ -298,12 +298,6 @@ struct RunnerChecks {
         precondition(LocalRouting.gatewayQuality("gemini-3.8-flash-tts") == nil)
         precondition(LocalRouting.gatewayMatch("gemini-3.8-flash-low", catalog: ["gemini-3.8-flash"]) == "gemini-3.8-flash")
         precondition(LocalRouting.gatewayMatch("gemini-3.8-pro", catalog: ["gemini-3.8-flash"]) == nil)
-        precondition(!LocalRouting.allowedInAuto(.gemini, "gemini-3.1-pro-high"))
-        precondition(!LocalRouting.allowedInAuto(.deepseek, "deepseek-v4-pro"))
-        precondition(!LocalRouting.allowedInAuto(.router, "deepseek/deepseek-v4-pro"))
-        precondition(LocalRouting.allowedInAuto(.deepseek, "deepseek-flash"))
-        precondition(!LocalRouting.allowedInAuto(.gemini, "gemini-pro"))
-        precondition(LocalRouting.allowedInAuto(.gemini, "gemini-4-hydrogen"))
         precondition(Runner.needsRecovery(text: " \n", hasCalls: false, truncated: false))
         precondition(Runner.needsRecovery(text: "draft", hasCalls: true, truncated: true))
         precondition(!Runner.needsRecovery(text: "", hasCalls: true, truncated: false))
@@ -353,21 +347,6 @@ struct RunnerChecks {
         }
         precondition(blockedCommandLabel("python3 -c \"p.write_text('text')\"") == tr("Команда не выполнена", "Command did not run"))
         precondition(blockedCommandLabel("python3 -m pytest") == tr("Проверка не выполнена", "Verification did not run"))
-        precondition(LocalRouting.providerOrder(economy: true, coding: false).first == .deepseek)
-        precondition(LocalRouting.providerOrder(economy: false, coding: true).first == .codex)
-        precondition(LocalRouting.isCoding("Исправь тест в скрипте"))
-        struct RoutingFixture: Decodable {
-            let prompt: String
-            let historyBytes: Int
-            let classification: String
-            let greeting: Bool?
-        }
-        let fixtureData = try Data(contentsOf: URL(fileURLWithPath: "tests/auto-routing.json"))
-        for item in try JSONDecoder().decode([RoutingFixture].self, from: fixtureData) {
-            let actual = LocalRouting.classify(item.prompt, historyCharacters: item.historyBytes)
-            precondition(String(describing: actual) == item.classification)
-            if let greeting = item.greeting { precondition(LocalRouting.isGreeting(item.prompt) == greeting) }
-        }
         let geminiCatalog = ModelChoice.catalog(
             "flash-low\tGemini 3.8 Flash (Low)\nflash-high\tGemini 3.8 Flash (High)\nGemini Test (XHigh)\n"
         )
@@ -385,7 +364,6 @@ struct RunnerChecks {
         precondition(ModelChoice.catalog("opaque-argon\tGemini 4 Argon (Medium)\ngemini-4-neon-medium\tGemini 4 Neon (Medium)").map(\.selector) == ["gemini-4-neon-medium"])
         precondition(LocalRouting.quality(provider: .gemini, id: "Gemini 3.7 Flash (High)") == .economical)
         precondition(LocalRouting.quality(provider: .gemini, id: "gemini-4-neon-image") == nil)
-        precondition(LocalRouting.referenceCost(provider: .gemini, id: "gemini-3.7-flash") == nil)
         precondition(LocalRouting.quality(provider: .claude, id: "claude-haiku-4-5-20251001") == .economical)
         precondition(LocalRouting.quality(provider: .claude, id: "sonnet") == .standard)
         precondition(LocalRouting.quality(provider: .router, id: "anthropic/claude-opus-4.8") == .premium)
@@ -396,31 +374,6 @@ struct RunnerChecks {
             let args = Engine.gemini.arguments(model: flash, effort: effort, mode: "plan", catalog: false)
             precondition(!args.contains("--effort"))
         }
-        let deepSeekFlash: (Engine, String, LocalRouting.Quality) = (.deepseek, "deepseek-flash", .economical)
-        let geminiFlash: (Engine, String, LocalRouting.Quality) = (.gemini, "gemini-3.8-flash-low", .economical)
-        precondition(LocalRouting.prefers(deepSeekFlash, over: geminiFlash, for: .simple, current: .gemini))
-        precondition(LocalRouting.prefers(deepSeekFlash, over: geminiFlash, for: .working, current: .gemini))
-        let haiku: (Engine, String, LocalRouting.Quality) = (.claude, "haiku", .economical)
-        let pro: (Engine, String, LocalRouting.Quality) = (.deepseek, "deepseek-v4-pro", .premium)
-        let codexStandard: (Engine, String, LocalRouting.Quality) = (.codex, "gpt-5.4", .standard)
-        precondition(LocalRouting.prefers(haiku, over: deepSeekFlash, for: .simple, current: .deepseek))
-        precondition(LocalRouting.prefers(codexStandard, over: haiku, for: .working, current: .claude))
-        precondition(LocalRouting.prefers(pro, over: codexStandard, for: .complex, current: .codex))
-        let codexAccount: (Engine, String, LocalRouting.Quality) = (.codex, "", .standard)
-        let hydrogen: (Engine, String, LocalRouting.Quality) = (.gemini, "gemini-4-hydrogen-medium", .standard)
-        let neon: (Engine, String, LocalRouting.Quality) = (.gemini, "gemini-4-neon-medium", .premium)
-        let carbon: (Engine, String, LocalRouting.Quality) = (.gemini, "gemini-4-carbon-medium", .premium)
-        precondition(LocalRouting.prefers(codexAccount, over: hydrogen, for: .simple, current: .deepseek, escalating: true, repeatedTests: true))
-        precondition(LocalRouting.prefers(hydrogen, over: pro, for: .complex, current: .deepseek, escalating: true))
-        precondition(LocalRouting.prefers(codexStandard, over: pro, for: .complex, current: .deepseek, escalating: true))
-        precondition(LocalRouting.prefers(neon, over: carbon, for: .complex, current: .deepseek, escalating: true))
-        precondition(LocalRouting.referenceCost(provider: .gemini, id: "Gemini 4 Carbon (High)") == 0.01)
-        precondition(LocalRouting.referenceCost(provider: .gemini, id: "gemini-4-neon-xhigh") == 0.0075)
-        precondition(LocalRouting.classifyTurn("Продолжай!", previous: ["Проверь безопасность авторизации", "Продолжай"]) == .complex)
-        precondition(LocalRouting.classifyTurn("Переведи слово security", previous: ["Проверь безопасность авторизации"]) == .simple)
-        let before = LocalRouting.referenceCost(provider: .gemini, id: "gemini-3.8-flash-low", date: Date(timeIntervalSince1970: 1_798_761_599))
-        let after = LocalRouting.referenceCost(provider: .gemini, id: "gemini-3.8-flash-low", date: Date(timeIntervalSince1970: 1_798_761_600))
-        precondition(before.map { $0 * 2 } == after)
         precondition(ConversationHandoff.resumeID(id, previousModel: "gemini-3.8-flash-low", model: "gemini-3.8-flash-low", share: true) == id)
         precondition(ConversationHandoff.resumeID(id, previousModel: "gemini-3.8-flash-low", model: "gemini-3.8-flash-high", share: true) == nil)
         precondition(ConversationHandoff.resumeID(id, previousModel: "gemini-3.8-flash-low", model: "gemini-3.8-flash-low", share: false) == nil)
@@ -440,59 +393,16 @@ struct RunnerChecks {
         precondition(!LocalRouting.routeChanged(from: (.deepseek, "deepseek-flash"), to: .deepseek, model: "deepseek-flash"))
         precondition(LocalRouting.routeChanged(from: (.deepseek, "deepseek-flash"), to: .deepseek, model: "deepseek-v4-pro"))
         precondition(LocalRouting.routeChanged(from: (.deepseek, "deepseek-flash"), to: .codex, model: ""))
-        let puzzle = LocalRouting.taskDecision("Докажи решение задачи о монетах", state: nil, previous: [])
-        let confusion = LocalRouting.taskDecision("Во блин, ничего не понял", state: puzzle.task, previous: [])
-        precondition(confusion.keepsRoute && confusion.kind == .complex && confusion.reason == "explanation")
-        precondition(confusion.task?.id == puzzle.task?.id)
-        let failed = LocalRouting.taskDecision("Решение неверное", state: puzzle.task, previous: [])
-        precondition(failed.escalates && LocalRouting.minimumQuality(failed, current: .standard) == 2)
-        let closed = LocalRouting.taskDecision("Задача решена", state: puzzle.task, previous: [])
-        let reopenedTask = LocalRouting.taskDecision("Решение неверное", state: closed.task, previous: [])
-        precondition(closed.task?.active == false && reopenedTask.task?.active == true && reopenedTask.task?.id == puzzle.task?.id)
-        let newTask = LocalRouting.taskDecision("Новая задача: переведи слово security", state: puzzle.task, previous: [])
-        precondition(newTask.resetsContext && newTask.kind == .simple && newTask.task?.id != puzzle.task?.id)
-        let handoffOnFailure = ConversationHandoff.prompt("Решение неверное", turns: exchanges, originalTask: "Original problem")
-        precondition(handoffOnFailure.contains("Original problem") && !handoffOnFailure.contains("Question 4"))
-        precondition(handoffOnFailure.contains("Question 5") && handoffOnFailure.contains("Answer 6"))
-        let testReport = "Упали test_boundary_is_half_open и test_retry_after_exact. Вывод: AssertionError"
-        let firstTestReport = LocalRouting.taskDecision(testReport, state: puzzle.task, previous: [])
-        let sameReport = LocalRouting.taskDecision("FAILED test_retry_after_exact and test_boundary_is_half_open",
-                                                  state: firstTestReport.task, previous: [])
-        let differentReport = LocalRouting.taskDecision("Упал test_keys_are_independent", state: firstTestReport.task, previous: [])
-        precondition(firstTestReport.reason == "retry_same_agent" && firstTestReport.keepsRoute)
-        precondition(sameReport.reason == "repeated_test_failure" && sameReport.escalates && sameReport.task?.testFailure == nil)
-        precondition(differentReport.reason == "retry_same_agent")
-        precondition(LocalRouting.testFailureSignature("401 Unauthorized while test_boundary_is_half_open failed") == nil)
-        let readme = LocalRouting.taskDecision("Ок, новая задача: напиши README модуля, 20 строк", state: puzzle.task, previous: [])
-        let restoredTask = LocalRouting.taskDecision("Вернись к первой задаче: добавь счётчик отказов",
-                                                     state: readme.task, previous: [], firstTask: puzzle.task)
-        precondition(readme.resetsContext && readme.task?.id != puzzle.task?.id)
-        precondition(restoredTask.keepsRoute && restoredTask.reason == "return_to_task" && restoredTask.task?.id == puzzle.task?.id)
-        precondition(LocalRouting.taskDecision("Вернись к первой задаче", state: nil, previous: []).reason == "task_not_found")
-        let oldChat = LocalRouting.taskDecision("А почему?", state: nil, previous: ["Проверь безопасность авторизации"])
-        precondition(oldChat.keepsRoute && oldChat.kind == .complex)
-        struct Step: Decodable { let prompt, reason, kind: String }
         let families = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]
-        for (index, kind) in [LocalRouting.TaskClass.simple, .working, .complex].enumerated() {
-            let best = families.min {
-                LocalRouting.subscriptionRank(LocalRouting.subscriptionQuality($0)!, kind: kind, escalating: false)
-                < LocalRouting.subscriptionRank(LocalRouting.subscriptionQuality($1)!, kind: kind, escalating: false)
-            }
-            precondition(best == families[index])
-            precondition(LocalRouting.codexModel(best!, account: true, automatic: true, available: Set(families)) == best)
-        }
-        precondition(LocalRouting.subscriptionQuality("other-sol") == nil)
-        precondition(LocalRouting.codexModel(families[1], account: true, automatic: true, available: []) == "")
         for disabled in [false, true] {
             UserDefaults.standard.register(defaults: ["DisableCodexComputerUse": disabled])
             precondition(Engine.codex.arguments(model: families[1], effort: "", mode: "accept-edits", catalog: false, account: true).contains("computer_use") == disabled)
         }
         UserDefaults.standard.register(defaults: ["DisableCodexComputerUse": false])
-        print("PASS subscription routing Luna / Sol / Astra")
-        struct Intent: Decodable { let text: String; let direct: Bool; let visual: Bool }
+        struct Intent: Decodable { let text: String; let direct: Bool }
         let intents = try Data(contentsOf: URL(fileURLWithPath: "tests/routing-intent.json"))
         for item in try JSONDecoder().decode([Intent].self, from: intents) {
-            precondition(LocalRouting.directText(item.text) == item.direct && LocalRouting.prefersGemini(item.text) == item.visual, item.text)
+            precondition(LocalRouting.directText(item.text) == item.direct, item.text)
         }
         for approval in CodexApproval.allCases {
             for session in [nil, Self.id] {
@@ -518,41 +428,12 @@ struct RunnerChecks {
             .sorted { $0.id < $1.id }.map(\.id)
         precondition(router == ["a/model", "z/model"])
         print("PASS model picker rows: empty saved models dropped, order stable")
-        let journey = try Data(contentsOf: URL(fileURLWithPath: "tests/routing-journey.json"))
-        var state: LocalRouting.TaskState?
-        var first: LocalRouting.TaskState?
-        for (index, step) in try JSONDecoder().decode([Step].self, from: journey).enumerated() {
-            let decision = LocalRouting.taskDecision(step.prompt, state: state, previous: [], firstTask: first)
-            precondition(decision.reason == step.reason && String(describing: decision.kind) == step.kind,
-                         "Routing step \(index + 1): \(decision.reason), \(decision.kind)")
-            if step.reason == "new_task" { precondition(decision.task?.id != state?.id) }
-            if step.reason == "return_to_task" { precondition(decision.task?.id == first?.id) }
-            state = decision.task
-            if first == nil || first?.id == state?.id { first = state }
-        }
-        print("PASS shared multi-turn routing journey")
-        print("PASS shared economy-routing fixtures")
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent("porubot-tests-\(UUID().uuidString)")
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: folder) }
 
         try await checkNativeTools(folder)
-        let routingFile = folder.appendingPathComponent("routing.jsonl")
-        let routingID = UUID()
-        var routingFields: [String: Any] = ["taskClass": "simple", "model": "deepseek-flash"]
-        routingFields.merge(RoutingLog.text("sample prompt with local-secret", secrets: ["local-secret"])) { first, _ in first }
-        RoutingLog.write(routingID, "classified", routingFields, to: routingFile)
-        RoutingLog.write(routingID, "finished", ["durationSeconds": 1], to: routingFile)
-        let routeLines = try String(contentsOf: routingFile, encoding: .utf8).split(separator: "\n")
-        precondition(routeLines.count == 2 && routeLines.allSatisfy { $0.contains(routingID.uuidString) })
-        #if PRIVATE_ROUTING_TEXT
-        precondition(routeLines[0].contains("sample prompt") && !routeLines[0].contains("local-secret"))
-        #else
-        precondition(!routeLines[0].contains("sample prompt"))
-        #endif
-        let logPermissions = try files.attributesOfItem(atPath: routingFile.path)[.posixPermissions] as? NSNumber
-        precondition(logPermissions?.intValue == 0o600)
         let conversation = UUID()
         let workspace = SavedSession.workspace(folder.path)
         let firstSegment = SavedSession(id: "claude-segment", engine: Engine.deepseek.rawValue, folder: workspace,
@@ -706,7 +587,6 @@ struct RunnerChecks {
         precondition(pytestRunner.completedEntry?.pytestRuns == [failedTest, failedTest])
         precondition(!pytestRunner.deniedCommands.contains(pytest))
         print("PASS exact sandboxed pytest permission and consecutive matching tool results")
-        try checkRoutingJourney(runs: try requireValue(pytestRunner.completedEntry?.pytestRuns), passed: passedTest)
 
         let runner = Runner()
         let detachedOutput = try fixture("detached-output", """
@@ -1008,78 +888,6 @@ struct RunnerChecks {
         print("PASS native DeepSeek batch, read-only, path protection, refusal and conflict")
     }
 
-    @MainActor
-    private static func checkRoutingJourney(runs: [PytestRun], passed: PytestRun) throws {
-        typealias Route = (Engine, String, LocalRouting.Quality)
-        func select(_ catalog: [(Engine, String)], decision: LocalRouting.TurnDecision,
-                    current: Route?, repeatedTests: Bool = false) -> Route? {
-            let minimum = LocalRouting.minimumQuality(decision, current: current?.2)
-            let eligible: [Route] = catalog.compactMap { provider, model in
-                let quality = provider == .codex && model.isEmpty
-                    ? LocalRouting.Quality.standard : LocalRouting.quality(provider: provider, id: model)
-                guard let quality, quality.rawValue >= minimum else { return nil }
-                return (provider, model, quality)
-            }
-            return eligible.min { lhs, rhs in
-                LocalRouting.prefers(lhs, over: rhs, for: decision.kind, current: current?.0 ?? .deepseek,
-                                     escalating: decision.escalates, repeatedTests: repeatedTests)
-            }
-        }
-
-        let catalog: [(Engine, String)] = [
-            (.gemini, "gemini-4-carbon-medium"), (.gemini, "gemini-4-argon-medium"),
-            (.gemini, "gemini-4-hydrogen-medium"), (.gemini, "gemini-4-neon-medium"),
-            (.gemini, "gemini-3.8-flash-low"), (.deepseek, "deepseek-flash"), (.codex, "")
-        ]
-        let anchor = "Ограничь запросы до пяти в минуту на клиента. Проверь точную границу окна и независимость ключей."
-        let start = LocalRouting.taskDecision(anchor, state: nil, previous: [])
-        let first = try requireValue(select(catalog, decision: start, current: nil))
-        precondition(start.kind == .simple && first.0 == .deepseek && first.1 == "deepseek-flash")
-        let explanation = LocalRouting.taskDecision("Поясни, почему граница полуоткрытая", state: start.task, previous: [anchor])
-        precondition(explanation.keepsRoute && explanation.task?.id == start.task?.id)
-        let report = LocalRouting.taskDecision("Упал test_window_boundary", state: explanation.task, previous: [anchor])
-        precondition(report.keepsRoute && !report.escalates)
-        let quota = LocalRouting.taskDecision("429 quota exceeded while test_window_boundary failed", state: report.task, previous: [anchor])
-        precondition(!quota.escalates)
-
-        precondition(runs.count == 2 && PytestRun.repeatedFailure([runs[0], passed, runs[1]]) == nil)
-        precondition(PytestRun.repeatedFailure(runs) != nil)
-        let escalation = LocalRouting.TurnDecision(task: report.task, kind: report.kind, reason: "repeated_pytest_output")
-        let standard = try requireValue(select(catalog, decision: escalation, current: first, repeatedTests: true))
-        precondition(standard.0 == .codex && standard.1.isEmpty)
-        precondition(LocalRouting.routeChanged(from: (first.0, first.1), to: standard.0, model: standard.1))
-        let codexArgs = Engine.codex.arguments(model: standard.1, effort: "", mode: "plan", catalog: false, account: true)
-        precondition(!codexArgs.contains("--model") && !codexArgs.contains("resume"))
-
-        let continued = "Продолжай с проверкой граничного значения"
-        let conversation = UUID()
-        let entries = [anchor, "СТАРАЯ РЕПЛИКА", "Проверь независимость ключей", "Проверь границу окна"].map { prompt in
-            HistoryEntry(id: UUID(), timestamp: Date(), engine: first.0.rawValue, model: first.1,
-                         folder: "/tmp", sessionID: id, prompt: prompt, thinking: "ВНУТРЕННИЙ ТЕКСТ",
-                         response: "Проверка выполнена", status: "Done", duration: nil,
-                         routingTask: start.task, conversationID: conversation)
-        }
-        let handoff = ConversationHandoff.prompt(continued, turns: entries, originalTask: report.task?.anchor)
-        precondition(handoff.contains(anchor) && handoff.contains("Проверь независимость ключей") && handoff.contains("Проверь границу окна"))
-        precondition(!handoff.contains("ВНУТРЕННИЙ ТЕКСТ") && !handoff.contains("СТАРАЯ РЕПЛИКА"))
-        precondition(handoff.hasSuffix(continued))
-        precondition(ConversationHandoff.resumeID(id, previousModel: first.1, model: standard.1, share: true) == nil)
-        precondition(ConversationHandoff.resumeID(id, previousModel: first.1, model: first.1, share: false) == nil)
-
-        let failure = LocalRouting.taskDecision("Решение неверное", state: report.task, previous: [anchor])
-        let premium = try requireValue(select(catalog, decision: failure, current: standard))
-        precondition(premium.0 == .gemini && premium.1 == "gemini-4-neon-medium")
-        precondition(select(catalog, decision: failure, current: premium) == nil)
-        let separate = LocalRouting.taskDecision("Ок, новая задача: переведи hello\nИсправь файл",
-                                                 state: failure.task, previous: [anchor])
-        precondition(separate.resetsContext && separate.task?.id != start.task?.id)
-        precondition(separate.kind == .working, "A new multiline task must retain its original line breaks")
-        let restored = LocalRouting.taskDecision("Вернись к первой задаче: проверь границу окна",
-                                                 state: separate.task, previous: [anchor], firstTask: failure.task)
-        precondition(restored.keepsRoute && restored.task?.id == start.task?.id && restored.task?.anchor == anchor)
-        precondition(ConversationHandoff.resumeID(id, previousModel: first.1, model: first.1, share: true) == id)
-        print("PASS multi-turn routing: DeepSeek → Codex account default → Gemini Neon → separate task → restore")
-    }
 
     @MainActor
     private static func requireValue<T>(_ value: T?) throws -> T {
