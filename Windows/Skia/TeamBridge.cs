@@ -31,7 +31,7 @@ static class TeamBridge
         if(route=="cli") {
             var engine=Engine.All.First(e=>claude ? e.Name=="Claude Code" : e.Gemini);
             var cli=engine.Find()??throw new InvalidOperationException();
-            string[] args=claude?["-p","--tools","","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--no-session-persistence","--output-format","text"]:
+            string[] args=claude?["-p","--setting-sources","","--tools","","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--no-session-persistence","--output-format","text"]:
                 ["--print","--mode","plan","--sandbox","--disable-slash-commands","--output-format","text","--print-timeout","85"];
             var folder=Directory.CreateTempSubdirectory("cher-review-");
             try {

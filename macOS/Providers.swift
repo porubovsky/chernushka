@@ -428,6 +428,30 @@ struct PytestRun: Codable, Equatable {
     }
 }
 
+enum DeepSeekTransport {
+    static let key = "deepSeekTransport"
+    static let legacyKey = "deepSeekCLI"
+    static let claude = "cli"
+    static let api = "api"
+
+    // Absent setting is not the same as an explicit choice. Existing profiles
+    // without either key keep the direct API; fresh profiles default to Claude CLI.
+    static func resolve(defaults: UserDefaults, profileExists: Bool) -> String {
+        if let stored = defaults.string(forKey: key), stored == claude || stored == api { return stored }
+        if let legacy = defaults.object(forKey: legacyKey) as? Bool { return legacy ? claude : api }
+        return profileExists ? api : claude
+    }
+
+    @discardableResult
+    static func migrate(defaults: UserDefaults, profileExists: Bool) -> String {
+        let value = resolve(defaults: defaults, profileExists: profileExists)
+        if defaults.string(forKey: key) != value { defaults.set(value, forKey: key) }
+        return value
+    }
+
+    static func usesClaude(_ value: String?) -> Bool { value == claude }
+}
+
 enum Engine: String, CaseIterable {
     case gemini = "Antigravity", claude = "Claude Code", codex = "Codex", router = "OpenRouter", deepseek = "DeepSeek", compatible = "OpenAI Compatible"
 
@@ -604,15 +628,18 @@ enum Engine: String, CaseIterable {
             let commandSettings = #"{"sandbox":"# + sandbox + #","permissions":{"allow":"# + rules + "}}"
             let testInstruction = test.map { ["--append-system-prompt",
                 "To verify Python tests in this workspace, run exactly `\($0)` in Bash without pipes or extra arguments. Follow the user's request about when to run tests. Report the real result."] } ?? []
+            // Isolate from user and project Claude settings. Only the explicit
+            // MCP configuration below is loaded; project rules and env cannot leak in.
+            var mcp: [String: Any] = ["mcpServers": [String: Any]()]
+            if Self.useMacAX && Self.macAXInstalled && mode != "plan" && !catalog {
+                mcp = ["mcpServers": ["macax": ["command": Self.macAXPython, "args": ["-I", Self.macAXHost, "serve"]]] as [String:Any]]
+            }
+            let mcpConfig = (try? JSONSerialization.data(withJSONObject: mcp)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"mcpServers":{}}"#
             var arguments = ["-p", "--verbose", "--output-format", "stream-json",
+                             "--setting-sources", "",
+                             "--strict-mcp-config", "--mcp-config", mcpConfig,
                              "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
                              "--settings", commandSettings]
-            if Self.useMacAX && Self.macAXInstalled && mode != "plan" && !catalog {
-                let config = ["mcpServers": ["macax": ["command": Self.macAXPython, "args": ["-I", Self.macAXHost, "serve"]] as [String:Any]]]
-                if let data = try? JSONSerialization.data(withJSONObject: config) {
-                    arguments += ["--mcp-config", String(decoding: data, as: UTF8.self)]
-                }
-            }
             arguments += folders
             arguments += selection
             arguments += thinking

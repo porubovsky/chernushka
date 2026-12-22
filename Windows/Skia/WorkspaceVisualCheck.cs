@@ -123,6 +123,14 @@ sealed partial class WorkspaceWindow
         shim.ArgumentList.Add("app-server");
         Agent.PrepareCli(shim);
         Check(shim.FileName.EndsWith("cmd.exe") && !shim.Environment.ContainsKey("GITHUB_TOKEN") && shim.Arguments.Contains("app-server"),"shim + environment");
+        var claudeArgs=Agent.ClaudeArguments(false,false);
+        Check(claudeArgs.Contains("--setting-sources") && claudeArgs[claudeArgs.IndexOf("--setting-sources")+1]=="" &&
+            claudeArgs.Contains("--strict-mcp-config") && claudeArgs.Contains("--mcp-config") &&
+            claudeArgs[claudeArgs.IndexOf("--mcp-config")+1]=="{\"mcpServers\":{}}","Claude CLI isolation");
+        Check(Settings.ResolveDeepSeekTransport(false,false,false)=="cli" &&
+            Settings.ResolveDeepSeekTransport(false,false,true)=="api" &&
+            Settings.ResolveDeepSeekTransport(true,false,false)=="api" &&
+            Settings.ResolveDeepSeekTransport(true,true,true)=="cli","DeepSeek transport migration");
         foreach(var engine in Engine.All.Where(e=>e.SupportsAccount)) {
             var cli=new ModelChoice(engine,"same","same",Account:true);
             var api=cli with {Account=false};

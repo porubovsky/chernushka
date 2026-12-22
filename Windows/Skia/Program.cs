@@ -1313,9 +1313,25 @@ sealed partial class WorkspaceWindow : Window
             }
             else
             {
+                if (selected.DeepSeek && DeepSeekUsesClaude && selected.Find() is null)
+                {
+                    var choice = await MissingDeepSeekCli();
+                    if (choice == 2) { status.Text = T("Запуск отменён", "Run cancelled"); return; }
+                    if (choice == 1) { settings = settings with { DeepSeekTransport = "api" }; Save(); }
+                    else
+                    {
+                        try
+                        {
+                            await Agent.Install(selected, line => status.Text = line, cancellation.Token);
+                            if (selected.Find() is null) { status.Text = T("CLI не найден после установки. Укажите путь вручную.", "CLI was not found after installation. Enter its path manually."); return; }
+                        }
+                        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception)
+                        { status.Text = error.Message; return; }
+                    }
+                }
                 var tools = (selected.DeepSeek && proposed?.Direct != true && !DirectText(requestData.Prompt)) || (selected.Compatible && (external?.Capabilities.Contains("tools") ?? (gatewayFiles && IsGateway(apiBase))))
                     ? new DeepSeekTools(requestData.Folder, !requestData.Plan, ReviewDeepSeek) : null;
-                var direct=selected.DeepSeek && !settings.DeepSeekCli;
+                var direct=selected.DeepSeek && !DeepSeekUsesClaude;
                 var output = selected.Compatible || direct ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
                 cancellation.Token.ThrowIfCancellationRequested();
                 var reply = direct || external?.Protocol=="anthropic"

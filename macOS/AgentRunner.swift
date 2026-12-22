@@ -520,7 +520,11 @@ final class Runner: ObservableObject {
                 task.arguments = ["-c","agents.enabled=false"] + (task.arguments ?? [])
                 if let index=task.arguments?.firstIndex(of:"exec") {task.arguments?.insert("--ephemeral",at:index+1)}
             } else if engine.binary=="claude" {
-                task.arguments=(task.arguments ?? [])+["--tools","","--strict-mcp-config","--mcp-config",#"{"mcpServers":{}}"#,"--no-session-persistence"]
+                var arguments = task.arguments ?? []
+                if let index = arguments.firstIndex(of: "--mcp-config"), index + 1 < arguments.count {
+                    arguments[index + 1] = #"{"mcpServers":{}}"#
+                }
+                task.arguments = arguments + ["--tools", "", "--no-session-persistence"]
             }
         }
         if team && engine == .codex && account && prompt != nil {

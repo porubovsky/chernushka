@@ -135,7 +135,7 @@ enum TeamBridge {
         defer {try? FileManager.default.removeItem(at:folder)}
         let child=Process(),input=Pipe(),output=Pipe()
         child.currentDirectoryURL=folder;child.executableURL=URL(fileURLWithPath:path)
-        child.arguments=claude ? ["-p","--tools","","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--no-session-persistence","--output-format","text"] :
+        child.arguments=claude ? ["-p","--setting-sources","","--tools","","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--no-session-persistence","--output-format","text"] :
             ["--print","--mode","plan","--sandbox","--disable-slash-commands","--output-format","text","--print-timeout","85"]
         child.environment=engine.environment(key:"",account:true)
         child.environment?["CHERNUSHKA_MACAX"]="0"

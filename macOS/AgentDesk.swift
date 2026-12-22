@@ -1137,7 +1137,7 @@ struct Panel: View {
                                                    "connection": account ? "account" : "api_key",
                                                    "context": resumedID != nil ? "native_session" : priorTurns.isEmpty ? "none" : "excerpt",
                                                    "excerptTurns": min((escalation || taskResume != nil) && taskState != nil ? 2 : 5, priorTurns.count)])
-                    if chosen == .deepseek, !deepSeekCLI, let outgoing {
+                    if chosen == .deepseek, !deepSeekUsesClaude, let outgoing {
                         let tools = routed?.direct == true || LocalRouting.directText(outgoing) ? nil :
                             DeepSeekTools(folder: workingFolder, writable: selectedMode != "plan", review: Self.reviewDeepSeek)
 
@@ -1191,8 +1191,32 @@ struct Panel: View {
             }
             runTask(initialConsent, routingID)
         }
-        if chosen == .compatible || (chosen == .deepseek && !deepSeekCLI) { run("") } else if let executable = chosen.resolve(preferred) {
+        if chosen == .compatible || (chosen == .deepseek && !deepSeekUsesClaude) { run("") } else if let executable = chosen.resolve(preferred) {
             run(executable)
+        } else if chosen == .deepseek {
+            let alert = NSAlert()
+            alert.messageText = tr("DeepSeek через Claude недоступен", "DeepSeek via Claude is unavailable")
+            alert.informativeText = tr("Для DeepSeek через Claude Code нужен CLI claude. Установите Claude Code или переключите DeepSeek на прямой API.",
+                                       "DeepSeek via Claude Code needs the claude CLI. Install Claude Code or switch DeepSeek to the direct API.")
+            alert.addButton(withTitle: tr("Установить Claude Code", "Install Claude Code"))
+            alert.addButton(withTitle: tr("Использовать DeepSeek API", "Use DeepSeek API"))
+            alert.addButton(withTitle: tr("Отмена", "Cancel"))
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                runner.install(chosen) {
+                    guard let executable = chosen.resolve(preferred) else {
+                        runner.status = tr("CLI не найден после установки. Укажи путь вручную.", "CLI was not found after installation. Enter its path manually.")
+                        return
+                    }
+                    path.wrappedValue = executable
+                    run(executable)
+                }
+            case .alertSecondButtonReturn:
+                setDeepSeekUsesClaude(false)
+                run("")
+            default:
+                break
+            }
         } else {
             runner.install(chosen) {
                 guard let executable = chosen.resolve(preferred) else {
@@ -1384,7 +1408,23 @@ struct Panel: View {
     @AppStorage("selectedAPIConnection") private var selectedAPI:String?
     @State private var showProviders=false
     @AppStorage("deepSeekMaxTokens") private var deepSeekMaxTokens=16384
-    @AppStorage("deepSeekCLI") private var deepSeekCLI=false
+    private static let deepSeekTransportMigration: String = {
+        let defaults = UserDefaults.standard
+        let files = FileManager.default
+        let profile = defaults.object(forKey: "agentEngine") != nil || defaults.object(forKey: "selectedEngine") != nil
+            || defaults.object(forKey: "folder") != nil
+            || files.fileExists(atPath: AppFiles.directory.appendingPathComponent("connections.json").path)
+            || files.fileExists(atPath: AppFiles.directory.appendingPathComponent("history.json").path)
+        return DeepSeekTransport.migrate(defaults: defaults, profileExists: profile)
+    }()
+    private var deepSeekUsesClaude: Bool {
+        _ = Self.deepSeekTransportMigration
+        return DeepSeekTransport.usesClaude(UserDefaults.standard.string(forKey: DeepSeekTransport.key))
+    }
+    private func setDeepSeekUsesClaude(_ value: Bool) {
+        _ = Self.deepSeekTransportMigration
+        UserDefaults.standard.set(value ? DeepSeekTransport.claude : DeepSeekTransport.api, forKey: DeepSeekTransport.key)
+    }
     @State private var apiKey = ""
     private var activeAPI:Connection? { connections.available.first{$0.id==selectedAPI} }
 
@@ -1671,7 +1711,9 @@ struct Panel: View {
     @State private var modelSearch = ""
 
     private func isConnected(_ provider: Engine) -> Bool {
-        if provider != .compatible && provider != .deepseek && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil {return false}
+        if provider == .deepseek {
+            if deepSeekUsesClaude && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil {return false}
+        } else if provider != .compatible && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil {return false}
         if provider == .compatible { return !apiKey.isEmpty && !apiBase.isEmpty }
         let secret = (keys[provider] ?? Engine.inherited[provider.keyName] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         switch provider {
@@ -1724,7 +1766,7 @@ struct Panel: View {
         let account=choice.account==true
         let row=connections.available.first{$0.id==choice.connectionID}
         if choice.connectionID != nil && row==nil {return nil}
-        let direct=provider == .compatible || (provider == .deepseek && !deepSeekCLI)
+        let direct=provider == .compatible || (provider == .deepseek && !deepSeekUsesClaude)
         let preferred=((cliPaths[provider.rawValue] ?? "") as NSString).expandingTildeInPath
         let path=direct ? "" : provider.resolve(preferred) ?? ""
         guard direct || !path.isEmpty else {return nil}
@@ -1815,6 +1857,7 @@ struct Panel: View {
         let native = Engine.allCases.filter { $0 != .router }.flatMap { provider -> [UnifiedModel] in
             if provider == .compatible && !isConnected(provider) {return []}
             if provider != .compatible && provider != .deepseek && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil { return [] }
+            if provider == .deepseek && deepSeekUsesClaude && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil { return [] }
             return [true,false].flatMap { account -> [UnifiedModel] in
                 if account {
                     guard provider.supportsAccount, enabled(provider,true),
@@ -2083,7 +2126,14 @@ struct Panel: View {
             if p.supportsAccount {paths[p]=p.resolve(cliPaths[p.rawValue] ?? "")}
             let hasKey = !(keys[p] ?? Engine.inherited[p.keyName] ?? "").isEmpty
             let ids=p == .codex ? ["gpt-5.4-mini","gpt-5.4"] : p == .gemini ? geminiCatalog.map(\.selector) : p.presets
-            rows.append((p.rawValue+" · API",hasKey ? tr("Ключ задан","Key configured"):tr("Ключ не загружен","Key not loaded"),ids))
+            var state = hasKey ? tr("Ключ задан","Key configured"):tr("Ключ не загружен","Key not loaded")
+            if p == .deepseek {
+                let transport = deepSeekUsesClaude
+                    ? (p.resolve(cliPaths[p.rawValue] ?? "") == nil ? tr("Claude CLI не найден","Claude CLI missing") : tr("Через Claude CLI","Via Claude CLI"))
+                    : tr("Прямой API","Direct API")
+                state += " · " + transport
+            }
+            rows.append((p.rawValue+" · API",state,ids))
         }
         if !apiBase.isEmpty && !apiKey.isEmpty {rows.append(("Gateway / OpenAI Compatible",tr("Ключ задан","Key configured"),gatewayModels))}
         for row in connections.rows where row.protocol != "native" {
@@ -2104,7 +2154,15 @@ struct Panel: View {
                 }}
             if engine == .deepseek {
                 Stepper("Максимум токенов · \(deepSeekMaxTokens)",value:$deepSeekMaxTokens,in:256...16384,step:256)
-                Toggle("Использовать Claude CLI",isOn:$deepSeekCLI)
+                Toggle(tr("Через Claude Code CLI", "Via Claude Code CLI"), isOn: Binding(get: { deepSeekUsesClaude }, set: { setDeepSeekUsesClaude($0) }))
+                if deepSeekUsesClaude {
+                    Text(engine.resolve(cliPaths[engine.rawValue] ?? "") == nil
+                         ? tr("Claude Code CLI не найден. При запуске можно установить его или переключиться на прямой API.",
+                              "Claude Code CLI not found. On launch you can install it or switch to the direct API.")
+                         : tr("DeepSeek работает через Claude Code CLI. Прямой API — выключите переключатель.",
+                              "DeepSeek runs through Claude Code CLI. Turn the toggle off for the direct API."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             if engine == .gemini {
                 Text(engine.resolve(cliPaths[engine.rawValue] ?? "") == nil ? "CLI agy не найден" :

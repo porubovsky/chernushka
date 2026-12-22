@@ -16,6 +16,21 @@ sealed partial class WorkspaceWindow
     private bool UsesCliAccount(Engine engine) => engine.SupportsAccount &&
         (settings.AccountModes?.GetValueOrDefault(engine.Name, settings.UseCliAccount) ?? settings.UseCliAccount);
 
+    private bool DeepSeekUsesClaude => settings.DeepSeekTransport != "api";
+
+    private async Task<int> MissingDeepSeekCli()
+    {
+        var dialog=Dialog(T("DeepSeek через Claude недоступен","DeepSeek via Claude is unavailable"),520);
+        dialog.Content=new StackPanel{Margin=new Thickness(18),Spacing=10,Children={
+            new TextBlock{TextWrapping=Avalonia.Media.TextWrapping.Wrap,Text=T(
+                "Для DeepSeek через Claude Code нужен CLI claude. Установите Claude Code или переключите DeepSeek на прямой API.",
+                "DeepSeek via Claude Code needs the claude CLI. Install Claude Code or switch DeepSeek to the direct API.")},
+            Row(Action(T("Установить Claude Code","Install Claude Code"),()=>dialog.Close(0)),
+                Action(T("Использовать DeepSeek API","Use DeepSeek API"),()=>dialog.Close(1)),
+                Action(T("Отмена","Cancel"),()=>dialog.Close(2)))}};
+        return await dialog.ShowDialog<int>(this);
+    }
+
     private bool EnabledForAuto(Engine engine,bool account) =>
         connections.Enabled(engine,account,UsesCliAccount(engine));
 
@@ -123,9 +138,17 @@ sealed partial class WorkspaceWindow
         panel.Children.Insert(0,Action(T("Состояние подключений","Connection status"),async ()=>{dialog.Close();await ConnectionStatus();}));
         if(Engine.DeepSeek) {
             var limit=new NumericUpDown{Minimum=256,Maximum=16384,Value=settings.DeepSeekMaxTokens,Increment=256};
-            var cli=new CheckBox{Content="Использовать Claude CLI",IsChecked=settings.DeepSeekCli};
+            var cli=new CheckBox{Content=T("Через Claude Code CLI","Via Claude Code CLI"),IsChecked=DeepSeekUsesClaude};
+            var hint=new TextBlock{TextWrapping=Avalonia.Media.TextWrapping.Wrap,Opacity=.8,Text=DeepSeekUsesClaude
+                ? (Engine.Find() is null
+                    ? T("Claude Code CLI не найден. При запуске можно установить его или переключиться на прямой API.",
+                        "Claude Code CLI not found. On launch you can install it or switch to the direct API.")
+                    : T("DeepSeek работает через Claude Code CLI. Прямой API — снимите галочку.",
+                        "DeepSeek runs through Claude Code CLI. Clear the checkbox for the direct API."))
+                : T("DeepSeek работает через прямой API.","DeepSeek uses the direct API.")};
             panel.Children.Add(Row(new TextBlock{Text="Макс. токенов"},limit,cli));
-            dialog.Closed+=(_,_)=>{settings=settings with {DeepSeekMaxTokens=(int)(limit.Value??16384),DeepSeekCli=cli.IsChecked==true};Save();};
+            panel.Children.Add(hint);
+            dialog.Closed+=(_,_)=>{settings=settings with {DeepSeekMaxTokens=(int)(limit.Value??16384),DeepSeekTransport=cli.IsChecked==true?"cli":"api"};Save();};
         }
         dialog.Content = panel;
         try { await dialog.ShowDialog(this); }

@@ -75,7 +75,7 @@ record RoutingTask(Guid Id, int Kind, string Anchor, bool Active, string? TestFa
 record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null, string? ConnectionID=null);
 
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
-    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = true, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null, bool AutomaticQuotaRetry = true, string CodexApproval = "automatic", bool PreferGemini = false, bool DirectShortText = false, string? GatewayUrl=null, string? GatewayModel=null, bool GatewayRetry=false, int DeepSeekMaxTokens=16384, bool DeepSeekCli=false,string? SelectedAPI=null)
+    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = true, string Accent = "blue", bool AllowWeb = false, bool AutomaticModel = false, string[]? FallbackProviders = null, bool ShareFallbackContext = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null, bool AutomaticQuotaRetry = true, string CodexApproval = "automatic", bool PreferGemini = false, bool DirectShortText = false, string? GatewayUrl=null, string? GatewayModel=null, bool GatewayRetry=false, int DeepSeekMaxTokens=16384, bool DeepSeekCli=false,string? SelectedAPI=null,string DeepSeekTransport="")
 {
     internal static readonly string DirectoryPath = DataDirectory();
     private static string DataDirectory()
@@ -91,9 +91,30 @@ record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideS
     }
     private static string Config => Path.Combine(DirectoryPath, "settings.json");
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    // Absent setting is not the same as an explicit choice. Existing profiles
+    // without either key keep the direct API; fresh profiles default to Claude CLI.
+    internal static string ResolveDeepSeekTransport(bool legacyPresent,bool legacyValue,bool existingProfile) =>
+        legacyPresent ? (legacyValue ? "cli" : "api") : existingProfile ? "api" : "cli";
     public static Settings Read()
     {
-        try { return JsonSerializer.Deserialize<Settings>(File.ReadAllText(Config), JsonOptions) ?? new(); }
+        try
+        {
+            var text = File.ReadAllText(Config);
+            var legacyPresent = false;
+            try
+            {
+                using var document = JsonDocument.Parse(text);
+                legacyPresent = document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.EnumerateObject().Any(property => string.Equals(property.Name, "deepSeekCli", StringComparison.OrdinalIgnoreCase));
+            }
+            catch (JsonException) { }
+            var settings = JsonSerializer.Deserialize<Settings>(text, JsonOptions) ?? new();
+            if (string.IsNullOrEmpty(settings.DeepSeekTransport))
+                settings = settings with { DeepSeekTransport = ResolveDeepSeekTransport(legacyPresent, settings.DeepSeekCli, existingProfile: true) };
+            return settings;
+        }
+        catch (FileNotFoundException) { return new Settings(DeepSeekTransport: ResolveDeepSeekTransport(false, false, existingProfile: false)); }
+        catch (DirectoryNotFoundException) { return new Settings(DeepSeekTransport: ResolveDeepSeekTransport(false, false, existingProfile: false)); }
         catch (IOException) { return new(); }
         catch (JsonException) { return new(); }
     }
@@ -136,6 +157,17 @@ static class Agent
     internal static string[] ApprovalOptions(string mode) =>
         ["-c", mode == "never" ? "approval_policy=\"never\"" : "approval_policy=\"on-request\"",
          "-c", mode is "manual" or "never" ? "approvals_reviewer=\"user\"" : "approvals_reviewer=\"auto_review\""];
+
+    // Isolate from user and project Claude settings. Only the explicit empty
+    // MCP configuration is loaded; project rules, hooks and env cannot leak in.
+    internal static List<string> ClaudeArguments(bool plan,bool allowWeb) {
+        List<string> args=["-p","--verbose","--output-format","stream-json",
+            "--setting-sources","","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}",
+            "--permission-mode",plan ? "plan" : "acceptEdits",
+            "--disallowedTools","Bash,PowerShell,Monitor"];
+        if(allowWeb) args.AddRange(["--allowedTools","WebFetch,WebSearch"]);
+        return args;
+    }
 
     internal static void PrepareCli(ProcessStartInfo start)
     {
@@ -227,9 +259,7 @@ static class Agent
         }
         else
         {
-            args.AddRange(["-p", "--verbose", "--output-format", "stream-json",
-                "--permission-mode", r.Plan ? "plan" : "acceptEdits", "--disallowedTools", "Bash,PowerShell,Monitor"]);
-            if (r.Access.AllowWeb) args.AddRange(["--allowedTools", "WebFetch,WebSearch"]);
+            args.AddRange(ClaudeArguments(r.Plan, r.Access.AllowWeb));
             if (r.SessionId is { } claudeSession) args.AddRange(["--resume", claudeSession]);
         }
 
@@ -337,7 +367,7 @@ static class Agent
         }
     }
 
-    private static async Task<string> Install(Engine engine, Action<string> status, CancellationToken token)
+    internal static async Task<string> Install(Engine engine, Action<string> status, CancellationToken token)
     {
         var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
         var extension = engine.Codex ? ".ps1" : ".cmd";

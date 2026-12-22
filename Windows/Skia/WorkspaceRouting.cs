@@ -60,7 +60,7 @@ sealed partial class WorkspaceWindow
     private string? Credential(Engine engine,bool? selectedAccount=null)
     {
         bool cli=!image && (selectedAccount??UsesCliAccount(engine));
-        if(!image && !engine.Compatible && (!engine.DeepSeek || settings.DeepSeekCli) && engine.Find()==null)return null;
+        if(!image && !engine.Compatible && (!engine.DeepSeek || DeepSeekUsesClaude) && engine.Find()==null)return null;
         if (engine.Codex && cli) return !codexChecked || codexSignedIn ? "" : null;
         if (engine == Engine) return cli ? "" : Present(key.Text);
         if (cli) return engine.Find() is not null ? "" : null;

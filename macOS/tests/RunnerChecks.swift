@@ -312,11 +312,24 @@ struct RunnerChecks {
         precondition(Engine.codexHostOptions == ["--disable", "computer_use"])
         precondition(Engine.gemini.environment(key: "fixture")["GEMINI_API_KEY"] == "fixture")
         precondition(Engine.gemini.environment(key: "fixture")["CHERNUSHKA_MACAX"] == "1")
-        if Engine.macAXInstalled {
-            for engine in [Engine.claude, .router] {
-                precondition(engine.arguments(model: "", effort: "", mode: "accept-edits", catalog: false).contains("--mcp-config"))
-                precondition(!engine.arguments(model: "", effort: "", mode: "plan", catalog: false).contains("--mcp-config"))
+        for engine in [Engine.claude, .router, .deepseek] {
+            let active = engine.arguments(model: "", effort: "", mode: "accept-edits", catalog: false)
+            let plan = engine.arguments(model: "", effort: "", mode: "plan", catalog: false)
+            for args in [active, plan] {
+                precondition(args.contains("--setting-sources") && args.contains("--strict-mcp-config") && args.contains("--mcp-config"))
+                let settingIndex = args.firstIndex(of: "--setting-sources")!
+                precondition(settingIndex + 1 < args.count && args[settingIndex + 1] == "")
+                let mcpIndex = args.firstIndex(of: "--mcp-config")!
+                let config = try JSONSerialization.jsonObject(with: Data(args[mcpIndex + 1].utf8)) as? [String: Any]
+                precondition(config?["mcpServers"] is [String: Any])
             }
+            let planMcp = plan[plan.firstIndex(of: "--mcp-config")! + 1]
+            precondition(!planMcp.contains("macax"))
+        }
+        if Engine.macAXInstalled {
+            let active = Engine.claude.arguments(model: "", effort: "", mode: "accept-edits", catalog: false)
+            let activeMcp = active[active.firstIndex(of: "--mcp-config")! + 1]
+            precondition(activeMcp.contains("macax"))
             if ProcessInfo.processInfo.environment["CHERNUSHKA_TEST_MACAX"] != nil {
                 let schema = try await DesktopBridge.schema()
                 let names = schema.compactMap { $0["name"] as? String }
@@ -640,6 +653,24 @@ struct RunnerChecks {
         precondition(pytestArgs.contains { $0.contains("`" + pytest + "`") })
         precondition(!Engine.deepseek.arguments(model: "", effort: "", mode: "plan", catalog: false,
                                                pytestCommand: pytest).contains { $0.contains("Bash(") })
+        let suite = "deepseek-transport-\(UUID().uuidString)"
+        if let defaults = UserDefaults(suiteName: suite) {
+            defer { defaults.removePersistentDomain(forName: suite) }
+            precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: false) == "cli")
+            precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: true) == "api")
+            defaults.set(false, forKey: DeepSeekTransport.legacyKey)
+            precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: false) == "api")
+            defaults.set(true, forKey: DeepSeekTransport.legacyKey)
+            precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: true) == "cli")
+            defaults.set("api", forKey: DeepSeekTransport.key)
+            precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: false) == "api")
+            precondition(DeepSeekTransport.migrate(defaults: defaults, profileExists: false) == "api")
+            defaults.removeObject(forKey: DeepSeekTransport.key)
+            defaults.removeObject(forKey: DeepSeekTransport.legacyKey)
+            precondition(DeepSeekTransport.migrate(defaults: defaults, profileExists: false) == "cli")
+            precondition(defaults.string(forKey: DeepSeekTransport.key) == "cli")
+            print("PASS DeepSeek transport migration and Claude CLI isolation")
+        }
 
         func toolRow(_ id: String, command: String) throws -> String {
             let row: [String: Any] = ["type": "assistant", "message": ["content": [
