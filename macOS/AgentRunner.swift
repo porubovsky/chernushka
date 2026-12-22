@@ -510,7 +510,7 @@ final class Runner: ObservableObject {
             }
             task.currentDirectoryURL = URL(fileURLWithPath: folder)
         }
-        task.environment = engine.environment(key: key, account: account)
+        task.environment = engine.environment(key: key, account: account, model: model)
         let pytest = engine == .deepseek && prompt != nil && mode != "plan" ? PytestRun.command(in: folder) : nil
         if mode == "plan" { task.environment?["CHERNUSHKA_MACAX"] = "0" }
         task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb, pytestCommand: pytest, approval: approval)

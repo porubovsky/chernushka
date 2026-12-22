@@ -430,6 +430,16 @@ struct PytestRun: Codable, Equatable {
 
 enum DeepSeekTransport {
     static let key = "deepSeekTransport"
+    @discardableResult
+    static func bootstrap(defaults: UserDefaults, directory: URL) -> String {
+        let files = FileManager.default
+        let profile = defaults.object(forKey: "agentEngine") != nil || defaults.object(forKey: "selectedEngine") != nil
+            || defaults.object(forKey: "folder") != nil
+            || files.fileExists(atPath: directory.appendingPathComponent("connections.json").path)
+            || files.fileExists(atPath: directory.appendingPathComponent("history.json").path)
+        return DeepSeekTransport.migrate(defaults: defaults, profileExists: profile)
+    }
+
     static let legacyKey = "deepSeekCLI"
     static let claude = "cli"
     static let api = "api"
@@ -547,7 +557,7 @@ enum Engine: String, CaseIterable {
         }
     }
 
-    func environment(key: String, account: Bool = false) -> [String: String] {
+    func environment(key: String, account: Bool = false, model: String = "") -> [String: String] {
         let safe = Set(["HOME","PATH","TMPDIR","LANG","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"])
         var env = Self.inherited.filter { safe.contains($0.key.uppercased()) || $0.key.hasPrefix("LC_") }
         env["PATH"] = Self.searchPath
@@ -558,7 +568,7 @@ enum Engine: String, CaseIterable {
             if self == .deepseek {
                 for variable in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                                  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
-                    env[variable] = "deepseek-flash"
+                    env[variable] = model.isEmpty ? "deepseek-flash" : model
                 }
             }
             env["ANTHROPIC_API_KEY"] = ""

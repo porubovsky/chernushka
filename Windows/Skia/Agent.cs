@@ -200,7 +200,9 @@ static class Agent
     public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null)
     {
         if (r.Engine.Compatible) throw new InvalidOperationException("Chat Completions only");
-        string executable = r.Engine.Find() ?? await Install(r.Engine, status, token);
+        string executable = r.Engine.Find() ?? (r.Engine.DeepSeek
+            ? throw new InvalidOperationException("Claude Code CLI unavailable")
+            : await Install(r.Engine, status, token));
         var environment = new Dictionary<string, string>();
         if (!r.Account) environment[r.Engine.Key] = r.Key;
         if (!r.Account && r.Engine.Codex) environment["OPENAI_API_KEY"] = r.Key;
@@ -212,7 +214,7 @@ static class Agent
             {
                 foreach (var variable in new[] { "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL" })
-                    environment[variable] = "deepseek-flash";
+                    environment[variable] = string.IsNullOrWhiteSpace(r.Model) ? "deepseek-flash" : r.Model;
             }
             environment["ANTHROPIC_AUTH_TOKEN"] = r.Key;
             environment["ANTHROPIC_API_KEY"] = "";

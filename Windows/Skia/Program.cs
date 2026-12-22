@@ -1316,8 +1316,8 @@ sealed partial class WorkspaceWindow : Window
                 if (selected.DeepSeek && DeepSeekUsesClaude && selected.Find() is null)
                 {
                     var choice = await MissingDeepSeekCli();
-                    if (choice == 2) { status.Text = T("Запуск отменён", "Run cancelled"); return; }
-                    if (choice == 1) { settings = settings with { DeepSeekTransport = "api" }; Save(); }
+                    if (choice is not (MissingCliChoice.Install or MissingCliChoice.Api)) { status.Text = T("Запуск отменён", "Run cancelled"); return; }
+                    if (choice == MissingCliChoice.Api) { settings = settings with { DeepSeekTransport = "api" }; Save(); }
                     else
                     {
                         try

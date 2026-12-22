@@ -658,6 +658,17 @@ struct RunnerChecks {
             defer { defaults.removePersistentDomain(forName: suite) }
             precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: false) == "cli")
             precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: true) == "api")
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            precondition(DeepSeekTransport.bootstrap(defaults: defaults, directory: dir) == "cli")
+            try! Data("[]".utf8).write(to: dir.appendingPathComponent("connections.json"))
+            precondition(DeepSeekTransport.bootstrap(defaults: defaults, directory: dir) == "cli")
+            defaults.removeObject(forKey: DeepSeekTransport.key)
+            precondition(DeepSeekTransport.bootstrap(defaults: defaults, directory: dir) == "api")
+            defaults.removeObject(forKey: DeepSeekTransport.key)
+            let env = Engine.deepseek.environment(key: "test", model: "deepseek-pro")
+            precondition(env["ANTHROPIC_MODEL"] == "deepseek-pro" && env["CLAUDE_CODE_SUBAGENT_MODEL"] == "deepseek-pro")
             defaults.set(false, forKey: DeepSeekTransport.legacyKey)
             precondition(DeepSeekTransport.resolve(defaults: defaults, profileExists: false) == "api")
             defaults.set(true, forKey: DeepSeekTransport.legacyKey)

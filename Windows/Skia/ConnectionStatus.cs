@@ -142,7 +142,9 @@ sealed partial class WorkspaceWindow
                     try {present=!string.IsNullOrWhiteSpace(Settings.ReadKey(e)??Environment.GetEnvironmentVariable(e.Key));}
                     catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException) {}
                 }
-                cards.Children.Add(Item(e.Name+" · API",present?T("Ключ задан","Key configured"):T("Ключ не загружен","Key not loaded"),
+                var transport = !e.DeepSeek ? "API" : !DeepSeekUsesClaude ? T("Прямой API","Direct API")
+                    : e.Find() is null ? T("Claude Code · CLI не найден","Claude Code · CLI missing") : "Claude Code CLI";
+                cards.Children.Add(Item(e.Name+" · "+transport,present?T("Ключ задан","Key configured"):T("Ключ не загружен","Key not loaded"),
                     new("",e.Gemini && modelCatalog.Count>0?modelCatalog.Values.Distinct().ToArray():e.Models,[],true)));
             }
             if(!string.IsNullOrEmpty(apiBase) && Credential(Engine.All.First(e=>e.Compatible))!=null)

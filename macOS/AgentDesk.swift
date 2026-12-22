@@ -1408,22 +1408,10 @@ struct Panel: View {
     @AppStorage("selectedAPIConnection") private var selectedAPI:String?
     @State private var showProviders=false
     @AppStorage("deepSeekMaxTokens") private var deepSeekMaxTokens=16384
-    private static let deepSeekTransportMigration: String = {
-        let defaults = UserDefaults.standard
-        let files = FileManager.default
-        let profile = defaults.object(forKey: "agentEngine") != nil || defaults.object(forKey: "selectedEngine") != nil
-            || defaults.object(forKey: "folder") != nil
-            || files.fileExists(atPath: AppFiles.directory.appendingPathComponent("connections.json").path)
-            || files.fileExists(atPath: AppFiles.directory.appendingPathComponent("history.json").path)
-        return DeepSeekTransport.migrate(defaults: defaults, profileExists: profile)
-    }()
-    private var deepSeekUsesClaude: Bool {
-        _ = Self.deepSeekTransportMigration
-        return DeepSeekTransport.usesClaude(UserDefaults.standard.string(forKey: DeepSeekTransport.key))
-    }
+    @AppStorage(DeepSeekTransport.key) private var transport = DeepSeekTransport.claude
+    private var deepSeekUsesClaude: Bool { DeepSeekTransport.usesClaude(transport) }
     private func setDeepSeekUsesClaude(_ value: Bool) {
-        _ = Self.deepSeekTransportMigration
-        UserDefaults.standard.set(value ? DeepSeekTransport.claude : DeepSeekTransport.api, forKey: DeepSeekTransport.key)
+        transport = value ? DeepSeekTransport.claude : DeepSeekTransport.api
     }
     @State private var apiKey = ""
     private var activeAPI:Connection? { connections.available.first{$0.id==selectedAPI} }
@@ -3589,6 +3577,8 @@ enum ChernushkaEntry {
             print("Loaded \(turns.count) rows, \(turns.filter{!$0.response.isEmpty}.count) answers")
             exit(turns.isEmpty ? 1 : 0)
         }
+        // ConnectionStore creates connections.json even for a new profile.
+        DeepSeekTransport.bootstrap(defaults: .standard, directory: AppFiles.directory)
         AgentDesk.main()
     }
 }
