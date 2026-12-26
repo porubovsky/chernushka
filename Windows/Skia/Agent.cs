@@ -695,6 +695,12 @@ static class Agent
             }
             catch (JsonException) { notes.Add(line.Trim()); }
         }
+        if(engine.Gemini && output.Code!=0 && string.IsNullOrWhiteSpace(answer)) {
+            if(notes.Any(n=>n.Contains("user location is not supported",StringComparison.OrdinalIgnoreCase)))
+                answer=T("Gemini API недоступен в текущем регионе.", "Gemini API is unavailable in this region.");
+            else if(notes.Any(n=>n.Contains("is not found for API version",StringComparison.OrdinalIgnoreCase)))
+                answer=T("Модель из списка Antigravity недоступна в Gemini API. Выберите другую модель.", "This Antigravity model is unavailable in the Gemini API. Choose another model.");
+        }
         return new(answer, string.Join("\n\n", notes.Distinct()), success && output.Code == 0, usage, Guid.TryParse(session, out _) ? session : null, cost, modelUsage);
     }
 }

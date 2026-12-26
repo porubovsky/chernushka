@@ -357,7 +357,8 @@ enum Engine: String, CaseIterable {
     static func codexOptions(plan:Bool) -> [String] {
         let enabled = useMacAX && !plan
         var options = plan || enabled || UserDefaults.standard.bool(forKey: "DisableCodexComputerUse") ? ["--disable", "computer_use"] : []
-        if !enabled { options += ["-c", "mcp_servers.macax.enabled=false"] }
+        // A bare enabled=false creates an invalid MCP entry when MacAX is not registered.
+        if !enabled { options += ["-c", #"mcp_servers.macax={command="/usr/bin/false",enabled=false}"#] }
         return options
     }
 

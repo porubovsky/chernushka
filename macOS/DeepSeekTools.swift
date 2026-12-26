@@ -125,7 +125,8 @@ final class DeepSeekTools {
             return try await PublicPage.load(url)
         }
         guard filesEnabled else {throw Failure()}
-        let path = input["path"] as? String ?? ""
+        let rawPath = input["path"] as? String ?? ""
+        let path = rawPath == "./" ? "." : rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
         let offset = input["offset"] as? Int ?? 0
         guard offset >= 0 else { throw Failure() }
         switch name {

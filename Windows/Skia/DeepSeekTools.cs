@@ -103,6 +103,10 @@ sealed class DeepSeekTools(string folder, bool writable, Func<string, Task<bool>
         token.ThrowIfCancellationRequested();
         string Arg(string key) => args.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()! : throw new IOException();
+        string FilePath() {
+            var path=Arg("path");
+            return path=="./" ? "." : path.StartsWith("./",StringComparison.Ordinal) ? path[2..] : path;
+        }
         if(name=="fetch_page"){
             if(!WebEnabled || remainingPages--<=0)throw new IOException();
             var address=PublicPage.Address(Arg("url"));
@@ -115,12 +119,12 @@ sealed class DeepSeekTools(string folder, bool writable, Func<string, Task<bool>
         switch (name)
         {
             case "list_files":
-                var dir = Arg("path");
+                var dir = FilePath();
                 var names = Directory.EnumerateFileSystemEntries(dir == "." ? Path.GetDirectoryName(Resolve("probe"))! : Resolve(dir))
                     .Select(x => Path.GetFileName(x)).Where(Allowed).Order().Skip(offset).Take(161).ToArray();
                 return string.Join("\n",names.Take(160)) + (names.Length > 160 ? $"\n[next_offset={offset+160}]" : "");
             case "read_file":
-                var path = Arg("path");
+                var path = FilePath();
                 byte[] bytes;
                 if (pending.TryGetValue(path, out var staged)) bytes = Utf8.GetBytes(staged);
                 else if (offset > 0 && snapshots.TryGetValue(path, out var snapshot)) bytes = snapshot;
@@ -133,7 +137,7 @@ sealed class DeepSeekTools(string folder, bool writable, Func<string, Task<bool>
                 while (end < bytes.Length && (bytes[end] & 192) == 128) --end;
                 return Utf8.GetString(bytes,offset,end-offset) + (end < bytes.Length ? $"\n[next_offset={end}]" : "");
             case "edit_file" when writable:
-                var target = Arg("path");
+                var target = FilePath();
                 var file = Resolve(target);
                 string old = Arg("old_text"), next = Arg("new_text");
                 if (old == next || next.Contains('\0')) throw new IOException();

@@ -103,13 +103,13 @@ sealed partial class WorkspaceWindow
             File.WriteAllText(a,"before");
             static Task<string> Call(DeepSeekTools session, string name, string path, string old = "", string next = "") =>
                 session.Perform(name, System.Text.Json.JsonSerializer.SerializeToElement(new { path, old_text = old, new_text = next }), CancellationToken.None);
-            foreach (var path in new[] {"../other", "/etc/passwd", ".env", ".git/config", "C:/file", "file:stream"}) {
+            foreach (var path in new[] {"../other", "./../other", "./.env", ".//etc/passwd", "/etc/passwd", ".env", ".git/config", "C:/file", "file:stream"}) {
                 try { await Call(tools,"read_file",path); throw new Exception("path accepted"); } catch (IOException) {}
             }
             if (plan.Schema().Any(t => t.GetProperty("name").GetString() is "edit_file" or "git_status" or "run_tests" or "run_command")) throw new Exception("plan tools");
             try { await Call(plan,"git_status",""); throw new Exception("plan git"); } catch (IOException) {}
             try { await Call(plan,"edit_file","beta.txt","","beta"); throw new Exception("plan edit"); } catch (IOException) {}
-            await Call(tools,"read_file","alpha.txt");
+            await Call(tools,"read_file","./alpha.txt");
             await Call(tools,"edit_file","alpha.txt","before","after");
             await Call(tools,"edit_file","beta.txt","","beta");
             if (reviews != 0 || File.Exists(b)) throw new Exception("premature write");
@@ -151,6 +151,23 @@ sealed partial class WorkspaceWindow
         const string request = """{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"x"}}}""";
         Check(Agent.PermissionReply(request,true,false,"","",_=>throw new Exception()).Result!.Contains("deny"),"Plan denial");
         Check(Agent.PermissionReply(request,false,false,"","",_=>Task.FromResult(true)).Result!.Contains("updatedInput"),"Build approval");
+        foreach(var plan in new[]{true,false})
+        foreach(var web in new[]{true,false})
+        foreach(var tool in new[]{"Write","Edit","Read","WebFetch","WebSearch","Bash","PowerShell","Unknown"}) {
+            var input=request.Replace("Write",tool);
+            bool offered=tool switch {
+                "Read"=>true, "Write" or "Edit"=>!plan, "WebFetch" or "WebSearch"=>web, _=>false
+            };
+            foreach(var approve in new[]{true,false}) {
+                int calls=0;
+                var reply=Agent.PermissionReply(input,plan,web,"","",_=>{calls++;return Task.FromResult(approve);}).Result!;
+                Check(calls==(offered?1:0) && reply.Contains(offered && approve ? "updatedInput":"deny"),"Approval matrix "+tool);
+            }
+        }
+        foreach(var reason in new[]{"User location is not supported","models/flash:low is not found for API version v1beta"}) {
+            var unavailable=Agent.Parse(Engine.All.First(e=>e.Gemini),new ProcessOutput(3,"",reason),"");
+            Check(!unavailable.Success && unavailable.Answer.Contains("Gemini API") && unavailable.Diagnostics.Contains(reason),"Gemini diagnostics");
+        }
         const string progressOnly = """{"step_update":{"step_type":"planner_response","text":"update","thinking":"private"}}""";
         Check(!Agent.IsToolEvent(progressOnly) && Agent.ReportedThinking(progressOnly).Count==0,"progress only");
         Check(Agent.ReportedThinking("""{"item":{"reasoning_summary":"public","text":"private"}}""").Single()=="public","summary only");

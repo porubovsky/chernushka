@@ -341,7 +341,7 @@ struct RunnerChecks {
             print("PASS macax via Codex app-server · Accessibility OK")
         }
         UserDefaults.standard.register(defaults: ["UseMacAX": false])
-        precondition(Engine.codexHostOptions.contains("mcp_servers.macax.enabled=false"))
+        precondition(Engine.codexHostOptions.contains(#"mcp_servers.macax={command="/usr/bin/false",enabled=false}"#))
         if let executable = ProcessInfo.processInfo.environment["CHERNUSHKA_TEST_MACAX"] {
             let ready = try CodexConnection.checkMacAX(executable: executable)
             precondition(!ready)
@@ -410,7 +410,7 @@ struct RunnerChecks {
             for session in [nil, Self.id] {
                 let args = Engine.codex.arguments(model: "", effort: "", mode: "plan", catalog: false,
                                                   sessionID: session, account: true, approval: approval)
-                precondition(args.contains("mcp_servers.macax.enabled=false") && args.contains("computer_use"))
+                precondition(args.contains(#"mcp_servers.macax={command="/usr/bin/false",enabled=false}"#) && args.contains("computer_use"))
                 precondition(args.contains("read-only") && args.contains("resume") == (session != nil))
                 precondition(args.contains(approval == .never ? #"approval_policy="never""# : #"approval_policy="on-request""#))
                 precondition(args.contains(approval == .automatic ? #"approvals_reviewer="auto_review""# : #"approvals_reviewer="user""#))
@@ -642,6 +642,38 @@ struct RunnerChecks {
         try await wait("Claude permission bridge") { !bridge.working }
         precondition(requests == 1 && bridge.response.contains("permission-ok"))
         print("PASS Claude permission bridge and Plan write denial")
+        for plan in [true,false] {
+            for web in [true,false] {
+                var script="read -r line || exit 1\n"
+                var expected=[String]()
+                for tool in ["Read","Write","Edit","Bash","WebFetch","WebSearch","Unknown"] {
+                    let offered = tool == "Read" || (web && ["WebFetch","WebSearch"].contains(tool)) || (!plan && ["Write","Edit","Bash"].contains(tool))
+                    for approve in [true,false] {
+                        let tag=tool+(approve ? "-yes":"-no")
+                        if offered {expected.append(tag)}
+                        script += """
+                        echo '{"type":"control_request","request_id":"\(tag)","request":{"subtype":"can_use_tool","tool_name":"\(tool)","input":{"test":"\(tag)"}}}'
+                        read -r reply || exit 2
+                        case "$reply" in *\(offered && approve ? "allow":"deny")*) ;; *) exit 3;; esac
+
+                        """
+                    }
+                }
+                script += #"echo '{"type":"result","is_error":false,"result":"matrix-ok"}'"#
+                let path=try fixture("matrix-\(plan)-\(web)",script)
+                let check=Runner()
+                var observed=[String]()
+                check.start(engine:.deepseek,path:path,folder:folder.path,key:"fixture",model:"deepseek-flash",effort:"",mode:plan ? "plan":"accept-edits",timeout:10,prompt:"check",allowWeb:web,access:.ask,reviewTool:{detail in
+                    let tool=String(detail.prefix(while:{$0 != " "}))
+                    let yes=detail.contains("-yes")
+                    observed.append(tool+(yes ? "-yes":"-no"))
+                    return yes
+                })
+                try await wait("approval matrix") { !check.working }
+                precondition(observed==expected && check.response.contains("matrix-ok"))
+            }
+        }
+        print("PASS Plan and Build permission callbacks, explicit denial and unknown tools")
         let testsCLI = try fixture("pytest-cli", """
             printf '%s\n' '\(try toolRow("test-one", command: pytest))' '\(try resultRow("test-one"))'
             printf '%s\n' '\(try toolRow("unrelated", command: "cat something"))' '\(try resultRow("unrelated"))'
@@ -715,6 +747,14 @@ struct RunnerChecks {
         precondition(runner.finishedSession == nil)
         print("PASS failed runs keep the partial answer and redact decoded secrets")
 
+        let unavailable = try fixture("unavailable", """
+            echo 'Error 404, Message: models/gemini-3.8-flash:low is not found for API version v1beta' >&2
+            exit 3
+            """)
+        start(runner, at:unavailable,engine:.gemini,key:"fixture")
+        try await wait("Gemini missing API model") { !runner.working }
+        precondition(!runner.regionBlocked && runner.response.contains("Gemini API"))
+        print("PASS Gemini unavailable catalog model")
         let region = try fixture("region", #"""
             echo 'agent executor error: Error 400, Message: User location is not supported for the API use., Status: FAILED_PRECONDITION' >&2
             exit 3
@@ -911,7 +951,10 @@ struct RunnerChecks {
         }
         let edit = ["path":"alpha.txt","old_text":"before","new_text":"after"]
         do { _ = try await plan.perform("edit_file",edit); fatalError() } catch {}
-        _ = try await tools.perform("read_file",["path":"alpha.txt"])
+        for unsafe in ["./../other","./.env","./alias",".//etc/passwd"] {
+            do { _ = try await tools.perform("read_file",["path":unsafe]); fatalError() } catch is DeepSeekTools.Failure {}
+        }
+        _ = try await tools.perform("read_file",["path":"./alpha.txt"])
         _ = try await tools.perform("edit_file",edit)
         _ = try await tools.perform("edit_file",["path":"beta.txt","old_text":"","new_text":"beta"])
         precondition(!FileManager.default.fileExists(atPath:b.path) && reviews == 0)

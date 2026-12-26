@@ -976,6 +976,9 @@ final class Runner: ObservableObject {
                         if engine == .gemini && code != 0 && diagnostic.contains("user location is not supported for the api use") {
                             self.regionBlocked = !hadToolActivity
                             self.status = tr("Gemini API недоступен в текущем регионе. Проверьте условия сервиса и настройки Gateway.", "Gemini API is unavailable in this region. Choose another provider.")
+                        } else if engine == .gemini && code != 0 && diagnostic.contains("is not found for api version") {
+                            self.status = tr("Модель из списка Antigravity недоступна в Gemini API. Выберите другую модель.", "This Antigravity model is unavailable in the Gemini API. Choose another model.")
+                            if self.response.isEmpty { self.response = self.status }
                         } else if engine == .gemini && diagnostic.contains("no output produced")
                             && diagnostic.contains("unsandboxed") {
                             self.status = tr("Antigravity запросил команду вне песочницы", "Antigravity requested a command outside the sandbox")
