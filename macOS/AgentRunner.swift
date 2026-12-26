@@ -77,7 +77,7 @@ private struct Result: Decodable {
 private struct CodexEvent: Decodable {
     struct Item: Decodable {
         var type: String
-        var text, tool, status, server, phase: String?
+        var text, tool, status, server, phase, reasoning_summary, thought_summary: String?
     }
     struct Failure: Decodable { var message: String? }
     var type: String
@@ -92,8 +92,7 @@ private struct Event: Decodable {
     struct Step: Decodable {
         var tool_name: String?
         var step_type: String?
-        var thought: String?
-        var thinking: String?
+        var reasoning_summary, thought_summary: String?
         var text: String?
     }
     var conversation_id: String?
@@ -339,6 +338,7 @@ final class Runner: ObservableObject {
     @Published var response = ""
     @Published private(set) var fileChanges: [FileChange] = []
     @Published private(set) var deniedCommands: [String] = []
+    @Published private(set) var progressUpdate = ""
     @Published private(set) var thinking = ""
     @Published var diagnostics = ""
     @Published var usage: Usage?
@@ -371,7 +371,7 @@ final class Runner: ObservableObject {
         reportedCost = nil
         costFromRouter = false
         costFromDeepSeek = false
-        activity = []
+        activity = []; progressUpdate = ""
         generatedImage = nil
         finishedSession = nil
         if !preserveModels { models = [] }
@@ -439,8 +439,7 @@ final class Runner: ObservableObject {
         generatedImage = nil
         let name = codex == nil ? provider.name : "ChatGPT"
         status = tr("\(name) создаёт картинку…", "\(name) is generating an image…")
-        activity = []
-        recordActivity(status, since: start)
+        activity = []; progressUpdate = ""
         networkJob = Task {
             defer {
                 lastDuration = max(0, Int(Date().timeIntervalSince(start)))
@@ -453,7 +452,6 @@ final class Runner: ObservableObject {
                         sessionID: nil, prompt: redact(prompt), thinking: "", response: "",
                         status: status, duration: lastDuration, imagePath: generatedImage.path)
                 }
-                recordActivity(status, since: start)
                 working = false
                 startedAt = nil
                 networkJob = nil
@@ -585,8 +583,7 @@ final class Runner: ObservableObject {
         status = installing ? tr("Устанавливаю \(engine.binary)…", "Installing \(engine.binary)…") : prompt == nil ? tr("Читаю каталог CLI…", "Reading the CLI catalog…") : tr("Запускаю агента…", "Starting the agent…")
 
         if prompt != nil {
-            activity = []
-            recordActivity(status, since: start)
+            activity = []; progressUpdate = ""
         }
         let guided = prompt.map { task.environment?["CHERNUSHKA_MACAX"] == "1" ? Engine.macAXGuidance + "\n\n" + $0 : $0 }
         DispatchQueue.global(qos: .userInitiated).async {
@@ -622,7 +619,7 @@ final class Runner: ObservableObject {
                 let message = String(redact(text).prefix(4096))
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.process === task, self.stopMessage == nil else { return }
-                    self.recordActivity(message, since: start)
+                    self.progressUpdate = message
                 }
             }
             var codexUsage: Usage?
@@ -684,13 +681,13 @@ final class Runner: ObservableObject {
             var sessionID = resumedSessionID
             var phase: String?
 
-            func report(_ next: String?) {
+            func report(_ next: String?, tool: Bool = true) {
                 guard let next, next != phase else { return }
                 phase = next
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.process === task, self.stopMessage == nil else { return }
                     self.status = next
-                    if prompt != nil { self.recordActivity(next, since: start) }
+                    if tool && prompt != nil { self.recordActivity(next, since: start) }
                 }
             }
 
@@ -738,18 +735,17 @@ final class Runner: ObservableObject {
                         if let text = final.response ?? final.result { showResponse(text) }
                     }
                     if let id = event.result?.conversation_id ?? event.conversation_id, !id.isEmpty { sessionID = id }
-                    if event.event == "init" { report(tr("Сессия запущена…", "Session started…")) }
+                    if event.event == "init" { report(tr("Сессия запущена…", "Session started…"), tool:false) }
                     if let step = event.step_update {
                         if step.tool_name != nil || !["thinking", "reasoning", "planner_response", "agent_response", "text"].contains(step.step_type?.lowercased() ?? "") {
                             sawTool = true
                         }
-                        report(AgentActivity.describe(step.tool_name ?? step.step_type ?? ""))
-                        let thoughtStep = ["thinking", "reasoning", "planner_response"].contains(step.step_type?.lowercased() ?? "")
-                        appendThinking(step.thought ?? step.thinking ?? (thoughtStep ? step.text : nil))
+                        report(AgentActivity.describe(step.tool_name ?? step.step_type ?? ""), tool: step.tool_name != nil)
+                        appendThinking(step.reasoning_summary ?? step.thought_summary)
                     }
                 } else if engine == .codex, let event = try? decoder.decode(CodexEvent.self, from: bytes) {
                     if event.type == "thread.started", let id = event.thread_id { sessionID = id }
-                    if event.type == "turn.started" { report(tr("Анализирую задачу…", "Analyzing the task…")) }
+                    if event.type == "turn.started" { report(tr("Анализирую задачу…", "Analyzing the task…"), tool:false) }
                     if let item = event.item, event.type.hasPrefix("item.") {
                         if let pending = pendingComment, event.type == "item.started" || event.type == "item.completed" {
                             logComment(pending)
@@ -782,10 +778,10 @@ final class Runner: ObservableObject {
                             } else {
                                 report(label + (detail.map { " · " + redact($0) } ?? ""))
                             }
-                        } else if event.type == "item.started" { report(AgentActivity.describe(item.type)) }
+                        } else if event.type == "item.started" { report(AgentActivity.describe(item.type), tool: item.type == "web_search") }
                     }
                     if event.type == "item.completed", event.item?.type == "reasoning" {
-                        appendThinking(event.item?.text)
+                        appendThinking(event.item?.reasoning_summary ?? event.item?.thought_summary)
                     }
                     if event.type == "item.completed", event.item?.type == "agent_message",
                        let text = event.item?.text, !text.isEmpty {
@@ -853,7 +849,7 @@ final class Runner: ObservableObject {
                             routerUsage = (try? decoder.decode(RouterPricing.UsageBreakdown.self, from: bytes))?.modelUsage
                         }
                     }
-                    if type == "system", object["subtype"] as? String == "init" { report(tr("Сессия запущена…", "Session started…")) }
+                    if type == "system", object["subtype"] as? String == "init" { report(tr("Сессия запущена…", "Session started…"), tool:false) }
                     if type == "user", let message = object["message"] as? [String: Any],
                        let blocks = message["content"] as? [[String: Any]] {
                         for block in blocks where block["type"] as? String == "tool_result" {
@@ -880,13 +876,14 @@ final class Runner: ObservableObject {
                         let tool = blocks.first { $0["type"] as? String == "tool_use" }
                         if tool != nil { sawTool = true }
                         let activity = tool?["name"] as? String ?? blocks.first?["type"] as? String ?? ""
-                        if let label = AgentActivity.describe(activity) {
+                        if tool != nil, let label = AgentActivity.describe(activity) {
                             let detail = AgentActivity.detail(activity, tool?["input"] as? [String:Any] ?? [:])
                             report(label + (detail.map { " · " + redact($0) } ?? ""))
                         }
-                        for block in blocks where block["type"] as? String == "thinking" {
-                            appendThinking((block["thinking"] as? String) ?? (block["text"] as? String))
+                        for block in blocks where block["type"] as? String == "reasoning.summary" {
+                            appendThinking(block["summary"] as? String)
                         }
+                        appendThinking(AppsGateway.summary(object, message: object["message"] as? [String:Any]))
                         let fragments = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
                         if !fragments.isEmpty {
                             partialResponse = fragments.joined(separator: "\n")
@@ -1006,7 +1003,6 @@ final class Runner: ObservableObject {
                             self.status = tr("Изменение не применено", "Change not applied")
                         }
                     }
-                    self.recordActivity(self.status, since: start)
                     if let prompt, let directory = task.currentDirectoryURL {
                         let failure = (log + [final?.is_error == true ? (final?.result ?? "") : ""]).joined(separator: "\n")
                         self.quotaBlocked = key.isEmpty && (code != 0 || !valid) && self.stopMessage == nil &&
@@ -1346,10 +1342,7 @@ extension Runner {
                 @MainActor func noteTool(_ name: String, _ input: [String: Any]) {
                     if let update = input["progress"] as? String {
                         let clean = String(update.replacingOccurrences(of: token, with: "***").trimmingCharacters(in:.whitespacesAndNewlines).prefix(400))
-                        let line = tr("Ход задачи · ", "Progress · ") + clean
-                        if !clean.isEmpty && !thinking.hasSuffix(line) {
-                            thinking = String((thinking + (thinking.isEmpty ? "" : "\n\n") + line).prefix(20000))
-                        }
+                        if !clean.isEmpty { progressUpdate = clean }
                     }
                     let label = AgentActivity.describe(name) ?? name
                     let info = AgentActivity.detail(name, input)
@@ -1361,7 +1354,7 @@ extension Runner {
                 }
                 @MainActor func noteMessage(_ text: String?) {
                     guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                    recordActivity(String(text.replacingOccurrences(of: token, with: "***").prefix(4096)), since: start)
+                    progressUpdate = String(text.replacingOccurrences(of: token, with: "***").prefix(4096))
                 }
                 var recentCalls: [Data] = []
                 while true {
@@ -1389,7 +1382,6 @@ extension Runner {
                     let remaining=Double(timeout)-Date().timeIntervalSince(start)
                     guard remaining>0 else {throw URLError(.timedOut)}
                     status = tr("Ожидаю ответ API…", "Waiting for API…")
-                    recordActivity(status, since: start)
                     request.timeoutInterval=min(120,remaining)
                     let previousSummary = thinking
                     let (data, result): (Data, URLResponse)
@@ -1571,10 +1563,8 @@ extension Runner {
                     catch { throw APIProblem("save") }
                 }
                 fileChanges = tools?.changes ?? []
-                if gateway && thinking.isEmpty {thinking=tr("Модель не вернула сводку размышлений для этого ответа.","The model did not return a thought summary for this response.")}
                 response = text.replacingOccurrences(of: token, with: "***")
                 status = truncated ? tr("Ответ обрезан", "Response truncated") : tr("Завершено", "Done")
-                recordActivity(status, since: start)
                 completedEntry = HistoryEntry(id: UUID(), timestamp: start, engine: directDeepSeek ? Engine.deepseek.rawValue : Engine.compatible.rawValue,
                     model: model, folder: folder, sessionID: nil, prompt: original.replacingOccurrences(of: token, with: "***"),
                     thinking: thinking, response: response, status: status, duration: Int(Date().timeIntervalSince(start)), imagePath: nil, connectionID:scope, pytestRuns: tools?.tests.isEmpty == false ? tools?.tests : nil)

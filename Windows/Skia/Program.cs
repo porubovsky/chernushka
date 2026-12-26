@@ -1111,6 +1111,10 @@ sealed partial class WorkspaceWindow : Window
         var activity = new Expander { Header = T("Ход работы", "Activity"), Content = steps, IsVisible = false };
         var replyPanel = (StackPanel)card.Child!;
         replyPanel.Children.Add(activity);
+        var statuses = new Progress<string>(line => {
+            if (running == cancellation && !cancellation.IsCancellationRequested)
+                status.Text = progress.Text = Redact(line);
+        });
         var reports = new Progress<string>(line =>
         {
             if (running != cancellation || cancellation.IsCancellationRequested) return;
@@ -1168,10 +1172,10 @@ sealed partial class WorkspaceWindow : Window
                 var tools = (selected.DeepSeek && !DirectText(requestData.Prompt)) || (selected.Compatible && (external?.Capabilities.Contains("tools") ?? (gatewayFiles && IsGateway(apiBase))))
                     ? new DeepSeekTools(requestData.Folder, !requestData.Plan, ReviewDeepSeek) : null;
                 var direct=selected.DeepSeek && !DeepSeekUsesClaude;
-                var output = selected.Compatible || direct ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report, ReviewCli);
+                var output = selected.Compatible || direct ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)statuses).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report, ReviewCli, ((IProgress<string>)reports).Report);
                 cancellation.Token.ThrowIfCancellationRequested();
                 var reply = direct || external?.Protocol=="anthropic"
-                    ? await DirectDeepSeek(requestData,cancellation.Token,tools,((IProgress<string>)reports).Report,external,previousMessages,settings.DeepSeekMaxTokens)
+                    ? await DirectDeepSeek(requestData,cancellation.Token,tools,((IProgress<string>)reports).Report,external,previousMessages,settings.DeepSeekMaxTokens,AppendSummary)
                     : selected.Compatible ? await Chat(endpoint,requestData,cancellation.Token,tools,external,previousMessages,AppendSummary,((IProgress<string>)reports).Report) : Agent.Parse(selected,output,secret);
                 if (!reply.Success && selected.Gemini && !useAccount && !scopedRetry && gatewayRetry && IsGateway(apiBase)
                     && QuotaBeforeTools(output,true) && Engine.All.FirstOrDefault(e=>e.Compatible) is { } gateway

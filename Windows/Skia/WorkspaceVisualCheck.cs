@@ -127,6 +127,10 @@ sealed partial class WorkspaceWindow
         const string request = """{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"x"}}}""";
         Check(Agent.PermissionReply(request,true,false,"","",_=>throw new Exception()).Result!.Contains("deny"),"Plan denial");
         Check(Agent.PermissionReply(request,false,false,"","",_=>Task.FromResult(true)).Result!.Contains("updatedInput"),"Build approval");
+        const string progressOnly = """{"step_update":{"step_type":"planner_response","text":"update","thinking":"private"}}""";
+        Check(!Agent.IsToolEvent(progressOnly) && Agent.ReportedThinking(progressOnly).Count==0,"progress only");
+        Check(Agent.ReportedThinking("""{"item":{"reasoning_summary":"public","text":"private"}}""").Single()=="public","summary only");
+        Check(Agent.IsToolEvent("""{"item":{"type":"command_execution"}}"""),"tool activity");
         var claudeArgs=Agent.ClaudeArguments(false,false);
         Check(claudeArgs.Contains("--setting-sources") && claudeArgs[claudeArgs.IndexOf("--setting-sources")+1]=="" &&
             claudeArgs.Contains("--strict-mcp-config") && claudeArgs.Contains("--mcp-config") &&

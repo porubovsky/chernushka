@@ -198,7 +198,7 @@ static class Agent
         }
     }
 
-    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null, Func<string,Task<bool>>? review = null)
+    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null, Func<string,Task<bool>>? review = null, Action<string>? toolEvent = null)
     {
         if (r.Engine.Compatible) throw new InvalidOperationException("Chat Completions only");
         string executable = r.Engine.Find() ?? (r.Engine.DeepSeek
@@ -289,7 +289,7 @@ static class Agent
                     thought(r.Key.Length == 0 ? value : value.Replace(r.Key, "[•••]"));
             if (DescribeProgress(r.Engine, line) is not { } phase || phase == previous) return;
             previous = phase;
-            status(phase);
+            if (IsToolEvent(line)) toolEvent?.Invoke(phase); else status(phase);
         }, r.Engine.Binary=="claude" && review != null ? line => PermissionReply(line,r.Plan,r.Access.AllowWeb,r.Folder,r.Key,review) : null);
     }
 
@@ -313,28 +313,35 @@ static class Agent
         } catch(JsonException) { return null; }
     }
 
-    private static IReadOnlyList<string> ReportedThinking(string line)
+    internal static bool IsToolEvent(string line)
+    {
+        try {
+            using var doc=JsonDocument.Parse(line);
+            var row=doc.RootElement;
+            if(row.ValueKind!=JsonValueKind.Object)return false;
+            if(row.TryGetProperty("step_update",out var step))return Text(step,"tool_name").Length>0;
+            if(row.TryGetProperty("item",out var item))return Text(item,"type") is "file_change" or "command_execution" or "mcp_tool_call" or "collab_tool_call" or "web_search";
+            return row.TryGetProperty("message",out var msg) && msg.ValueKind==JsonValueKind.Object &&
+                msg.TryGetProperty("content",out var parts) && parts.ValueKind==JsonValueKind.Array &&
+                parts.EnumerateArray().Any(part=>Text(part,"type")=="tool_use");
+        } catch(JsonException) { return false; }
+    }
+
+    internal static IReadOnlyList<string> ReportedThinking(string line)
     {
         if (!line.TrimStart().StartsWith('{')) return [];
-        try
-        {
-            using var json = JsonDocument.Parse(line);
-            var row = json.RootElement;
-            if (row.ValueKind != JsonValueKind.Object) return [];
-            if (Text(row, "type") == "item.completed" && row.TryGetProperty("item", out var item) &&
-                item.ValueKind == JsonValueKind.Object && Text(item, "type") == "reasoning")
-                return [Text(item, "text")];
-            if (row.TryGetProperty("step", out var step) && step.ValueKind == JsonValueKind.Object &&
-                Text(step, "step_type") is "thinking" or "reasoning" or "planner_response")
-                return [Text(step, "thought"), Text(step, "thinking"), Text(step, "text")];
-            if (Text(row, "type") == "assistant" && row.TryGetProperty("message", out var message) &&
-                message.ValueKind == JsonValueKind.Object && message.TryGetProperty("content", out var content) &&
-                content.ValueKind == JsonValueKind.Array)
-                return content.EnumerateArray().Where(block => block.ValueKind == JsonValueKind.Object &&
-                    Text(block, "type") == "thinking").Select(block => Text(block, "thinking")).ToArray();
-        }
-        catch (JsonException) { }
+        try {
+            using var doc=JsonDocument.Parse(line);
+            var row=doc.RootElement;
+            if(row.ValueKind!=JsonValueKind.Object)return [];
+            foreach(var field in new[]{"item","step_update","message"})
+                if(row.TryGetProperty(field,out var part) && part.ValueKind==JsonValueKind.Object &&
+                    Summary(part) is {Length:>0} child)return [child];
+            if(Summary(row) is {Length:>0} summary)return [summary];
+        } catch(JsonException) {}
         return [];
+
+        static string Summary(JsonElement obj) => Text(obj,"thought_summary") is {Length:>0} value ? value : Text(obj,"reasoning_summary");
     }
 
     internal const string KnownFlashId = "gemini-3.8-flash-low";
@@ -529,7 +536,7 @@ static class Agent
             {
                 var type = Text(block, "type");
                 if (type == "tool_use" && Activity(Text(block, "name")) is { } phase) return phase;
-                if (type is "thinking" or "text") return Activity(type);
+
             }
         }
         catch (JsonException) { }

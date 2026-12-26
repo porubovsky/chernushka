@@ -256,7 +256,9 @@ struct RunnerChecks {
                                             executable:"",base:base,connection:files,key:"fixture-only")
                 endpoint.submit("inspect",to:helper,folder:"",timeout:10,projectFolder:tmp.path)
                 try await wait("read-only API helper",seconds:8) { !helper.working }
-                precondition(helper.thinking.contains("Checking files"))
+                precondition(helper.progressUpdate.contains("Checking files"))
+                precondition(!helper.thinking.contains("Checking files"))
+                if transport == "anthropic" { precondition(helper.thinking.isEmpty) }
                 precondition(helper.response == "First answer" && helper.activity.contains { $0.message.contains("test.txt") })
                 files.capabilities = []
                 precondition(!files.projectFiles)
@@ -267,7 +269,7 @@ struct RunnerChecks {
                 if transport=="openai" {precondition(api.thinking=="Summary ***" && api.completedEntry?.thinking==api.thinking)}
                 precondition(api.activity.contains { $0.message.contains("test.txt") })
                 precondition(!api.activity.contains { $0.message.contains("fixture-only") || $0.message.contains("on-disk-745") })
-                precondition(api.activity.last?.message == api.status)
+                precondition(!api.activity.contains { $0.message == api.status })
                 precondition(api.response=="931 · on-disk-745 · ***",api.status)
                 for (id,kind) in [("401","auth"),("403","auth"),("429","quota"),("504","timeout"),("invalid","protocol"),("partial","partial")] {
                     let check=Runner()
@@ -611,7 +613,7 @@ struct RunnerChecks {
         let runner = Runner()
         let detachedOutput = try fixture("detached-output", """
             printf '%s\n' '{"type":"thread.started","thread_id":"\(id)"}'
-            printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"A visible summary"}}'
+            printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"not a summary","reasoning_summary":"A visible summary"}}'
             printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking changes"}}'
             printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Inspecting project"}}'
             printf '%s\n' '{"type":"item.started","item":{"type":"command_execution","command":"/bin/zsh -lc \\"git diff -- private-arg\\""}}'
@@ -625,7 +627,7 @@ struct RunnerChecks {
         start(runner, at: detachedOutput)
         try await wait("live response") { runner.working && runner.response == "First message" }
         let liveEvents = runner.activity.map { $0.message }
-        precondition(liveEvents.contains("Checking changes") && liveEvents.contains("Inspecting project"))
+        precondition(!liveEvents.contains("Checking changes") && !liveEvents.contains("Inspecting project"))
         precondition(liveEvents.contains { $0.contains("git diff") && $0.contains("exit 0") })
         precondition(liveEvents.contains { $0.contains("Example.swift") })
         precondition(!liveEvents.contains { $0.contains("private-arg") || $0.contains("/tmp/project") })

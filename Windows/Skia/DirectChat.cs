@@ -82,7 +82,7 @@ sealed partial class WorkspaceWindow
         var messages = previous?.ToList() ?? [];
         messages.Add(new {role="user",content=request.Prompt});
         var body = new Dictionary<string,object>{{"model",request.Model},{"messages",messages}};
-        bool gateway=IsGateway(address),hasSummary=false;
+        bool gateway=IsGateway(address);
         bool gemini=request.Model.StartsWith("gemini-") && (gateway || Uri.TryCreate(address,UriKind.Absolute,out var uri) && uri.Host=="generativelanguage.googleapis.com");
         if(gemini && gateway)body["include_thoughts"]=true;
         else if(gemini)body["extra_body"]=new {google=new {thinking_config=new {include_thoughts=true}}};
@@ -130,14 +130,11 @@ sealed partial class WorkspaceWindow
                 choices[0].ValueKind!=JsonValueKind.Object || !choices[0].TryGetProperty("message",out var msg) || msg.ValueKind!=JsonValueKind.Object)throw new GatewayException("protocol");
             var choice=choices[0];
             static string? Field(JsonElement elem,string key)=>elem.TryGetProperty(key,out var v) && v.ValueKind==JsonValueKind.String?v.GetString():null;
-            var excerpt=Field(data,"thought_summary")??Field(msg,"reasoning_summary");
+            var excerpt=Field(data,"thought_summary")??Field(data,"reasoning_summary")??Field(msg,"thought_summary")??Field(msg,"reasoning_summary");
             if(!string.IsNullOrWhiteSpace(excerpt)) {
-                hasSummary=true;
                 summary?.Invoke(Mask(excerpt,request.Key));
             }
             var finish=choice.TryGetProperty("finish_reason",out var fr)?fr.GetString():"stop";
-            if(gateway && !hasSummary && finish is ("stop" or "length"))
-                summary?.Invoke(T("Модель не вернула сводку размышлений для этого ответа.","The model did not return a thought summary for this response."));
             if(finish=="length" && msg.TryGetProperty("content",out var part) && part.GetString() is { Length:>0 } draft) return new(Mask(draft,request.Key),"Ответ обрезан",false,$"↑ {input} ↓ {output}",null,null,default);
             if(msg.TryGetProperty("tool_calls",out var calls) && calls.ValueKind==JsonValueKind.Array && calls.GetArrayLength()>0) {
                 if(files==null || finish!="tool_calls") throw new InvalidOperationException("Incomplete tool call");
@@ -164,7 +161,7 @@ sealed partial class WorkspaceWindow
     }
 
     internal static async Task<AgentResult> DirectDeepSeek(AgentRequest request, CancellationToken token,
-        DeepSeekTools? tools, Action<string> progress,Connection? connection=null,List<object>? previous=null,int maxTokens=16384)
+        DeepSeekTools? tools, Action<string> progress,Connection? connection=null,List<object>? previous=null,int maxTokens=16384,Action<string>? summary=null)
     {
         if (string.IsNullOrWhiteSpace(request.Prompt)) throw new InvalidOperationException(T("Введите запрос", "Enter a request"));
         var messages=previous?.ToList()??[];messages.Add(new {role="user",content=request.Prompt});
@@ -213,6 +210,7 @@ sealed partial class WorkspaceWindow
             if (!root.TryGetProperty("content", out var blocks) || blocks.ValueKind != JsonValueKind.Array)
                 throw new GatewayException("protocol");
             var calls = blocks.EnumerateArray().Where(b => b.GetProperty("type").GetString() == "tool_use").ToArray();
+            foreach(var value in Agent.ReportedThinking(root.GetRawText())) summary?.Invoke(Mask(value,request.Key));
             bool truncated = root.TryGetProperty("stop_reason", out var reason) && reason.GetString() == "max_tokens";
             if (calls.Length > 0 && truncated) { Recover(); continue; }
             if (calls.Length == 0) {

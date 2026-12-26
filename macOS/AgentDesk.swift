@@ -2219,6 +2219,9 @@ struct Panel: View {
                         .background(accent.opacity(workspaceAppearance == "mono" ? 0.26 : 0.15), in: RoundedRectangle(cornerRadius: 18))
                 }
             }
+            if live && !runner.progressUpdate.isEmpty {
+                Text(runner.progressUpdate).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             if !steps.isEmpty {
                 RunActivity(steps: steps, live: live)
             }
