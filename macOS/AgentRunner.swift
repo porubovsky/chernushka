@@ -490,7 +490,7 @@ final class Runner: ObservableObject {
     }
 
     func start(engine: Engine, path: String, folder: String, key: String, model: String,
-               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil, approval: CodexApproval = .automatic, team:Bool=false, externalRoute:String="off", isolated:Bool=false) {
+               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil, approval: CodexApproval = .automatic, team:Bool=false, externalRoute:String="off", isolated:Bool=false, reviewTool: (@MainActor (String) -> Bool)? = nil) {
         guard !working else { return }
         regionBlocked = false
         quotaBlocked = false
@@ -530,12 +530,16 @@ final class Runner: ObservableObject {
         if team && engine == .codex && account && prompt != nil {
             task.arguments = CodexTeam.options + TeamBridge.options(externalRoute,build:mode != "plan") + (task.arguments ?? [])
         }
+        let interactive = engine.binary == "claude" && prompt != nil && reviewTool != nil && !isolated
+        if interactive {
+            task.arguments = (task.arguments ?? []) + ["--input-format","stream-json","--permission-prompt-tool","stdio"]
+        }
         run(task, engine: engine, key: key, prompt: prompt, timeout: prompt == nil ? 25 : timeout,
-            model: model, resumedSessionID: sessionID, historyPrompt: historyPrompt, pytestCommand: pytest)
+            model: model, resumedSessionID: sessionID, historyPrompt: historyPrompt, pytestCommand: pytest, reviewTool: interactive ? reviewTool : nil, plan: mode == "plan", web: allowWeb)
     }
 
     private func run(_ task: Process, engine: Engine, key: String, prompt: String?, timeout: Int?,
-                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil, historyPrompt: String? = nil, pytestCommand: String? = nil) {
+                     model: String = "", resumedSessionID: String? = nil, installerCompletion: (() -> Void)? = nil, historyPrompt: String? = nil, pytestCommand: String? = nil, reviewTool: (@MainActor (String) -> Bool)? = nil, plan: Bool = false, web: Bool = false) {
         if prompt != nil { teamReport=[]; fileChanges = []; deniedCommands = [] }
         let installing = installerCompletion != nil
         let output = Pipe()
@@ -586,7 +590,11 @@ final class Runner: ObservableObject {
         }
         let guided = prompt.map { task.environment?["CHERNUSHKA_MACAX"] == "1" ? Engine.macAXGuidance + "\n\n" + $0 : $0 }
         DispatchQueue.global(qos: .userInitiated).async {
-            if let inputText = guided, engine != .gemini {
+            if reviewTool != nil, let guided,
+               var line = try? JSONSerialization.data(withJSONObject:["type":"user","message":["role":"user","content":guided]]) {
+                line.append(10)
+                do { try writer.write(contentsOf:line); return } catch {}
+            } else if let inputText = guided, engine != .gemini {
                 try? writer.write(contentsOf: Data(inputText.utf8))
             } else if let prompt = guided,
                var payload = try? JSONSerialization.data(withJSONObject: [
@@ -801,6 +809,28 @@ final class Runner: ObservableObject {
                           let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
                           let type = object["type"] as? String {
                     if let id = object["session_id"] as? String { sessionID = id }
+                    if type == "control_request", let reviewTool, let id = object["request_id"] as? String,
+                       let request = object["request"] as? [String:Any] {
+                        let tool = request["tool_name"] as? String ?? ""
+                        let args = request["input"] as? [String:Any] ?? [:]
+                        let readOnly = ["Read","Glob","Grep","LS"].contains(tool)
+                        let allowed = readOnly || (web && ["WebSearch","WebFetch"].contains(tool)) ||
+                            (!plan && ["Write","Edit","MultiEdit","NotebookEdit","Bash"].contains(tool))
+                        var granted = false
+                        if allowed, request["subtype"] as? String == "can_use_tool",
+                           let data = try? JSONSerialization.data(withJSONObject:args,options:[.prettyPrinted,.withoutEscapingSlashes]) {
+                            let detail = tool + " · " + (task.currentDirectoryURL?.path ?? "") + "\n\n" + redact(String(decoding:data,as:UTF8.self))
+                            granted = DispatchQueue.main.sync { task.isRunning && reviewTool(detail) }
+                        }
+                        let answer:[String:Any] = granted ? ["behavior":"allow","updatedInput":args] : ["behavior":"deny","message":"Permission denied"]
+                        let response:[String:Any] = ["subtype":"success","request_id":id,"response":answer]
+                        if task.isRunning, var data = try? JSONSerialization.data(withJSONObject:["type":"control_response","response":response]) {
+                            data.append(10)
+                            try? writer.write(contentsOf:data)
+                        }
+                        return
+                    }
+                    if type == "result", reviewTool != nil { try? writer.close() }
                     if type == "system", object["subtype"] as? String == "init" {
                         reportedModel = object["model"] as? String
                     }

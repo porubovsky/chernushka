@@ -880,7 +880,7 @@ struct Panel: View {
                                  key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                                  model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
                                  prompt: outgoing, commands: commands, allFolders: allFolders,
-                                 outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb, historyPrompt: prompt, approval: approval, team:team != nil,externalRoute:externalRoute)
+                                 outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb, historyPrompt: prompt, approval: approval, team:team != nil,externalRoute:externalRoute, reviewTool: Self.confirmTool)
                 }
                 if manualCrew,let lead=leader,let original=prompt {
                     let workers=helperKeys.compactMap { key in roster.first{$0.key==key && $0.key != lead.key} }.compactMap { teamEndpoint($0) }
@@ -2246,8 +2246,28 @@ struct Panel: View {
         }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working).fixedSize()
     }
 
+    private static func confirmTool(_ detail: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = tr("Разрешить действие Claude Code?", "Allow Claude Code action?")
+        let scroll = NSScrollView(frame: NSRect(x:0,y:0,width:500,height:240))
+        let text = NSTextView(frame:scroll.bounds)
+        text.isEditable = false
+        text.string = detail
+        scroll.documentView = text
+        scroll.hasVerticalScroller = true
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: tr("Отказать","Deny"))
+        alert.addButton(withTitle: tr("Разрешить один раз","Allow once"))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     private var composerActions: some View {
         HStack(spacing: 8) {
+            if engine == .codex || engine == .claude || engine == .router || (engine == .deepseek && deepSeekUsesClaude) {
+                Toggle(isOn:$allowAgentWeb) { Label(tr("Веб","Web"),systemImage:"globe") }
+                    .toggleStyle(.button).disabled(runner.working)
+                    .help(tr("Веб-поиск и чтение страниц, если поддерживает провайдер","Search and read web pages if supported by the provider"))
+            }
             Picker(tr("Режим работы","Task mode"),selection:$profile) {
                 ForEach(Profile.allCases,id: \.self) { Text($0.rawValue).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).frame(width:124)
@@ -2255,9 +2275,6 @@ struct Panel: View {
                 .help(tr("Plan — анализ без правок. Build — выполнение задачи с разрешёнными правками.", "Plan inspects without edits. Build can make permitted changes."))
             Menu {
                 Button(tr("Шаблон…", "Template…")) { editingTemplate = true; preview = PromptPreview(content: activeTemplate) }
-                if engine == .claude || engine == .router {
-                    Toggle(tr("Веб", "Web"), isOn: $allowAgentWeb)
-                }
                 Button(tr("Подтверждения Codex", "Codex approvals")) { showFallbackSettings = true }
             } label: { Image(systemName: "ellipsis.circle") }.fixedSize().disabled(runner.working)
         }.fixedSize()

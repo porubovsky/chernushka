@@ -92,6 +92,7 @@ sealed partial class WorkspaceWindow : Window
     private readonly TextBlock cliNotice = new() { TextWrapping = TextWrapping.Wrap, IsVisible = false };
     private void RefreshCliNotice()
     {
+        web.IsVisible = !image && provider.SelectedItem is Engine current && (current.Codex || current.Binary=="claude" && (!current.DeepSeek || DeepSeekUsesClaude));
         cliNotice.IsVisible = !image && provider.SelectedItem is Engine e && e.Binary == "claude" && (!e.DeepSeek || DeepSeekUsesClaude);
         cliNotice.Text = T("Claude Code в Windows · Bash и PowerShell отключены. Команды можно выполнить вручную.",
             "Claude Code on Windows · Bash and PowerShell are disabled. Run commands manually.");
@@ -219,7 +220,7 @@ sealed partial class WorkspaceWindow : Window
         allFolders.Content = T("Все доступные папки", "All accessible folders");
         outsideSandbox.Content = T("Команды без песочницы", "Commands outside sandbox");
 
-        web.Content = T("Доступ к веб-инструментам", "Allow web tools");
+        web.Content = T("Веб", "Web");
         web.IsChecked = settings.AllowWeb;
         account.Content = T("Вручную · аккаунт CLI", "Manual · CLI account");
         allCommands.IsChecked = settings.AllCommands;
@@ -254,7 +255,7 @@ sealed partial class WorkspaceWindow : Window
             teamMode.Content=teamMode.IsChecked==true?"Astra + Luna + Sol":T("Команда","Team");
             lastPrompt=null;repeat.IsEnabled=false;
         };
-        modelBar.Children.AddRange([engineChoice,chooseModel,teamMode,reviewers,profile]);
+        modelBar.Children.AddRange([engineChoice,chooseModel,web,teamMode,reviewers,profile]);
         foreach (var item in modelBar.Children) item.Margin = new Thickness(0, 2, 6, 2);
         var referenceRow = Row(Action(T("Добавить образец…", "Add reference…"), async () =>
         {
@@ -590,7 +591,7 @@ sealed partial class WorkspaceWindow : Window
             if (!image && Engine.DeepSeek) items.Children.AddRange([Heading("DeepSeek API"), model]);
             else if (!image && !Engine.Compatible) items.Children.AddRange([Heading(T("Запуск", "Run settings")), model, effort,
                 Action(T("Загрузить модели Antigravity", "Load Antigravity models"), LoadModels),
-                Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox, web]);
+                Heading(T("Доступ агента", "Agent access")), allCommands, allFolders, outsideSandbox]);
         }
         // Controls move between cards when the sidebar changes.
         foreach (var control in items.Children) control.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -962,6 +963,19 @@ sealed partial class WorkspaceWindow : Window
 
     private void UpdateElapsed() => elapsed.Text = $"{(int)stopwatch.Elapsed.TotalMinutes}:{stopwatch.Elapsed.Seconds:00}";
 
+    private async Task<bool> ReviewCli(string detail)
+    {
+        if (!Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+            return await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => ReviewCli(detail));
+        if (running == null || running.IsCancellationRequested) return false;
+        var dialog = Dialog(T("Разрешить действие Claude Code?", "Allow Claude Code action?"), 570);
+        dialog.Content = new StackPanel { Margin = new Thickness(16), Spacing = 10, Children = {
+            new ScrollViewer { MaxHeight = 350, Content = new SelectableTextBlock { Text = detail, TextWrapping = TextWrapping.Wrap } },
+            Row(Action(T("Отказать","Deny"), () => dialog.Close(false)), Action(T("Разрешить один раз","Allow once"), () => dialog.Close(true)))
+        }};
+        return await dialog.ShowDialog<bool>(this);
+    }
+
     private async Task Run(string? previous = null)
     {
         if (running is not null) return;
@@ -1154,7 +1168,7 @@ sealed partial class WorkspaceWindow : Window
                 var tools = (selected.DeepSeek && !DirectText(requestData.Prompt)) || (selected.Compatible && (external?.Capabilities.Contains("tools") ?? (gatewayFiles && IsGateway(apiBase))))
                     ? new DeepSeekTools(requestData.Folder, !requestData.Plan, ReviewDeepSeek) : null;
                 var direct=selected.DeepSeek && !DeepSeekUsesClaude;
-                var output = selected.Compatible || direct ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report);
+                var output = selected.Compatible || direct ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)reports).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report, ReviewCli);
                 cancellation.Token.ThrowIfCancellationRequested();
                 var reply = direct || external?.Protocol=="anthropic"
                     ? await DirectDeepSeek(requestData,cancellation.Token,tools,((IProgress<string>)reports).Report,external,previousMessages,settings.DeepSeekMaxTokens)

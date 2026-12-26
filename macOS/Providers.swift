@@ -424,6 +424,7 @@ enum Engine: String, CaseIterable {
             args += folders
             args += selection
             args += reasoning
+            args += ["-c", allowWeb ? #"web_search="live""# : #"web_search="disabled""#]
             args += approval.options
             args += sessionID.map { ["resume", $0, "-"] } ?? ["-"]
             return args
@@ -453,7 +454,7 @@ enum Engine: String, CaseIterable {
             arguments += thinking
             if let sessionID { arguments += ["--resume", sessionID] }
             arguments += testInstruction
-            if allowWeb { arguments += ["--allowedTools", "WebFetch,WebSearch"] }
+            arguments += [allowWeb ? "--allowedTools" : "--disallowedTools", "WebFetch,WebSearch"]
             return arguments
         }
     }

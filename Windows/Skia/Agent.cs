@@ -166,6 +166,7 @@ static class Agent
             "--permission-mode",plan ? "plan" : "acceptEdits",
             "--disallowedTools","Bash,PowerShell,Monitor"];
         if(allowWeb) args.AddRange(["--allowedTools","WebFetch,WebSearch"]);
+        else args[args.IndexOf("--disallowedTools")+1] += ",WebFetch,WebSearch";
         return args;
     }
 
@@ -197,7 +198,7 @@ static class Agent
         }
     }
 
-    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null)
+    public static async Task<ProcessOutput> Run(AgentRequest r, Action<string> status, CancellationToken token, Action<string>? thought = null, Func<string,Task<bool>>? review = null)
     {
         if (r.Engine.Compatible) throw new InvalidOperationException("Chat Completions only");
         string executable = r.Engine.Find() ?? (r.Engine.DeepSeek
@@ -257,11 +258,16 @@ static class Agent
             args.AddRange(["exec", "--json", "--skip-git-repo-check", "--sandbox",
                 r.Plan ? "read-only" : "workspace-write", "-c", """model_provider="openai" """.TrimEnd(),
                 "-c", """shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]"""]);
+            args.AddRange(["-c", r.Access.AllowWeb ? "web_search=\"live\"" : "web_search=\"disabled\""]);
             args.AddRange(ApprovalOptions(r.Access.CodexApproval));
         }
         else
         {
             args.AddRange(ClaudeArguments(r.Plan, r.Access.AllowWeb));
+            if (review != null) {
+                args.AddRange(["--input-format","stream-json","--permission-prompt-tool","stdio"]);
+                payload = JsonSerializer.Serialize(new { type="user", message=new { role="user", content=payload } }) + "\n";
+            }
             if (r.SessionId is { } claudeSession) args.AddRange(["--resume", claudeSession]);
         }
 
@@ -284,7 +290,27 @@ static class Agent
             if (DescribeProgress(r.Engine, line) is not { } phase || phase == previous) return;
             previous = phase;
             status(phase);
-        });
+        }, r.Engine.Binary=="claude" && review != null ? line => PermissionReply(line,r.Plan,r.Access.AllowWeb,r.Folder,r.Key,review) : null);
+    }
+
+    internal static async Task<string?> PermissionReply(string line,bool plan,bool web,string folder,string key,Func<string,Task<bool>> review)
+    {
+        if (!line.Contains("control_request")) return null;
+        try {
+            using var doc=JsonDocument.Parse(line);
+            var obj=doc.RootElement;
+            if (Text(obj,"type")!="control_request" || !obj.TryGetProperty("request",out var req) || req.ValueKind!=JsonValueKind.Object) return null;
+            var id=Text(obj,"request_id");
+            var tool=Text(req,"tool_name");
+            bool allowed=tool is "Read" or "Glob" or "Grep" or "LS" ||
+                web && tool is ("WebFetch" or "WebSearch") || !plan && tool is ("Write" or "Edit" or "MultiEdit" or "NotebookEdit");
+            object answer=new {behavior="deny",message="Permission denied"};
+            if (allowed && Text(req,"subtype")=="can_use_tool" && req.TryGetProperty("input",out var data) && data.ValueKind==JsonValueKind.Object) {
+                var detail=tool+" · "+folder+"\n\n"+data.GetRawText();
+                if (await review(key.Length==0?detail:detail.Replace(key,"[•••]"))) answer=new {behavior="allow",updatedInput=data};
+            }
+            return JsonSerializer.Serialize(new {type="control_response",response=new {subtype="success",request_id=id,response=answer}});
+        } catch(JsonException) { return null; }
     }
 
     private static IReadOnlyList<string> ReportedThinking(string line)
@@ -416,7 +442,7 @@ static class Agent
     }
 
     internal static async Task<ProcessOutput> Child(string executable, IEnumerable<string> args, string folder,
-        string input, Dictionary<string, string> environment, CancellationToken token, Action<string>? onLine = null)
+        string input, Dictionary<string, string> environment, CancellationToken token, Action<string>? onLine = null, Func<string,Task<string?>>? respond = null)
     {
         var start = new ProcessStartInfo(executable)
         {
@@ -441,6 +467,16 @@ static class Agent
             var output = new StringBuilder();
             while (await process.StandardOutput.ReadLineAsync() is { } line)
             {
+                if (respond != null && !token.IsCancellationRequested && await respond(line) is string reply) {
+                    try { await process.StandardInput.WriteLineAsync(reply); } catch(IOException) {}
+                    continue;
+                }
+                if (respond != null && line.TrimStart().StartsWith('{')) {
+                    try {
+                        using var doc=JsonDocument.Parse(line);
+                        if (Text(doc.RootElement,"type")=="result") process.StandardInput.Close();
+                    } catch(JsonException) {} catch(IOException) {}
+                }
                 output.AppendLine(line);
                 onLine(line);
             }
@@ -450,7 +486,7 @@ static class Agent
         try { if (input.Length > 0) await process.StandardInput.WriteAsync(input.AsMemory(), token); }
         catch (IOException) { }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        finally { try { process.StandardInput.Close(); } catch (IOException) { } }
+        finally { if (respond == null) try { process.StandardInput.Close(); } catch (IOException) { } }
         await process.WaitForExitAsync();
         return new(process.ExitCode, await stdout, await stderr);
     }

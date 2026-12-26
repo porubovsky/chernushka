@@ -575,6 +575,25 @@ struct RunnerChecks {
                 ["type": "tool_result", "tool_use_id": id, "content": pytestOutput, "is_error": true as Any]]]]
             return String(decoding: try JSONSerialization.data(withJSONObject: row), as: UTF8.self)
         }
+        let approvalCLI = try fixture("approval-cli", """
+            read -r line || exit 1
+            echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"test.txt"}}}'
+            read -r reply || exit 2
+            case "$reply" in *allow*) ;; *) exit 3;; esac
+            echo '{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}'
+            read -r reply || exit 4
+            case "$reply" in *deny*) ;; *) exit 5;; esac
+            echo '{"type":"result","is_error":false,"result":"permission-ok"}'
+            """)
+        let bridge = Runner()
+        var requests = 0
+        bridge.start(engine:.deepseek,path:approvalCLI,folder:folder.path,key:"fixture",model:"deepseek-flash",effort:"",mode:"plan",timeout:8,prompt:"check",reviewTool:{ detail in
+            requests += 1
+            return detail.contains("test.txt")
+        })
+        try await wait("Claude permission bridge") { !bridge.working }
+        precondition(requests == 1 && bridge.response.contains("permission-ok"))
+        print("PASS Claude permission bridge and Plan write denial")
         let testsCLI = try fixture("pytest-cli", """
             printf '%s\n' '\(try toolRow("test-one", command: pytest))' '\(try resultRow("test-one"))'
             printf '%s\n' '\(try toolRow("unrelated", command: "cat something"))' '\(try resultRow("unrelated"))'
