@@ -95,11 +95,21 @@ record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideS
     // without either key keep the direct API; fresh profiles default to Claude CLI.
     internal static string ResolveDeepSeekTransport(bool legacyPresent,bool legacyValue,bool existingProfile) =>
         legacyPresent ? (legacyValue ? "cli" : "api") : existingProfile ? "api" : "cli";
+    public static string? RecoveryNotice { get; private set; }
+    private static bool saveBlocked;
     public static Settings Read()
     {
+        var settings=ReadFile(Config,out var notice,out saveBlocked);
+        RecoveryNotice=notice;
+        return settings;
+    }
+    internal static Settings ReadFile(string path,out string? notice,out bool blocked)
+    {
+        notice=null;
+        blocked=false;
         try
         {
-            var text = File.ReadAllText(Config);
+            var text = File.ReadAllText(path);
             var legacyPresent = false;
             try
             {
@@ -108,18 +118,29 @@ record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideS
                     document.RootElement.EnumerateObject().Any(property => string.Equals(property.Name, "deepSeekCli", StringComparison.OrdinalIgnoreCase));
             }
             catch (JsonException) { }
-            var settings = JsonSerializer.Deserialize<Settings>(text, JsonOptions) ?? new();
+            var settings = JsonSerializer.Deserialize<Settings>(text, JsonOptions) ?? throw new JsonException();
             if (string.IsNullOrEmpty(settings.DeepSeekTransport))
                 settings = settings with { DeepSeekTransport = ResolveDeepSeekTransport(legacyPresent, settings.DeepSeekCli, existingProfile: true) };
             return settings;
         }
         catch (FileNotFoundException) { return new Settings(DeepSeekTransport: ResolveDeepSeekTransport(false, false, existingProfile: false)); }
         catch (DirectoryNotFoundException) { return new Settings(DeepSeekTransport: ResolveDeepSeekTransport(false, false, existingProfile: false)); }
-        catch (IOException) { return new(); }
-        catch (JsonException) { return new(); }
+        catch (JsonException) {
+            var backup=path+"."+Guid.NewGuid().ToString("N")+".bak";
+            try {
+                File.Move(path,backup);
+                notice=T("Настройки повреждены. Копия сохранена в ","Damaged settings saved to ")+backup;
+                return new();
+            } catch(Exception e) when(e is IOException or UnauthorizedAccessException) {}
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException) {}
+        blocked=true;
+        notice=T("Настройки недоступны. Сохранение отключено до перезапуска.","Cannot read settings. Saving disabled until restart.");
+        return new();
     }
     public void Save()
     {
+        if(saveBlocked) return;
         Directory.CreateDirectory(DirectoryPath);
         var temporary = Config + "." + Guid.NewGuid().ToString("N");
         try

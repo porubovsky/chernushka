@@ -131,6 +131,20 @@ sealed partial class WorkspaceWindow
         Check(!Agent.IsToolEvent(progressOnly) && Agent.ReportedThinking(progressOnly).Count==0,"progress only");
         Check(Agent.ReportedThinking("""{"item":{"reasoning_summary":"public","text":"private"}}""").Single()=="public","summary only");
         Check(Agent.IsToolEvent("""{"item":{"type":"command_execution"}}"""),"tool activity");
+        var directory=Directory.CreateTempSubdirectory("chernushka-settings-");
+        try {
+            var path=Path.Combine(directory.FullName,"settings.json");
+            foreach(var bad in new[]{"{","null","[]"}) {
+                File.WriteAllText(path,bad);
+                var count=directory.GetFiles("*.bak").Length;
+                Settings.ReadFile(path,out var notice,out var blocked);
+                var copies=directory.GetFiles("*.bak");
+                Check(!blocked && notice!=null && !File.Exists(path) && copies.Length==count+1 &&
+                    copies.Any(f=>File.ReadAllText(f.FullName)==bad),"settings backup");
+            }
+            File.WriteAllText(path,"{\"deepSeekCli\":true}");
+            Check(Settings.ReadFile(path,out _,out _).DeepSeekTransport=="cli" && File.Exists(path),"valid settings preserved");
+        } finally { directory.Delete(true); }
         var claudeArgs=Agent.ClaudeArguments(false,false);
         Check(claudeArgs.Contains("--setting-sources") && claudeArgs[claudeArgs.IndexOf("--setting-sources")+1]=="" &&
             claudeArgs.Contains("--strict-mcp-config") && claudeArgs.Contains("--mcp-config") &&

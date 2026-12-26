@@ -214,7 +214,7 @@ sealed partial class WorkspaceWindow : Window
         send.Classes.Add("accent");
         stop.Content = T("■  Остановить", "■  Stop");
         repeat.Content = T("↻  Повторить", "↻  Repeat");
-        status.Text = T("Готов к запуску", "Ready");
+        status.Text = Settings.RecoveryNotice ?? T("Готов к запуску", "Ready");
 
         allCommands.Content = T("Все команды", "All commands");
         allFolders.Content = T("Все доступные папки", "All accessible folders");
