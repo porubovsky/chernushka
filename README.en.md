@@ -6,7 +6,7 @@
 
 **Chernushka is a desktop app for working with AI agents on macOS and Windows.** Open a project folder, choose a model and describe the task. Use a command-line agent (CLI) with your existing account or connect a provider directly with an API key.
 
-**Chernushka 4.2.2** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-Windows-x64.zip) · [Release notes](https://github.com/porubovsky/chernushka/releases/tag/v4.2.2) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/SHA256SUMS.txt)
+**Chernushka 4.2.3** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-Windows-x64.zip) · [Release notes](https://github.com/porubovsky/chernushka/releases/tag/v4.2.3) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/SHA256SUMS.txt)
 
 ## Getting started
 

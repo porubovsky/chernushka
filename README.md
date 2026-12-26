@@ -6,7 +6,7 @@
 
 **Chernushka — графическая оболочка для ИИ-агентов на macOS и Windows.** Откройте папку проекта, выберите модель и опишите задачу. Можно работать через агента командной строки (CLI) со своим аккаунтом или подключить сервис напрямую по API-ключу.
 
-**Chernushka 4.2.2** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-Windows-x64.zip) · [Что нового](https://github.com/porubovsky/chernushka/releases/tag/v4.2.2) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/SHA256SUMS.txt)
+**Chernushka 4.2.3** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-Windows-x64.zip) · [Что нового](https://github.com/porubovsky/chernushka/releases/tag/v4.2.3) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/SHA256SUMS.txt)
 
 ## Как начать
 
