@@ -530,6 +530,7 @@ struct RunnerChecks {
         let settingsIndex = pytestArgs.firstIndex(of: "--settings")!
         let parsed = try JSONSerialization.jsonObject(with: Data(pytestArgs[settingsIndex + 1].utf8)) as! [String: Any]
         precondition((parsed["permissions"] as? [String: [String]])?["allow"] == ["Edit(./**)", "Bash(\(pytest))"])
+        precondition((parsed["sandbox"] as? [String: Bool])?["autoAllowBashIfSandboxed"] == false)
         precondition((parsed["sandbox"] as? [String: Bool])?["allowUnsandboxedCommands"] == false)
         precondition(pytestArgs.contains { $0.contains("`" + pytest + "`") })
         precondition(!Engine.deepseek.arguments(model: "", effort: "", mode: "plan", catalog: false,
@@ -817,7 +818,8 @@ struct RunnerChecks {
         let tools = DeepSeekTools(folder: folder.path, writable: true) { _,_ in reviews += 1; return true }
         let plan = DeepSeekTools(folder: folder.path, writable: false) { _,_ in fatalError() }
         let names = try plan.schema().compactMap { $0["name"] as? String }
-        precondition(!names.contains("edit_file") && !names.contains("run_tests"))
+        precondition(Set(names) == ["list_files", "read_file"])
+        do { _ = try await plan.perform("git_status", [:]); fatalError() } catch is DeepSeekTools.Failure {}
         let readOnly = try plan.gatewaySchema().compactMap { $0["name"] as? String }
         let enabled = try tools.gatewaySchema().compactMap { $0["name"] as? String }
         precondition(Set(readOnly) == ["list_files","read_file"])
@@ -878,9 +880,11 @@ struct RunnerChecks {
         let commandArgs: [String:Any] = ["program":"printf","arguments":["ok"]]
         for _ in 0..<2 { _ = try await reviewed.perform("run_command",commandArgs) }
         precondition(prompts == [true])
+        _ = try await reviewed.perform("run_command", ["program":"printf","arguments":["changed"]])
+        precondition(prompts == [true,true])
         _ = try await reviewed.perform("edit_file",["path":"not-written.txt","old_text":"","new_text":"x"])
         do { try reviewed.flush(); fatalError() } catch is CancellationError {}
-        precondition(prompts == [true,false])
+        precondition(prompts == [true,true,false])
         let fresh = DeepSeekTools(folder: folder.path,writable:true,review:{ _,_,_ in .deny })
         do { _ = try await fresh.perform("run_command",commandArgs); fatalError() } catch is CancellationError {}
         print("PASS per-task command approval, edit review and reset")

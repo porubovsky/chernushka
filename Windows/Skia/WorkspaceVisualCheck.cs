@@ -82,7 +82,8 @@ sealed partial class WorkspaceWindow
             foreach (var path in new[] {"../other", "/etc/passwd", ".env", ".git/config", "C:/file", "file:stream"}) {
                 try { await Call(tools,"read_file",path); throw new Exception("path accepted"); } catch (IOException) {}
             }
-            if (plan.Schema().Any(t => t.GetProperty("name").GetString() is "edit_file" or "run_tests" or "run_command")) throw new Exception("plan tools");
+            if (plan.Schema().Any(t => t.GetProperty("name").GetString() is "edit_file" or "git_status" or "run_tests" or "run_command")) throw new Exception("plan tools");
+            try { await Call(plan,"git_status",""); throw new Exception("plan git"); } catch (IOException) {}
             try { await Call(plan,"edit_file","beta.txt","","beta"); throw new Exception("plan edit"); } catch (IOException) {}
             await Call(tools,"read_file","alpha.txt");
             await Call(tools,"edit_file","alpha.txt","before","after");

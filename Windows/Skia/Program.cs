@@ -89,6 +89,13 @@ sealed partial class WorkspaceWindow : Window
     private readonly Grid canvas = new() { RowDefinitions = new("Auto,*,Auto"), RowSpacing = 12 };
     private readonly ScrollViewer sidebarScroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
     private readonly StackPanel sidebar = new() { Width = 248, Spacing = 10 };
+    private readonly TextBlock cliNotice = new() { TextWrapping = TextWrapping.Wrap, IsVisible = false };
+    private void RefreshCliNotice()
+    {
+        cliNotice.IsVisible = !image && provider.SelectedItem is Engine e && e.Binary == "claude" && (!e.DeepSeek || DeepSeekUsesClaude);
+        cliNotice.Text = T("Claude Code в Windows · Bash и PowerShell отключены. Команды можно выполнить вручную.",
+            "Claude Code on Windows · Bash and PowerShell are disabled. Run commands manually.");
+    }
     private readonly WrapPanel toolbar = new();
     private readonly StackPanel transcript = new() { Spacing = 12 };
     private readonly ScrollViewer scroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -272,7 +279,7 @@ sealed partial class WorkspaceWindow : Window
             resetOverride, repeat, stop, send]);
         foreach (var action in runActions.Children) action.Margin = new Thickness(5, 2, 0, 2);
         activeOverride.IsVisible = false;
-        composition.Children.AddRange([catalogPanel, modelBar, request, scope, referenceRow, activeOverride, runActions]);
+        composition.Children.AddRange([catalogPanel, modelBar, cliNotice, request, scope, referenceRow, activeOverride, runActions]);
         composition.Children[^1].HorizontalAlignment = HorizontalAlignment.Right;
         scroll.Content = transcript;
         canvas.Children.AddRange([new StackPanel { Spacing = 4, Children = { toolbar, chatFilter } }, scroll, composition]);
@@ -290,6 +297,7 @@ sealed partial class WorkspaceWindow : Window
                 Action("Git", ShowChanges), Action(T("Шаблон…", "Template…"), () => EditPrompt(true))
             ]);
             modelBar.IsVisible = !image;
+            RefreshCliNotice();
             if (image) toolbar.Children.Add(Action(Engine.Gemini ? "Google" : "OpenAI", () => ToggleSidebar("settings")));
             if (!image) toolbar.Children.Add(Action(T("Файлы", "Files"), EditProjectFile));
             foreach (var control in toolbar.Children) control.Margin = new Thickness(0, 0, 6, 6);
@@ -624,6 +632,7 @@ sealed partial class WorkspaceWindow : Window
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
         { key.Text = ""; }
         if (image && selected.Gemini && !changingMode) _ = RefreshImageCatalog();
+        RefreshCliNotice();
         account.IsVisible = !image && selected.SupportsAccount;
         key.IsVisible = !UsesAccount;
         session = routes.TryGetValue(chatId, out var route) && route.Provider == selected.Name ? route.Session : null;
@@ -1130,7 +1139,7 @@ sealed partial class WorkspaceWindow : Window
                 {
                     var choice = await MissingDeepSeekCli();
                     if (choice is not (MissingCliChoice.Install or MissingCliChoice.Api)) { status.Text = T("Запуск отменён", "Run cancelled"); return; }
-                    if (choice == MissingCliChoice.Api) { settings = settings with { DeepSeekTransport = "api" }; Save(); }
+                    if (choice == MissingCliChoice.Api) { settings = settings with { DeepSeekTransport = "api" }; Save(); RefreshCliNotice(); }
                     else
                     {
                         try

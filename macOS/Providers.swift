@@ -175,6 +175,9 @@ enum LocalRouting {
 struct PytestRun: Codable, Equatable {
     let failed: [String]
 
+    static func python(in folder: String) -> String {
+        FileManager.default.isExecutableFile(atPath: folder + "/.venv/bin/python") ? ".venv/bin/python" : "python3"
+    }
     static func command(in folder: String) -> String? {
         let workspace = SavedSession.workspace(folder)
         let files = FileManager.default
@@ -189,8 +192,7 @@ struct PytestRun: Codable, Equatable {
         } else {
             return nil
         }
-        let python = files.isExecutableFile(atPath: workspace + "/.venv/bin/python") ? ".venv/bin/python" : "python3"
-        return python + " -m pytest" + target + " -q"
+        return python(in: workspace) + " -m pytest" + target + " -q"
     }
 
     static func failedNodes(in output: String) -> [String] {
@@ -426,7 +428,7 @@ enum Engine: String, CaseIterable {
             args += sessionID.map { ["resume", $0, "-"] } ?? ["-"]
             return args
         case .claude, .router, .deepseek, .compatible:
-            let sandbox = #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}"#
+            let sandbox = #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false}"#
             var allow = mode == "accept-edits" ? ["Edit(./**)"] : []
             let test = self == .deepseek && mode != "plan" ? pytestCommand : nil
             if let test { allow.append("Bash(\(test))") }

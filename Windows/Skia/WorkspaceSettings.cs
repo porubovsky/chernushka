@@ -153,7 +153,7 @@ sealed partial class WorkspaceWindow
             RefreshHint();
             panel.Children.Add(Row(new TextBlock{Text="Макс. токенов"},limit,cli));
             panel.Children.Add(hint);
-            dialog.Closed+=(_,_)=>{settings=settings with {DeepSeekMaxTokens=(int)(limit.Value??16384),DeepSeekTransport=cli.IsChecked==true?"cli":"api"};Save();};
+            dialog.Closed+=(_,_)=>{settings=settings with {DeepSeekMaxTokens=(int)(limit.Value??16384),DeepSeekTransport=cli.IsChecked==true?"cli":"api"};Save();RefreshCliNotice();};
         }
         dialog.Content = panel;
         try { await dialog.ShowDialog(this); }

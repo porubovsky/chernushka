@@ -1533,7 +1533,6 @@ struct Panel: View {
         let native = Engine.allCases.filter { $0 != .router }.flatMap { provider -> [UnifiedModel] in
             if provider == .compatible && !isConnected(provider) {return []}
             if provider != .compatible && provider != .deepseek && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil { return [] }
-            if provider == .deepseek && deepSeekUsesClaude && provider.resolve(cliPaths[provider.rawValue] ?? "") == nil { return [] }
             return [true,false].flatMap { account -> [UnifiedModel] in
                 if account {
                     guard provider.supportsAccount, enabled(provider,true),
@@ -1632,7 +1631,7 @@ struct Panel: View {
         alert.accessoryView = scroll
         if askCommand {
             alert.showsSuppressionButton = true
-            alert.suppressionButton?.title = tr("Разрешить команды до конца задачи", "Allow commands for this task")
+            alert.suppressionButton?.title = tr("Разрешить повтор этой команды с теми же аргументами до конца задачи", "Allow this exact command and arguments again during this task")
             alert.suppressionButton?.state = .off
             alert.informativeText = root + tr("\nВне песочницы команды могут читать и изменять файлы за пределами проекта и обращаться к сети. Вывод получит модель.", "\nUnsandboxed commands can read and modify files outside the project and access the network. Output goes to the model.")
         }

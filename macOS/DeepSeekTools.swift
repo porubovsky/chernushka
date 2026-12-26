@@ -14,7 +14,7 @@ final class DeepSeekTools {
     private let consent: @MainActor (String, String) -> Bool
 
     enum Review { case deny, once, commandsForTask }
-    private var commandsForTask = false
+    private var approvedCommands = Set<Data>()
     private var review: (@MainActor (String, String, Bool) -> Review)?
 
     convenience init(folder: String, writable: Bool, review: @escaping @MainActor (String, String, Bool) -> Review) {
@@ -32,7 +32,7 @@ final class DeepSeekTools {
         let file = Bundle.main.url(forResource: "deepseek-tools", withExtension: "json")
             ?? URL(fileURLWithPath: "Shared/deepseek-tools.json")
         guard let tools = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [Object] else { throw Failure() }
-        return tools.filter { writable || ["list_files","read_file","git_status"].contains($0["name"] as? String ?? "") }
+        return tools.filter { writable || ["list_files","read_file"].contains($0["name"] as? String ?? "") }
     }
 
     func gatewaySchema() throws -> [Object] {
@@ -78,13 +78,15 @@ final class DeepSeekTools {
         guard !declined else { throw Failure() }
         var preview = patches.map { $0.path + "\n" + ($0.diff ?? "") }.joined(separator: "\n\n")
         try Task.checkCancellation()
-        if command != nil && commandsForTask && pending.isEmpty { return }
-        let askCommand = command != nil && !commandsForTask
+        // Match the complete serialized argv, including byte-distinct Unicode arguments.
+        let commandID = command.map { Data($0.utf8) }
+        let askCommand = commandID.map { !approvedCommands.contains($0) } ?? false
+        if commandID != nil && !askCommand && pending.isEmpty { return }
         if let command { preview = command + tr("\nЛокальная команда вне песочницы. Вывод будет отправлен выбранной модели.", "\nLocal command outside the sandbox. Output goes to the selected model.") + "\n\n" + preview }
         let decision = review?(root.path, preview, askCommand) ?? (consent(root.path, preview) ? .once : .deny)
         switch decision {
         case .deny: declined = true; throw CancellationError()
-        case .commandsForTask: if askCommand && writable { commandsForTask = true }
+        case .commandsForTask: if askCommand, writable, let commandID { approvedCommands.insert(commandID) }
         case .once: break
         }
         try Task.checkCancellation()
@@ -158,8 +160,8 @@ final class DeepSeekTools {
             return try await Self.command(root,command)
         case "git_status", "run_tests":
             let test = name == "run_tests"
-            guard !test || writable else { throw Failure() }
-            let args = test ? ["python3","-m","pytest","-q"] : ["git","-c","core.fsmonitor=false","status","--short","--","."]
+            guard writable else { throw Failure() }
+            let args = test ? [PytestRun.python(in: root.path),"-m","pytest","-q"] : ["git","-c","core.fsmonitor=false","status","--short","--","."]
             try flush(command: args.joined(separator: " "))
             try Task.checkCancellation()
             let output = try await Self.command(root, args)

@@ -20,7 +20,7 @@ sealed class DeepSeekTools(string folder, bool writable, Func<string, Task<bool>
         using var stream = typeof(DeepSeekTools).Assembly.GetManifestResourceStream("deepseek-tools.json")!;
         using var document = JsonDocument.Parse(stream);
         return document.RootElement.EnumerateArray().Where(o => writable ||
-            o.GetProperty("name").GetString() is "list_files" or "read_file" or "git_status").Select(o => o.Clone()).ToArray();
+            o.GetProperty("name").GetString() is "list_files" or "read_file").Select(o => o.Clone()).ToArray();
     }
 
     public IEnumerable<JsonElement> GatewaySchema() => Schema().Where(spec =>
@@ -66,7 +66,7 @@ sealed class DeepSeekTools(string folder, bool writable, Func<string, Task<bool>
     {
         if (pending.Count == 0 && command == null) return;
         var preview = root + "\n\n" + string.Join("\n\n", patches);
-        if (command != null) preview = root + "\n" + command + T("\nЛокальная команда вне песочницы. Вывод будет отправлен выбранной модели.", "\nLocal command outside the sandbox. Output goes to the selected model.") + "\n\n" + preview;
+        if (command != null) preview = root + "\n" + command + T("\nРазовое разрешение на команду вне песочницы. Windows запрашивает подтверждение каждый раз. Вывод будет отправлен выбранной модели.", "\nOne unsandboxed command. Windows asks for approval each time. Output goes to the selected model.") + "\n\n" + preview;
         token.ThrowIfCancellationRequested();
         if (!await review(preview)) throw new OperationCanceledException();
         token.ThrowIfCancellationRequested();
@@ -148,7 +148,7 @@ sealed class DeepSeekTools(string folder, bool writable, Func<string, Task<bool>
                     v.ValueKind == JsonValueKind.String && !v.GetString()!.Contains('\0') ? v.GetString()! : throw new IOException())];
                 await Flush(token,JsonSerializer.Serialize(command));
                 return await Command(command,token);
-            case "git_status":
+            case "git_status" when writable:
             case "run_tests" when writable:
                 bool test = name == "run_tests";
                 string[] cmd = test ? ["python.exe","-m","pytest","-q"] : ["git.exe","-c","core.fsmonitor=false","status","--short","--","."];
