@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
@@ -7,8 +8,31 @@ sealed partial class WorkspaceWindow
 {
     private static async Task CheckNativeTools()
     {
+        if(OperatingSystem.IsWindows()) {
+            var fake=Engine.All.First(e=>e.DeepSeek) with {Key="TEST_"+Guid.NewGuid().ToString("N")};
+            var old=Path.Combine(Settings.DirectoryPath,fake.Key+".bin");
+            var migrated=Path.Combine(Settings.DirectoryPath,"connections","legacy-"+fake.Key+".bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(migrated)!);
+            try {
+                File.WriteAllBytes(old,ProtectedData.Protect("old"u8.ToArray(),null,DataProtectionScope.CurrentUser));
+                if(Settings.ReadKey(fake)!="old")throw new Exception("Legacy key");
+                File.WriteAllBytes(migrated,ProtectedData.Protect("new"u8.ToArray(),null,DataProtectionScope.CurrentUser));
+                if(Settings.ReadKey(fake)!="new")throw new Exception("New key precedence");
+                File.Delete(migrated);
+                if(Settings.ReadKey(fake)!="old")throw new Exception("Key rollback");
+            } finally {File.Delete(migrated);File.Delete(old);}
+        }
         var root = Directory.CreateTempSubdirectory("cher-native-").FullName;
         try {
+            var pages=new DeepSeekTools(root,false,_=>Task.FromResult(false)){FilesEnabled=false,WebEnabled=true};
+            using(var payload=System.Text.Json.JsonDocument.Parse("""{"url":"https://example.org/"}""")){
+                if(pages.GatewaySchema().Single().GetProperty("name").GetString()!="fetch_page" ||
+                   await pages.Perform("fetch_page",payload.RootElement,CancellationToken.None)!="User denied web access")
+                    throw new Exception("Reviewed page isolation");
+            }
+            if(!Agent.ClaudeArguments(true,false,"full").Contains("Bash,PowerShell,Monitor,WebFetch,WebSearch") ||
+                Agent.ClaudeArguments(false,true,"ask").Contains("--allowedTools") ||
+                !Agent.ClaudeArguments(false,false,"full").Contains("--allowedTools"))throw new Exception("Access policy");
             const string structured="""<send_user_message_question_reply>[{"questionItemId":"internal","question":"Продолжить?","answer":"Да"}]</send_user_message_question_reply>""";
             if(!CodexSessions.VisiblePrompts("До\n"+structured+"\n"+structured+"\nПосле").SequenceEqual(new[]{"До","Продолжить?\n\nДа","Продолжить?\n\nДа","После"}) ||
                CodexSessions.VisiblePrompts("<send_user_message_question_reply>\n[broken").Length!=0)

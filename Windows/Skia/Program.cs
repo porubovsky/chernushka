@@ -94,6 +94,11 @@ sealed partial class WorkspaceWindow : Window
     {
         web.IsVisible = !image && provider.SelectedItem is Engine current && (current.Codex || current.Binary=="claude" && (!current.DeepSeek || DeepSeekUsesClaude));
         cliNotice.IsVisible = !image && provider.SelectedItem is Engine e && e.Binary == "claude" && (!e.DeepSeek || DeepSeekUsesClaude);
+        if(cliNotice.IsVisible && !Planning && Level=="full"){
+            web.IsVisible=false;
+            cliNotice.Text=T("Полный доступ · файлы, команды и интернет","Full access · files, commands and internet");
+            return;
+        }
         cliNotice.Text = T("Claude Code в Windows · Bash и PowerShell отключены. Команды можно выполнить вручную.",
             "Claude Code on Windows · Bash and PowerShell are disabled. Run commands manually.");
     }
@@ -194,7 +199,7 @@ sealed partial class WorkspaceWindow : Window
         gatewayRetry=settings.GatewayRetry;
         InstallWorkspaceStyles();
 
-        Title = "Chernushka 4.2.1";
+        Title = "Chernushka 4.2.2";
         Width = 1160;
         Height = 800;
         MinWidth = 800;
@@ -255,7 +260,7 @@ sealed partial class WorkspaceWindow : Window
             teamMode.Content=teamMode.IsChecked==true?"Astra + Luna + Sol":T("Команда","Team");
             lastPrompt=null;repeat.IsEnabled=false;
         };
-        modelBar.Children.AddRange([engineChoice,chooseModel,web,teamMode,reviewers,profile]);
+        modelBar.Children.AddRange([engineChoice,chooseModel,web,Action(T("Доступ","Access"),()=>AccessDialog(ToggleSidebar)),teamMode,reviewers,profile]);
         foreach (var item in modelBar.Children) item.Margin = new Thickness(0, 2, 6, 2);
         var referenceRow = Row(Action(T("Добавить образец…", "Add reference…"), async () =>
         {
@@ -297,6 +302,7 @@ sealed partial class WorkspaceWindow : Window
                 Action(T("Настройки", "Settings"), () => ToggleSidebar("settings")),
                 Action("Git", ShowChanges), Action(T("Шаблон…", "Template…"), () => EditPrompt(true))
             ]);
+            toolbar.Children.Add(Action(T("Веб · URL","Web · URL"),AttachPage));
             modelBar.IsVisible = !image;
             RefreshCliNotice();
             if (image) toolbar.Children.Add(Action(Engine.Gemini ? "Google" : "OpenAI", () => ToggleSidebar("settings")));
@@ -438,6 +444,7 @@ sealed partial class WorkspaceWindow : Window
         });
         provider.SelectionChanged += (_, _) => { ChangeProvider(); SynchronizeEngineChoice(); RefreshRoutingCatalog(); catalogPanel.IsVisible = image && provider.SelectedItem is Engine { Gemini: true }; };
         profile.SelectionChanged += (_, _) => {
+            RefreshCliNotice();
             scope.IsVisible=!image && !Planning;
             scope.Text="";
             toolbar.Children[5].IsVisible=!image;
@@ -514,9 +521,10 @@ sealed partial class WorkspaceWindow : Window
                 {
                     other.settings = other.settings with
                     {
-                        Transcript = settings.Transcript, Sessions = settings.Sessions,
+                        AccessLevels=settings.AccessLevels, Transcript = settings.Transcript, Sessions = settings.Sessions,
                         RunLog = settings.RunLog, HiddenSessions = settings.HiddenSessions
                     };
+                    other.RefreshCliNotice();
                     other.RefreshHistory();
                 }
             }
@@ -842,8 +850,9 @@ sealed partial class WorkspaceWindow : Window
             agentPrevious = agentPromptOverride = null;
         }
         ClearPromptOverride();
-        if (!string.Equals(settings.Folder, path, StringComparison.OrdinalIgnoreCase)) gatewayFiles = false;
+        if (!string.Equals(settings.Folder, path, StringComparison.OrdinalIgnoreCase)) {gatewayFiles=false;apiWeb=false;directFiles=true;}
         settings = settings with { Folder = path };
+        RefreshCliNotice();
         chatId = Guid.NewGuid();
         session = null;
         lastPrompt = null;
@@ -1074,7 +1083,7 @@ sealed partial class WorkspaceWindow : Window
             : settings;
         var requestData = new AgentRequest(selected, secret, settings.Folder, modelName, requestedEffort,
             planning, requestAccess, payload, false,
-            new Dictionary<(string, string), string>(modelCatalog), resume, useAccount, team!=null,externalRoute);
+            new Dictionary<(string, string), string>(modelCatalog), resume, useAccount, team!=null,externalRoute, scopedRetry || planning && Level=="full" || selected!=Engine ? "automatic":Level);
         using var cancellation = new CancellationTokenSource();
         if (settings.TimeoutSeconds is >= 30 and <= 900)
             cancellation.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds.Value));
@@ -1169,8 +1178,11 @@ sealed partial class WorkspaceWindow : Window
                         { status.Text = error.Message; return; }
                     }
                 }
-                var tools = (selected.DeepSeek && !DirectText(requestData.Prompt)) || (selected.Compatible && (external?.Capabilities.Contains("tools") ?? (gatewayFiles && IsGateway(apiBase))))
-                    ? new DeepSeekTools(requestData.Folder, !requestData.Plan, ReviewDeepSeek) : null;
+                bool filesAllowed=selected.DeepSeek ? directFiles && !DirectText(requestData.Prompt) :
+                    selected.Compatible && (external!=null ? external.Capabilities.Contains("tools") && directFiles : gatewayFiles && IsGateway(apiBase));
+                bool pagesAllowed=apiWeb && (selected.DeepSeek || selected.Compatible && (external?.Capabilities.Contains("tools") ?? !IsGateway(apiBase)));
+                var tools=filesAllowed || pagesAllowed ? new DeepSeekTools(requestData.Folder,!requestData.Plan && filesAllowed,ReviewDeepSeek)
+                    {FilesEnabled=filesAllowed,WebEnabled=pagesAllowed} : null;
                 var direct=selected.DeepSeek && !DeepSeekUsesClaude;
                 var output = selected.Compatible || direct ? new ProcessOutput(0, "", "") : await Agent.Run(requestData, ((IProgress<string>)statuses).Report, cancellation.Token, ((IProgress<string>)thoughtReports).Report, ReviewCli, ((IProgress<string>)reports).Report);
                 cancellation.Token.ThrowIfCancellationRequested();

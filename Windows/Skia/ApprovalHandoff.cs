@@ -10,6 +10,7 @@ sealed partial class WorkspaceWindow
     {
         static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
         List<string> args = ["--cd", folder, "--sandbox", readOnly ? "read-only" : "workspace-write", .. Agent.ApprovalOptions("manual")];
+        args.AddRange(["-c",settings.AllowWeb ? "web_search=\"live\"" : "web_search=\"disabled\""]);
         if(team){args.AddRange(CodexTeam.Options);args.AddRange(TeamBridge.Options(externalRoute));}
         if (modelId.Length > 0) args.AddRange(["--model", modelId]);
         if (thread is not null) args.AddRange(["resume", thread]);

@@ -95,7 +95,7 @@ sealed partial class WorkspaceWindow
         }
         var allowed = new HashSet<string>();
         if(connection!=null)body["max_tokens"]=Math.Clamp(connection.MaxTokens,256,16384);
-        if (files != null && (connection!=null || IsGateway(address))) {
+        if (files != null) {
             var functions = new List<object>();
             foreach (var spec in files.GatewaySchema()) {
                 var name = spec.GetProperty("name").GetString()!;

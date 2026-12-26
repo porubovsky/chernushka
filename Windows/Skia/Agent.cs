@@ -75,7 +75,7 @@ record RoutingTask(Guid Id, int Kind, string Anchor, bool Active, string? TestFa
 record LocalTurn(string Folder, string Provider, string Model, string Session, string Question, string Answer, string Thinking, bool IsImage = false, string? Status = null, RoutingTask? Task = null, Guid? ConversationId = null, string? ConnectionID=null);
 
 record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideSandbox = false, string Folder = "", string Theme = "system",
-    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = true, string Accent = "blue", bool AllowWeb = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null, string CodexApproval = "automatic", string? GatewayUrl=null, string? GatewayModel=null, bool GatewayRetry=false, int DeepSeekMaxTokens=16384, bool DeepSeekCli=false,string? SelectedAPI=null,string DeepSeekTransport="")
+    SavedSession[]? Sessions = null, string Language = "ru", bool UseCliAccount = false, Dictionary<string, string>? PromptTemplates = null, bool IdeLayout = true, string Accent = "blue", bool AllowWeb = false, LocalTurn[]? Transcript = null, int? TimeoutSeconds = null, Dictionary<string, bool>? AccountModes = null, string[]? HiddenSessions = null, LocalTurn[]? RunLog = null, string? GoogleImageModelId = null, string CodexApproval = "automatic", string? GatewayUrl=null, string? GatewayModel=null, bool GatewayRetry=false, int DeepSeekMaxTokens=16384, bool DeepSeekCli=false,string? SelectedAPI=null,string DeepSeekTransport="", Dictionary<string,string>? AccessLevels=null)
 {
     internal static readonly string DirectoryPath = DataDirectory();
     private static string DataDirectory()
@@ -169,7 +169,7 @@ record Settings(bool AllCommands = false, bool AllFolders = false, bool OutsideS
 }
 
 record AgentRequest(Engine Engine, string Key, string Folder, string Model, string Effort, bool Plan,
-    Settings Access, string Prompt, bool Catalog, IReadOnlyDictionary<(string, string), string> Models, string? SessionId = null, bool Account = false, bool Team = false,string ExternalRoute="off");
+    Settings Access, string Prompt, bool Catalog, IReadOnlyDictionary<(string, string), string> Models, string? SessionId = null, bool Account = false, bool Team = false,string ExternalRoute="off", string AccessLevel="automatic");
 record AgentResult(string Answer, string Diagnostics, bool Success, string Usage, string? SessionId, double? Cost, JsonElement ModelUsage);
 record ProcessOutput(int Code, string Stdout, string Stderr);
 
@@ -181,13 +181,20 @@ static class Agent
 
     // Isolate from user and project Claude settings. Only the explicit empty
     // MCP configuration is loaded; project rules, hooks and env cannot leak in.
-    internal static List<string> ClaudeArguments(bool plan,bool allowWeb) {
+    internal static List<string> ClaudeArguments(bool plan,bool allowWeb,string level="automatic") {
+        bool full=!plan && level=="full";
         List<string> args=["-p","--verbose","--output-format","stream-json",
             "--setting-sources","","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}",
-            "--permission-mode",plan ? "plan" : "acceptEdits",
+            "--permission-mode",plan ? "plan" : level=="ask" ? "default" : "acceptEdits",
             "--disallowedTools","Bash,PowerShell,Monitor"];
-        if(allowWeb) args.AddRange(["--allowedTools","WebFetch,WebSearch"]);
-        else args[args.IndexOf("--disallowedTools")+1] += ",WebFetch,WebSearch";
+        if(full) {
+            args[^1]="Monitor";
+            args.AddRange(["--allowedTools","Read,Glob,Grep,Write,Edit,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch"]);
+            return args;
+        }
+        if(level=="ask") args.AddRange(["--settings",JsonSerializer.Serialize(new {permissions=new {ask=new[]{"Write","Edit","MultiEdit","NotebookEdit","WebFetch","WebSearch"}}})]);
+        else if(allowWeb) args.AddRange(["--allowedTools","WebFetch,WebSearch"]);
+        if(!allowWeb) args[args.IndexOf("--disallowedTools")+1] += ",WebFetch,WebSearch";
         return args;
     }
 
@@ -245,7 +252,7 @@ static class Agent
         List<string> args = [];
         var payload = r.Catalog ? "" : r.Prompt;
         List<string> folders = [];
-        if (r.Access.AllFolders && !r.Plan && !r.Catalog)
+        if ((r.Engine.Binary=="claude" ? r.AccessLevel=="full" : r.Access.AllFolders) && !r.Plan && !r.Catalog)
         {
             foreach (var drive in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType is DriveType.Fixed or DriveType.Removable))
                 folders.AddRange(["--add-dir", drive.RootDirectory.FullName]);
@@ -284,7 +291,7 @@ static class Agent
         }
         else
         {
-            args.AddRange(ClaudeArguments(r.Plan, r.Access.AllowWeb));
+            args.AddRange(ClaudeArguments(r.Plan, r.Access.AllowWeb,r.AccessLevel));
             if (review != null) {
                 args.AddRange(["--input-format","stream-json","--permission-prompt-tool","stdio"]);
                 payload = JsonSerializer.Serialize(new { type="user", message=new { role="user", content=payload } }) + "\n";
