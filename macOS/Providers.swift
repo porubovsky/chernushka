@@ -226,6 +226,26 @@ struct PytestRun: Codable, Equatable {
     }
 }
 
+enum DeepSeekAccess: String, CaseIterable {
+    case ask, automatic, full
+
+    var title: String {
+        switch self {
+        case .ask: return tr("Запрашивать разрешение", "Ask for approval")
+        case .automatic: return tr("Подтверждать за меня", "Approve for me")
+        case .full: return tr("Полный доступ", "Full access")
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .ask: return tr("Запрашивать разрешение на правки файлов и веб-инструменты.", "Ask before file edits and web tool use.")
+        case .automatic: return tr("Разрешать правки в проекте и включённые веб-инструменты. Остальные запросы проверяете вы.", "Allow project edits and enabled web tools. You review other requests.")
+        case .full: return tr("Файлы за пределами проекта, интернет и команды без песочницы.", "Files outside the project, internet and unsandboxed commands.")
+        }
+    }
+}
+
 enum DeepSeekTransport {
     static let key = "deepSeekTransport"
     @discardableResult
@@ -402,7 +422,7 @@ enum Engine: String, CaseIterable {
     }
 
     func arguments(model: String, effort: String, mode: String, catalog: Bool, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false,
-                   pytestCommand: String? = nil, approval: CodexApproval = .automatic) -> [String] {
+                   pytestCommand: String? = nil, approval: CodexApproval = .automatic, access: DeepSeekAccess = .automatic) -> [String] {
         let selection = model.isEmpty ? [] : ["--model", model]
         let thinking = effort.isEmpty ? [] : ["--effort", effort]
         let folders = allFolders && !catalog && mode != "plan" ? ["--add-dir", "/"] : []
@@ -429,12 +449,16 @@ enum Engine: String, CaseIterable {
             args += sessionID.map { ["resume", $0, "-"] } ?? ["-"]
             return args
         case .claude, .router, .deepseek, .compatible:
-            let sandbox = #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false}"#
-            var allow = mode == "accept-edits" ? ["Edit(./**)"] : []
+            let ask = self == .deepseek && access == .ask
+            let full = self == .deepseek && access == .full && mode == "accept-edits" && !catalog
+            let sandbox = full ? #"{"enabled":false}"# : #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false}"#
+            var allow = mode == "accept-edits" && !ask ? ["Edit(./**)"] : []
+            if full { allow = ["Read","Write","Edit","MultiEdit","NotebookEdit","Glob","Grep","Bash"] }
             let test = self == .deepseek && mode != "plan" ? pytestCommand : nil
-            if let test { allow.append("Bash(\(test))") }
+            if let test, !ask { allow.append("Bash(\(test))") }
             let rules = (try? JSONEncoder().encode(allow)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
-            let commandSettings = #"{"sandbox":"# + sandbox + #","permissions":{"allow":"# + rules + "}}"
+            let askRules = ask ? #","ask":["Write","Edit","MultiEdit","NotebookEdit","Bash","WebSearch","WebFetch"]"# : ""
+            let commandSettings = #"{"sandbox":"# + sandbox + #","permissions":{"allow":"# + rules + askRules + "}}"
             let testInstruction = test.map { ["--append-system-prompt",
                 "To verify Python tests in this workspace, run exactly `\($0)` in Bash without pipes or extra arguments. Follow the user's request about when to run tests. Report the real result."] } ?? []
             // Isolate from user and project Claude settings. Only the explicit
@@ -447,14 +471,15 @@ enum Engine: String, CaseIterable {
             var arguments = ["-p", "--verbose", "--output-format", "stream-json",
                              "--setting-sources", "",
                              "--strict-mcp-config", "--mcp-config", mcpConfig,
-                             "--permission-mode", mode == "plan" ? "plan" : "acceptEdits",
+                             "--permission-mode", mode == "plan" ? "plan" : ask ? "default" : "acceptEdits",
                              "--settings", commandSettings]
-            arguments += folders
+            arguments += full ? ["--add-dir","/"] : self == .deepseek ? [] : folders
             arguments += selection
             arguments += thinking
             if let sessionID { arguments += ["--resume", sessionID] }
             arguments += testInstruction
-            arguments += [allowWeb ? "--allowedTools" : "--disallowedTools", "WebFetch,WebSearch"]
+            if full || (allowWeb && !ask) { arguments += ["--allowedTools", "WebFetch,WebSearch"] }
+            else if !allowWeb { arguments += ["--disallowedTools", "WebFetch,WebSearch"] }
             return arguments
         }
     }

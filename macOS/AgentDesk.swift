@@ -771,7 +771,8 @@ struct Panel: View {
             return
         }
         let commands = allowAll ? ["*"] : (useCommands ? (activeCommands ?? []) : [])
-        let allFolders = !scopedRetry && prompt != nil && selectedMode != "plan" && allFoldersEnabled
+        let access: DeepSeekAccess = scopedRetry ? .automatic : effectiveAccess
+        let allFolders = chosen != .deepseek && !scopedRetry && prompt != nil && selectedMode != "plan" && allFoldersEnabled
         let outsideSandbox = !scopedRetry && useCommands && selectedMode == "accept-edits" && outsideSandboxEnabled
         let preferred = (path.wrappedValue as NSString).expandingTildeInPath
         let workingFolder = folder
@@ -813,7 +814,7 @@ struct Panel: View {
                 let resumedID = ConversationHandoff.resumeID(existingSession, previousModel: previousModel,
                                                               model: selectedModel, share: shareContext)
                 let priorTurns = resumedID == nil && shareContext && chosen != .compatible ? recentTurns : []
-                guard (!allowAll || allowAllCommands), (!allFolders || allFoldersEnabled),
+                guard (scopedRetry || access == effectiveAccess), (!allowAll || allowAllCommands), (!allFolders || allFoldersEnabled),
                       (!outsideSandbox || outsideSandboxEnabled),
                       (!useCommands || allowAll || activeCommands == commands) else {
                     runner.status = tr("Доступ агента изменился. Запусти задачу с текущими настройками.", "Agent access has changed. Run the task with the current settings.")
@@ -880,7 +881,7 @@ struct Panel: View {
                                  key: account ? "" : (keys[chosen] ?? Engine.inherited[chosen.keyName] ?? ""),
                                  model: selectedModel, effort: selectedEffort, mode: selectedMode, timeout: limit,
                                  prompt: outgoing, commands: commands, allFolders: allFolders,
-                                 outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb, historyPrompt: prompt, approval: approval, team:team != nil,externalRoute:externalRoute, reviewTool: Self.confirmTool)
+                                 outsideSandbox: outsideSandbox, sessionID: resumedID, account: account, allowWeb: allowAgentWeb || access == .full, historyPrompt: prompt, approval: approval, team:team != nil,externalRoute:externalRoute, access: access, reviewTool: Self.confirmTool)
                 }
                 if manualCrew,let lead=leader,let original=prompt {
                     let workers=helperKeys.compactMap { key in roster.first{$0.key==key && $0.key != lead.key} }.compactMap { teamEndpoint($0) }
@@ -1029,7 +1030,8 @@ struct Panel: View {
     private var accessControls: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                if mode == "plan" {
+                if usesDeepSeekCLI { accessButton }
+                else if mode == "plan" {
                     Label(tr("В режиме «План» расширенный доступ не применяется.", "Extended access is disabled in Plan mode."), systemImage: "lock")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1862,7 +1864,7 @@ struct Panel: View {
                     .disabled(folder.isEmpty)
             }
             Text(mode == "plan" ? tr("Чтение · режим «План» без записи", "Read · Plan mode cannot write")
-                 : allFoldersEnabled ? tr("Чтение и запросы записи · дополнительные папки переданы CLI, доступ определяет движок",
+                 : usesDeepSeekCLI ? effectiveAccess.hint : allFoldersEnabled ? tr("Чтение и запросы записи · дополнительные папки переданы CLI, доступ определяет движок",
                                           "Read and write requests · extra folders passed to CLI; engine rules apply")
                  : tr("Чтение и запросы записи в проекте · доступ определяет движок",
                       "Read and write requests in project · engine rules apply"))
@@ -2249,6 +2251,65 @@ struct Panel: View {
         }.pickerStyle(.segmented).labelsHidden().disabled(editorDirty || runner.working).fixedSize()
     }
 
+    @AppStorage("deepSeekAccessByProject") private var accessData = Data()
+    @State private var showAccess = false
+    private var usesDeepSeekCLI: Bool { engine == .deepseek && deepSeekUsesClaude }
+    private var accessByProject: [String:String] {
+        (try? JSONDecoder().decode([String:String].self,from:accessData)) ?? [:]
+    }
+    private var projectAccess: DeepSeekAccess {
+        accessByProject[SavedSession.workspace(folder)].flatMap(DeepSeekAccess.init(rawValue:)) ?? .automatic
+    }
+    private var effectiveAccess: DeepSeekAccess {
+        guard usesDeepSeekCLI else { return .automatic }
+        return mode == "plan" && projectAccess == .full ? .automatic : projectAccess
+    }
+    private func selectAccess(_ value: DeepSeekAccess) {
+        let project = SavedSession.workspace(folder)
+        guard !folder.isEmpty, !runner.working else { return }
+        showAccess = false
+        if value == .full && projectAccess != .full {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = tr("Включить полный доступ DeepSeek?", "Enable full access for DeepSeek?")
+            alert.informativeText = project + "\n\n" + tr("В Build агент сможет менять и удалять доступные файлы на Mac, обращаться к сети и запускать команды вне песочницы без подтверждения. Выбор сохранится для этого проекта.", "In Build the agent can change and delete accessible Mac files, use the network and run unsandboxed commands without approval. This applies to future runs in this project.")
+            alert.addButton(withTitle:tr("Отмена","Cancel"))
+            alert.addButton(withTitle:tr("Включить","Enable"))
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        var saved = accessByProject
+        saved[project] = value.rawValue
+        if let data = try? JSONEncoder().encode(saved) { accessData = data; repeatLast = nil }
+    }
+
+    private var accessButton: some View {
+        Button { showAccess = true } label: {
+            Label(projectAccess == .full && mode == "plan" ? tr("Только чтение","Read only") : projectAccess.title,
+                  systemImage: effectiveAccess == .full ? "lock.open" : "checkmark.shield")
+                .foregroundStyle(effectiveAccess == .full ? Color.orange : Color.primary)
+        }
+        .disabled(runner.working || folder.isEmpty)
+        .popover(isPresented:$showAccess,arrowEdge:.bottom) {
+            VStack(alignment:.leading,spacing:10) {
+                Text(tr("Как подтверждать действия DeepSeek?", "How should DeepSeek actions be approved?")).font(.headline)
+                ForEach(DeepSeekAccess.allCases,id: \.self) { option in
+                    Button { selectAccess(option) } label: {
+                        HStack {
+                            VStack(alignment:.leading,spacing:3) {
+                                Text(option.title).fontWeight(.medium)
+                                Text(option.hint).font(.callout).opacity(0.78).fixedSize(horizontal:false,vertical:true)
+                            }
+                            Spacer()
+                            if projectAccess == option { Image(systemName:"checkmark") }
+                        }.padding(6).contentShape(Rectangle())
+                        .foregroundStyle(option == .full ? Color.orange : Color.primary)
+                    }.buttonStyle(.plain)
+                }
+                if mode == "plan" { Text(tr("В Plan полный доступ не действует.", "Full access is inactive in Plan.")).font(.caption) }
+            }.padding(16).frame(width:410)
+        }
+    }
+
     private static func confirmTool(_ detail: String) -> Bool {
         let alert = NSAlert()
         alert.messageText = tr("Разрешить действие Claude Code?", "Allow Claude Code action?")
@@ -2266,7 +2327,8 @@ struct Panel: View {
 
     private var composerActions: some View {
         HStack(spacing: 8) {
-            if engine == .codex || engine == .claude || engine == .router || (engine == .deepseek && deepSeekUsesClaude) {
+            if usesDeepSeekCLI { accessButton }
+            if engine == .codex || engine == .claude || engine == .router || (usesDeepSeekCLI && effectiveAccess != .full) {
                 Toggle(isOn:$allowAgentWeb) { Label(tr("Веб","Web"),systemImage:"globe") }
                     .toggleStyle(.button).disabled(runner.working)
                     .help(tr("Веб-поиск и чтение страниц, если поддерживает провайдер","Search and read web pages if supported by the provider"))
@@ -2599,7 +2661,7 @@ struct Panel: View {
                             }.help(folder).disabled(runner.working || editorDirty)
                             Spacer()
                             if engine == .compatible { Button(activeAPI?.title ?? (AppsGateway.valid(apiBase) ? "Gateway" : tr("Подключение", "Connection"))) { showConnectionSettings = true }.disabled(runner.working) } else { Label(mode == "plan" ? tr("Только чтение", "Read only") :
-                                allFoldersEnabled && engine != .deepseek ? tr("Все папки", "All folders") : tr("Правки в проекте", "Project edits"),
+                                (usesDeepSeekCLI ? effectiveAccess == .full : allFoldersEnabled && engine != .deepseek) ? tr("Все папки", "All folders") : tr("Правки в проекте", "Project edits"),
                                   systemImage: mode == "plan" ? "eye" : "pencil")
                                 .foregroundStyle(.secondary) }
                         }.font(.system(size: 12, weight: .regular)).buttonStyle(.borderless)

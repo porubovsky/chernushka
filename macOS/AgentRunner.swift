@@ -488,7 +488,7 @@ final class Runner: ObservableObject {
     }
 
     func start(engine: Engine, path: String, folder: String, key: String, model: String,
-               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil, approval: CodexApproval = .automatic, team:Bool=false, externalRoute:String="off", isolated:Bool=false, reviewTool: (@MainActor (String) -> Bool)? = nil) {
+               effort: String, mode: String, timeout: Int?, prompt: String?, commands: [String] = [], allFolders: Bool = false, outsideSandbox: Bool = false, sessionID: String? = nil, account: Bool = false, allowWeb: Bool = false, historyPrompt: String? = nil, approval: CodexApproval = .automatic, team:Bool=false, externalRoute:String="off", isolated:Bool=false, access: DeepSeekAccess = .automatic, reviewTool: (@MainActor (String) -> Bool)? = nil) {
         guard !working else { return }
         regionBlocked = false
         quotaBlocked = false
@@ -511,7 +511,7 @@ final class Runner: ObservableObject {
         task.environment = engine.environment(key: key, account: account, model: model)
         let pytest = engine == .deepseek && prompt != nil && mode != "plan" ? PytestRun.command(in: folder) : nil
         if mode == "plan" { task.environment?["CHERNUSHKA_MACAX"] = "0" }
-        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb, pytestCommand: pytest, approval: approval)
+        task.arguments = engine.arguments(model: model, effort: effort, mode: mode, catalog: prompt == nil, commands: commands, allFolders: allFolders, outsideSandbox: outsideSandbox, sessionID: sessionID, account: account, allowWeb: allowWeb, pytestCommand: pytest, approval: approval, access: isolated ? .automatic : access)
         if isolated {
             task.environment?["CHERNUSHKA_MACAX"]="0"
             if engine == .codex {

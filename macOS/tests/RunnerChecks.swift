@@ -527,6 +527,27 @@ struct RunnerChecks {
         precondition(PytestRun.parse("FAILED tests/test_case.py::test_example - AssertionError\n2 failed in 0.10s") == nil)
         precondition(PytestRun.repeatedFailure([failedTest, failedTest]) == failedTest)
         precondition(PytestRun.repeatedFailure([failedTest, passedTest, failedTest]) == nil)
+        func accessArgs(_ access: DeepSeekAccess, plan: Bool = false) -> [String] {
+            Engine.deepseek.arguments(model:"deepseek-flash",effort:"",mode:plan ? "plan":"accept-edits",
+                                      catalog:false,allFolders:true,allowWeb:true,pytestCommand:pytest,access:access)
+        }
+        func accessSettings(_ args: [String]) throws -> [String:Any] {
+            try JSONSerialization.jsonObject(with:Data(args[args.firstIndex(of:"--settings")!+1].utf8)) as! [String:Any]
+        }
+        let askArgs = accessArgs(.ask)
+        let askSettings = try accessSettings(askArgs)
+        let askRules = (askSettings["permissions"] as! [String:[String]])["ask"]!
+        precondition(askRules.contains("Edit") && askRules.contains("WebFetch") && !askArgs.contains("--allowedTools"))
+        precondition(!askArgs.contains("--add-dir") && !accessArgs(.automatic).contains("--add-dir"))
+        let fullArgs = accessArgs(.full)
+        let fullSettings = try accessSettings(fullArgs)
+        precondition(fullArgs.contains("--add-dir") && fullArgs.contains("--allowedTools"))
+        precondition((fullSettings["sandbox"] as! [String:Bool])["enabled"] == false)
+        let planArgs = accessArgs(.full,plan:true)
+        let planSettings = try accessSettings(planArgs)
+        precondition(!planArgs.contains("--add-dir") && (planSettings["sandbox"] as! [String:Bool])["enabled"] == true)
+        precondition((planSettings["permissions"] as! [String:[String]])["allow"] == [])
+        print("PASS DeepSeek approval modes and Plan isolation")
         let pytestArgs = Engine.deepseek.arguments(model: "deepseek-flash", effort: "", mode: "accept-edits", catalog: false,
                                                    pytestCommand: pytest)
         let settingsIndex = pytestArgs.firstIndex(of: "--settings")!
