@@ -534,6 +534,31 @@ struct RunnerChecks {
         func accessSettings(_ args: [String]) throws -> [String:Any] {
             try JSONSerialization.jsonObject(with:Data(args[args.firstIndex(of:"--settings")!+1].utf8)) as! [String:Any]
         }
+        for engine in [Engine.deepseek,.claude,.router,.codex] {
+            for mode in ["plan","accept-edits"] {
+                for enabled in [false,true] {
+                    let args=engine.arguments(model:"",effort:"",mode:mode,catalog:false,allowWeb:enabled)
+                    if engine == .codex {
+                        precondition(args.contains(enabled ? #"web_search="live""# : #"web_search="disabled""#))
+                    } else {
+                        precondition(args.contains(enabled ? "--allowedTools" : "--disallowedTools"))
+                    }
+                }
+            }
+        }
+        for raw in ["http://example.com","https://127.0.0.1","https://localhost","https://foo.local","https://user:pass@example.com"] {
+            precondition(PublicPage.url(raw)==nil)
+        }
+        precondition(PublicPage.url("https://example.com") != nil)
+        let pages=DeepSeekTools(folder:folder.path,writable:false){_,_ in false}
+        pages.filesEnabled=false
+        pages.reviewWeb={_ in false}
+        let webNames=try pages.gatewaySchema().compactMap{$0["name"] as? String}
+        precondition(webNames==["fetch_page"])
+        let deniedPage=try await pages.perform("fetch_page",["url":"https://example.com"])
+        precondition(deniedPage.contains("denied"))
+        do { _ = try await pages.perform("read_file",["path":"test.txt"]); fatalError() } catch is DeepSeekTools.Failure {}
+        print("PASS web policies in Plan and Build, API approval and file isolation")
         let askArgs = accessArgs(.ask)
         let askSettings = try accessSettings(askArgs)
         let askRules = (askSettings["permissions"] as! [String:[String]])["ask"]!

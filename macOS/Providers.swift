@@ -449,8 +449,8 @@ enum Engine: String, CaseIterable {
             args += sessionID.map { ["resume", $0, "-"] } ?? ["-"]
             return args
         case .claude, .router, .deepseek, .compatible:
-            let ask = self == .deepseek && access == .ask
-            let full = self == .deepseek && access == .full && mode == "accept-edits" && !catalog
+            let ask = access == .ask
+            let full = access == .full && mode == "accept-edits" && !catalog
             let sandbox = full ? #"{"enabled":false}"# : #"{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false}"#
             var allow = mode == "accept-edits" && !ask ? ["Edit(./**)"] : []
             if full { allow = ["Read","Write","Edit","MultiEdit","NotebookEdit","Glob","Grep","Bash"] }
@@ -473,7 +473,7 @@ enum Engine: String, CaseIterable {
                              "--strict-mcp-config", "--mcp-config", mcpConfig,
                              "--permission-mode", mode == "plan" ? "plan" : ask ? "default" : "acceptEdits",
                              "--settings", commandSettings]
-            arguments += full ? ["--add-dir","/"] : self == .deepseek ? [] : folders
+            if full { arguments += ["--add-dir","/"] }
             arguments += selection
             arguments += thinking
             if let sessionID { arguments += ["--resume", sessionID] }
