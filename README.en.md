@@ -6,13 +6,19 @@
 
 **Chernushka is a desktop app for working with AI agents on macOS and Windows.** Open a project folder, choose a model and describe the task. Use a command-line agent (CLI) with your existing account or connect a provider directly with an API key.
 
-**Chernushka 4.2.1** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.1/Chernushka-4.2.1-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.1/Chernushka-4.2.1-Windows-x64.zip) · [Release notes](https://github.com/porubovsky/chernushka/releases/tag/v4.2.1) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.1/SHA256SUMS.txt)
+**Chernushka 4.2.2** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-Windows-x64.zip) · [Release notes](https://github.com/porubovsky/chernushka/releases/tag/v4.2.2) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/SHA256SUMS.txt)
 
 ## Getting started
 
 1. **Install the app.** On macOS, open the DMG and drag Chernushka to Applications. On Windows 10 or 11, extract the ZIP and open `Chernushka.exe`.
 2. **Connect an agent.** Sign in to Codex, Claude Code or Antigravity, or add an API connection. Each connection has its own model list.
 3. **Choose a folder and mode.** Use **Plan** to review the project without editing it. Switch to **Build** to make changes with the permissions you grant.
+
+## Web and permissions
+
+To share a specific page, choose **Web** on Mac or **Web · URL** on Windows and paste a direct HTTPS link. Review the draft before sending it. Independent web search depends on the connection.
+
+For DeepSeek through Claude Code, open **Access**. You can review each edit, let the agent handle routine edits or enable full access for the project. In **Build**, full access allows unsandboxed commands, network access and changes outside the project folder. **Plan** stays read-only. Direct API connections offer different tools depending on the provider.
 
 ## Work solo or as a team
 

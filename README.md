@@ -6,13 +6,19 @@
 
 **Chernushka — графическая оболочка для ИИ-агентов на macOS и Windows.** Откройте папку проекта, выберите модель и опишите задачу. Можно работать через агента командной строки (CLI) со своим аккаунтом или подключить сервис напрямую по API-ключу.
 
-**Chernushka 4.2.1** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.1/Chernushka-4.2.1-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.1/Chernushka-4.2.1-Windows-x64.zip) · [Что нового](https://github.com/porubovsky/chernushka/releases/tag/v4.2.1) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.1/SHA256SUMS.txt)
+**Chernushka 4.2.2** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/Chernushka-4.2.2-Windows-x64.zip) · [Что нового](https://github.com/porubovsky/chernushka/releases/tag/v4.2.2) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.2/SHA256SUMS.txt)
 
 ## Как начать
 
 1. **Установите приложение.** На Mac откройте DMG и перетащите Chernushka в «Программы». На Windows 10 или 11 распакуйте ZIP и запустите `Chernushka.exe`.
 2. **Подключите агента.** Войдите в Codex, Claude Code или Antigravity либо добавьте подключение по API-ключу. У каждого подключения свой список моделей.
 3. **Выберите папку и режим.** В **Plan** агент изучит проект и предложит план без правок. В **Build** он сможет изменить файлы и выполнить разрешённые команды.
+
+## Веб и разрешения
+
+Чтобы показать модели конкретную страницу, нажмите **Веб** на Mac или **Веб · URL** на Windows и вставьте прямую HTTPS-ссылку. Проверьте текст в черновике перед отправкой. Самостоятельный поиск зависит от выбранного подключения.
+
+Для DeepSeek через Claude Code откройте **Доступ**. Можно запрашивать разрешение на каждую правку, доверить обычные правки агенту или включить полный доступ для проекта. В **Build** полный доступ разрешает команды без песочницы, работу с сетью и изменение файлов за пределами проекта. В **Plan** запись остаётся запрещённой. При прямом подключении к API набор инструментов зависит от провайдера.
 
 ## Одна модель или команда
 
