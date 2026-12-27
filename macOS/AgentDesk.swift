@@ -318,7 +318,7 @@ struct Panel: View {
                 guard let executable else { return nil }
                 return try? CodexConnection.conversation(executable: executable, id: id)
             }.value
-            guard !Task.isCancelled, selectedSessionID == id, engine == provider else { return }
+            guard !Task.isCancelled, selectedSessionID == id, engine == provider, SavedSession.workspace(folder) == workspace else { return }
             loadingConversation = false
             conversationLoad = nil
             if let conversation, !conversation.response.isEmpty || !conversation.thinking.isEmpty || !conversation.turns.isEmpty {
@@ -534,6 +534,7 @@ struct Panel: View {
     @State private var limitTime = false
     @State private var timeout = UserDefaults.standard.object(forKey: "agentTimeoutSeconds") as? Int
         ?? UserDefaults.standard.object(forKey: "runTimeout") as? Int ?? 180
+    @State private var showVoiceInput=false
     @State private var agentDraft = ""
     @State private var imageDraft = ""
     @State private var observedImageMode = false
@@ -1245,11 +1246,43 @@ struct Panel: View {
     }
 
     private var isChatLayout: Bool { !imageMode }
-    private var projectFolders: [String] {
-        let configured = UserDefaults.standard.dictionary(forKey: "engineProjectFolders")?.values.compactMap { $0 as? String } ?? []
-        let known = savedSessions.map(\.folder) + history.entries.map(\.folder) + configured + importedConversations.map(\.folder)
-        return Array(Set(([folder] + known).filter { !$0.isEmpty }.map(SavedSession.workspace))).sorted()
+    @AppStorage("chosenProjectsV1") private var chosenProjects = Data()
+    @State private var browsingImports = false
+    @State private var includeTests = false
+    @AppStorage("excludedProjectsV1") private var excludedProjects = Data()
+    private var manualFolders: [String] {
+        (try? JSONDecoder().decode([String].self, from: chosenProjects)) ?? []
     }
+    private var projectFolders:[String] {
+        let manual=manualFolders
+        var seen=Set((try? JSONDecoder().decode([String].self,from:excludedProjects)) ?? [])
+        seen.formUnion(manual)
+        let saved=(try? JSONDecoder().decode([SavedSession].self,from:recentAgentSessions)) ?? []
+        let known=history.entries.map(\.folder) + saved.map(\.folder) + importedConversations.map(\.folder)
+        return manual + known.filter { !$0.isEmpty && seen.insert($0).inserted && !SavedSession.testWorkspace($0) }
+    }
+    private func folderTitle(_ path:String)->String {
+        let url=URL(fileURLWithPath:path)
+        let name=url.lastPathComponent
+        return name.hasPrefix("new-chat") ? url.deletingLastPathComponent().lastPathComponent+" · "+name : name
+    }
+    private func registerProject(_ path:String, remove:Bool=false) {
+        let root=SavedSession.workspace(path)
+        var excluded=Set((try? JSONDecoder().decode([String].self,from:excludedProjects)) ?? [])
+        if remove { excluded.insert(root) } else { excluded.remove(root) }
+        excludedProjects=(try? JSONEncoder().encode(excluded)) ?? excludedProjects
+        let others=manualFolders.filter { $0 != root }
+        if let data=try? JSONEncoder().encode(remove ? others : [root]+others) { chosenProjects=data }
+    }
+    private var importedRows: [SavedSession] {
+        let hidden=Set(hiddenIDEConversations)
+        var seen=Set<String>()
+        return importedConversations.filter { item in
+            !hidden.contains(item.nativeKey) && !hidden.contains(item.projectKey) &&
+            (includeTests || !SavedSession.testWorkspace(item.folder)) && seen.insert(item.projectKey).inserted
+        }
+    }
+
 
     @AppStorage("hiddenIDEConversations") private var hiddenIDEConversationData = Data()
     private var hiddenIDEConversations: [String] {
@@ -1966,9 +1999,65 @@ struct Panel: View {
     @State private var paletteOpen = false
     @State private var queuedAction: WorkspaceAction?
     @State private var sidebarFilter = ""
+    private func projectChoices(_ paths:[String]) -> some View {
+        ForEach(paths,id: \.self) { path in
+            Button(folderTitle(path)) {
+                browsingImports=false
+                folder=path
+                performAction(.newChat)
+                sidebarFilter=""
+            }.help(path)
+        }
+    }
+
+    private func sessionButtons(_ rows:[SavedSession]) -> some View {
+        ForEach(rows, id: \.projectKey) { session in
+            HStack {
+            Button { openProjectSession(session) } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.title).lineLimit(1)
+                        .fontWeight(isOpenProjectSession(session) ? .semibold : .regular)
+
+                    let latest = newestProjectEntry(session)
+                    let label = latest?.engine ?? session.engine
+                    Text((latest?.model ?? "").isEmpty ? label : label + " · " + (latest?.model ?? ""))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.buttonStyle(.plain)
+            .disabled(editorDirty)
+            }.padding(8)
+            .background(accent.opacity(isOpenProjectSession(session) ? 0.13 : 0), in: RoundedRectangle(cornerRadius: 8))
+            .contextMenu {
+                Button(tr("Скрыть диалог", "Hide conversation")) { hideProjectSession(session) }
+            }
+        }
+    }
+
+    @ViewBuilder private var sessionGroups:some View {
+        let rows=filteredSessions
+        if browsingImports {
+            let groups=Dictionary(grouping:rows,by: \.folder)
+            let paths=groups.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            ForEach(paths,id: \.self) { path in
+                let chats=groups[path] ?? []
+                if !sidebarFilter.isEmpty { Text(folderTitle(path)).help(path); sessionButtons(chats) } else {
+                DisclosureGroup {
+                    sessionButtons(chats)
+                } label: {
+                    HStack {
+                        Text(folderTitle(path)).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(String(chats.count)).foregroundStyle(.secondary)
+                    }.help(path)
+                }
+                }
+            }
+        } else { sessionButtons(rows) }
+    }
+
     private var filteredSessions: [SavedSession] {
         let term = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        return projectSessionList.filter { term.isEmpty || $0.title.localizedCaseInsensitiveContains(term) || $0.engine.localizedCaseInsensitiveContains(term) }
+        return (browsingImports ? importedRows : projectSessionList).filter { term.isEmpty || $0.folder.localizedCaseInsensitiveContains(term) || $0.title.localizedCaseInsensitiveContains(term) || $0.engine.localizedCaseInsensitiveContains(term) }
     }
     @State private var changesOpen = false
     @State private var searching = false
@@ -2593,10 +2682,25 @@ struct Panel: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 Menu(tr("Проекты", "Projects")) {
                                     Button(tr("Открыть папку…", "Open folder…")) { chooseFolder() }
-                                    ForEach(projectFolders, id: \.self) { path in
-                                        Button(path) { folder = path; performAction(.newChat); sidebarFilter = "" }
+                                    let paths=projectFolders
+                                    let chats=paths.filter { $0.contains("/Codex/") && URL(fileURLWithPath:$0).lastPathComponent.hasPrefix("new-chat") }
+                                    projectChoices(paths.filter { !chats.contains($0) })
+                                    if !chats.isEmpty {
+                                        Menu("Codex (\(chats.count))") { projectChoices(chats.sorted(by: >)) }
                                     }
-                                }.disabled(editorDirty)
+                                    if !folder.isEmpty {
+                                        Divider()
+                                        let pinned=paths.contains(SavedSession.workspace(folder))
+                                        Button(pinned ? tr("Убрать из проектов","Remove from projects") : tr("Добавить текущую папку","Add current folder")) { registerProject(folder,remove:pinned) }
+                                    }
+                                }.disabled(editorDirty || runner.working)
+                                Picker("",selection:$browsingImports) {
+                                    Text(tr("В проекте","Project")).tag(false)
+                                    Text(tr("Импорт","Imported")).tag(true)
+                                }.pickerStyle(.segmented).labelsHidden()
+                                if browsingImports {
+                                    Toggle(tr("Показать тестовые чаты","Show test chats"),isOn:$includeTests)
+                                }
                                 if !folder.isEmpty {
                                     Text(URL(fileURLWithPath: folder).lastPathComponent)
                                         .font(.system(size: 16, weight: .semibold)).lineLimit(1).help(folder)
@@ -2608,7 +2712,7 @@ struct Panel: View {
                                 }.buttonStyle(.plain)
                                 Divider().padding(.vertical, 4)
                                 HStack {
-                                    Text(tr("Недавние", "Recent")).foregroundStyle(.secondary).font(.caption)
+                                    Text(browsingImports ? tr("Импортированные чаты","Imported chats") : tr("Недавние", "Recent")).foregroundStyle(.secondary).font(.caption)
                                     Spacer()
                                     Button { Task { await loadImportedConversations() } } label: { Image(systemName:"arrow.clockwise") }
                                         .buttonStyle(.plain).help(tr("Импортировать переписки", "Import conversations"))
@@ -2621,25 +2725,7 @@ struct Panel: View {
                                 if !hiddenIDEConversations.isEmpty {
                                     Button(tr("Вернуть скрытые", "Restore hidden")) { hiddenIDEConversationData = Data() }
                                 }
-                                ForEach(filteredSessions, id: \.projectKey) { session in
-                                    HStack {
-                                    Button { openProjectSession(session) } label: {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(session.title).lineLimit(1)
-                                                .fontWeight(isOpenProjectSession(session) ? .semibold : .regular)
-                                            let latest = newestProjectEntry(session)
-                                            let label = latest?.engine ?? session.engine
-                                            Text((latest?.model ?? "").isEmpty ? label : label + " · " + (latest?.model ?? ""))
-                                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                        }.frame(maxWidth: .infinity, alignment: .leading)
-                                    }.buttonStyle(.plain)
-                                    .disabled(editorDirty)
-                                    }.padding(8)
-                                    .background(accent.opacity(isOpenProjectSession(session) ? 0.13 : 0), in: RoundedRectangle(cornerRadius: 8))
-                                    .contextMenu {
-                                        Button(tr("Скрыть диалог", "Hide conversation")) { hideProjectSession(session) }
-                                    }
-                                }
+                                sessionGroups
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(5)
                         }
                     }
@@ -2846,6 +2932,15 @@ struct Panel: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     HStack {
+                        Button { showVoiceInput=true } label: { Image(systemName:"mic.fill") }
+                            .keyboardShortcut("d",modifiers:[.command,.shift])
+                            .help(tr("Голосовой ввод · ⇧⌘D","Voice input · ⇧⌘D"))
+                            .disabled(runner.working || editedPrompt != nil)
+                            .sheet(isPresented:$showVoiceInput) {
+                                VoiceInput { phrase in
+                                    request += (request.isEmpty ? "" : " ") + phrase
+                                }
+                            }
                         Button { editingTemplate = false; preview = PromptPreview(content: text) } label: {
                             Label(tr("Текст для отправки", "Text to send"), systemImage: "pencil")
                         }.disabled(runner.working)
@@ -2957,14 +3052,14 @@ struct Panel: View {
             .onChange(of: key.wrappedValue) { _ in queueKeySave() }
             .onChange(of: rememberAPIKeys) { if $0 { saveCurrentKey() } else { keySaveDebounce?.cancel() } }
             .onChange(of: folder) { value in
-                transferredTurns = []
-                importedTurns = []
                 if conversationWorkspace != SavedSession.workspace(value) {
+                    cancelConversationLoad()
+                    transferredTurns = []
+                    importedTurns = []
                     conversationID = nil
                     conversationTitle = nil
                     conversationWorkspace = nil
                 }
-                cancelConversationLoad()
                 UserDefaults.standard.set(value, forKey: "folder")
                 var folders = UserDefaults.standard.dictionary(forKey: "engineProjectFolders") ?? [:]
                 folders[engine.rawValue] = value
@@ -3207,8 +3302,10 @@ struct Panel: View {
         dialog.canChooseFiles = false
         dialog.canChooseDirectories = true
         dialog.allowsMultipleSelection = false
-        if dialog.runModal() == .OK, let url = dialog.url,
-           SavedSession.workspace(folder) != SavedSession.workspace(url.path) {
+        if dialog.runModal() == .OK, let url = dialog.url {
+            registerProject(url.path)
+            browsingImports=false
+            guard SavedSession.workspace(folder) != SavedSession.workspace(url.path) else {return}
             folder = url.path
             sidebarFilter = ""
             scope = ""

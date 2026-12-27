@@ -223,6 +223,13 @@ struct SavedSession: Codable, Equatable {
         }
     }
 
+    static func testWorkspace(_ path:String)->Bool {
+        if path.hasPrefix("/private/var/folders/") || path.hasPrefix("/var/folders/") || path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/") {
+            if path.split(separator:"/").contains(where:{ UUID(uuidString:String($0)) != nil }) { return true }
+        }
+        return path.range(of:#"/work/(?:deepseek|routing|pytest-[a-z-]+)-live[.][a-zA-Z0-9]{6}(?:/|$)"#,options:.regularExpression) != nil
+    }
+
     static func workspace(_ path: String) -> String {
         URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
     }

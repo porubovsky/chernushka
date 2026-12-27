@@ -444,6 +444,10 @@ struct RunnerChecks {
                                          title: "One conversation", conversationID: conversation)
         let independent = SavedSession(id: "unrelated", engine: Engine.codex.rawValue, folder: workspace, title: "Another chat")
         let segments = [latestSegment, firstSegment, independent]
+        precondition(SavedSession.testWorkspace("/private/var/folders/xx/T/00000000-0000-0000-0000-000000000001"))
+        precondition(SavedSession.testWorkspace("/demo/work/deepseek-live.t1C9qG/nested"))
+        precondition(SavedSession.testWorkspace("/demo/work/pytest-gemini-live.ZaIN84"))
+        precondition(!SavedSession.testWorkspace("/demo/work/test-project"))
         precondition(SavedSession.projectRows(segments, workspace: workspace, hidden: []) == [latestSegment, independent])
         precondition(SavedSession.projectRows(segments, workspace: workspace, hidden: [latestSegment.projectKey]) == [independent])
         let rows = segments.map { session in

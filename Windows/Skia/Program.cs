@@ -199,7 +199,7 @@ sealed partial class WorkspaceWindow : Window
         gatewayRetry=settings.GatewayRetry;
         InstallWorkspaceStyles();
 
-        Title = "Chernushka 4.2.3";
+        Title = "Chernushka 4.2.4";
         Width = 1160;
         Height = 800;
         MinWidth = 800;
@@ -303,6 +303,7 @@ sealed partial class WorkspaceWindow : Window
                 Action("Git", ShowChanges), Action(T("Шаблон…", "Template…"), () => EditPrompt(true))
             ]);
             toolbar.Children.Add(Action(T("Веб · URL","Web · URL"),AttachPage));
+            toolbar.Children.Add(Action(T("Диктовка · Win+H","Dictate · Win+H"),Dictate));
             modelBar.IsVisible = !image;
             RefreshCliNotice();
             if (image) toolbar.Children.Add(Action(Engine.Gemini ? "Google" : "OpenAI", () => ToggleSidebar("settings")));
@@ -521,7 +522,7 @@ sealed partial class WorkspaceWindow : Window
                 {
                     other.settings = other.settings with
                     {
-                        AccessLevels=settings.AccessLevels, Transcript = settings.Transcript, Sessions = settings.Sessions,
+                        ExcludedProjects=settings.ExcludedProjects, ChosenProjects=settings.ChosenProjects, AccessLevels=settings.AccessLevels, Transcript = settings.Transcript, Sessions = settings.Sessions,
                         RunLog = settings.RunLog, HiddenSessions = settings.HiddenSessions
                     };
                     other.RefreshCliNotice();
@@ -569,11 +570,21 @@ sealed partial class WorkspaceWindow : Window
         var items = sidebarItems = new StackPanel { Spacing = 8 };
         if (sidebarPage == "projects")
         {
-            var folders = ConversationSessions().Select(item => item.Folder).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            var recent = new ComboBox { ItemsSource = folders, PlaceholderText = T("Недавние проекты", "Recent projects") };
-            recent.SelectionChanged += (_, _) => { if (recent.SelectedItem is string path) SetFolder(path); };
+            var excluded=(settings.ExcludedProjects??[]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var known=ConversationSessions().Select(x=>x.Folder).Concat((settings.Transcript??[]).Select(x=>x.Folder));
+            var folders=(settings.ChosenProjects??[]).Concat(known.Where(x=>!string.IsNullOrWhiteSpace(x) && !excluded.Contains(x) && !TestWorkspace(x)))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var recent = new ComboBox { ItemsSource = folders, PlaceholderText = T("Мои проекты", "My projects") };
+            recent.SelectionChanged += (_, _) => { if (running==null && recent.SelectedItem is string path) { browsingImports=false; SetFolder(path); RefreshSidebar(); } };
             items.Children.AddRange([Heading(T("Проекты", "Projects")), project,
                 Action(T("Открыть папку…", "Open folder…"), ChooseFolder), recent]);
+            recent.IsVisible=folders.Length>0;
+            if(settings.Folder.Length>0) {
+                bool pinned=folders.Contains(settings.Folder,StringComparer.OrdinalIgnoreCase);
+                items.Children.Add(Action(pinned ? T("Убрать из проектов","Remove from projects") : T("Добавить в проекты","Add to projects"),()=>{
+                    RegisterProject(settings.Folder,pinned); Save(); RefreshSidebar();
+                }));
+            }
             if (!image)
             {
                 RefreshProjects();
@@ -835,7 +846,16 @@ sealed partial class WorkspaceWindow : Window
     private async Task ChooseFolder()
     {
         var selected = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions());
-        if (selected.FirstOrDefault()?.TryGetLocalPath() is { } path) SetFolder(path);
+        if (selected.FirstOrDefault()?.TryGetLocalPath() is { } path) {
+            RegisterProject(path,false); browsingImports=false; SetFolder(path); RefreshSidebar();
+        }
+    }
+
+    private void RegisterProject(string path,bool remove) {
+        var others=(settings.ChosenProjects??[]).Where(x=>!x.Equals(path,StringComparison.OrdinalIgnoreCase));
+        var excluded=(settings.ExcludedProjects??[]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if(remove)excluded.Add(path);else excluded.Remove(path);
+        settings=settings with {ExcludedProjects=excluded.ToArray(),ChosenProjects=(remove?others:others.Prepend(path)).ToArray()};
     }
 
     private void SetFolder(string path)

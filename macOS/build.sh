@@ -25,7 +25,7 @@ esac
 target="$architecture-apple-macos13.0"
 swift_flags=(-swift-version 5)
 swiftc "${swift_flags[@]}" -enable-bare-slash-regex -target "$target" -parse-as-library \
-  "$here/DeepSeekTools.swift" "$here/WorkspaceTools.swift" "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/ChatStream.swift" "$here/AgentResponseView.swift" \
+  "$here/DeepSeekTools.swift" "$here/WorkspaceTools.swift" "$here/VoiceInput.swift" "$here/AgentDesk.swift" "$here/AgentRunner.swift" "$here/ChatStream.swift" "$here/AgentResponseView.swift" \
   "$here/Providers.swift" "$here/CodexConnection.swift" "$here/RolloutHistory.swift" "$here/TeamBridge.swift" "$here/TeamRoles.swift" "$here/CodexHistoryView.swift" \
   "$here/HistoryStore.swift" "$here/RunHistoryView.swift" \
   "$here/ConnectionStatus.swift" "$here/Connections.swift" "$here/Keychain.swift" "$here/ImageGeneration.swift" "$here/ReleaseUpdater.swift" \

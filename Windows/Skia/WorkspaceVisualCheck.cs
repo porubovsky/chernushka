@@ -299,6 +299,8 @@ sealed partial class WorkspaceWindow
         SavedSession[] segments = [latestSegment, firstSegment, independent];
         var segmentTurns = segments.Reverse().Select(item =>
             new LocalTurn(item.Folder, item.Engine, "", item.Id, item.Title, "Reply", ""));
+        if(!TestWorkspace(@"C:\work\deepseek-live.t1C9qG\nested") || !TestWorkspace("/work/pytest-output-live.SKM1SA") ||
+            TestWorkspace("/work/test-project")) throw new Exception("Test folder classification");
         if (!SavedSession.ProjectRows(segments, directory, []).SequenceEqual([latestSegment, independent]) ||
             !SavedSession.ProjectRows(segments, directory, [latestSegment.ProjectKey]).SequenceEqual([independent]) ||
             !SavedSession.ConversationTurns(segmentTurns, latestSegment, segments).Select(turn => turn.Session)

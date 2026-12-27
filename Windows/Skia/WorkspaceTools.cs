@@ -15,25 +15,60 @@ sealed partial class WorkspaceWindow
     private readonly TextBox projectFilter = new() { PlaceholderText = T("Найти диалог", "Find a conversation") };
     private readonly StackPanel projectRows = new() { Spacing = 4 };
 
+    private bool browsingImports, includeTests;
+    private readonly HashSet<string> expandedImports=new(StringComparer.OrdinalIgnoreCase);
+    internal static bool TestWorkspace(string path)=>
+        (path.Replace('\\','/').Contains("/Temp/",StringComparison.OrdinalIgnoreCase) && path.Split('/','\\').Any(x=>Guid.TryParse(x,out _))) ||
+        System.Text.RegularExpressions.Regex.IsMatch(
+        path.Replace('\\','/'),@"/work/(?:deepseek|routing|pytest-[a-z-]+)-live[.][a-zA-Z0-9]{6}(?:/|$)",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
     private void RefreshProjects()
     {
         projectRows.Children.Clear();
         projectRows.Children.Add(Action(T("Обновить переписки","Refresh conversations"),SyncSessions));
         var query = projectFilter.Text?.Trim() ?? "";
-        foreach (var item in SavedSession.ProjectRows(ConversationSessions(), settings.Folder, settings.HiddenSessions ?? []))
-        {
-            if (!item.Title.Contains(query, StringComparison.OrdinalIgnoreCase) &&
-                !item.Engine.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
-            var button = Action(item.Title, () => OpenSession(item));
+        projectRows.Children.Add(Row(
+            Action(T("В проекте","Project"),()=>{browsingImports=false;RefreshProjects();},!browsingImports),
+            Action(T("Импорт","Imported"),()=>{browsingImports=true;RefreshProjects();},browsingImports)));
+        if(browsingImports) projectRows.Children.Add(Action(includeTests?T("Скрыть тестовые","Hide test chats"):T("Показать тестовые","Show test chats"),()=>{includeTests=!includeTests;RefreshProjects();}));
+        var hidden=settings.HiddenSessions??[];
+        var rows=browsingImports ? importedSessions.Where(x=>includeTests || !TestWorkspace(x.Folder))
+            .GroupBy(x=>x.Folder,StringComparer.OrdinalIgnoreCase).SelectMany(g=>SavedSession.ProjectRows(g,g.Key,hidden))
+            : SavedSession.ProjectRows(ConversationSessions(), settings.Folder, hidden);
+        var matches=rows.Where(x=>x.Title.Contains(query,StringComparison.OrdinalIgnoreCase) ||
+            x.Engine.Contains(query,StringComparison.OrdinalIgnoreCase) || x.Folder.Contains(query,StringComparison.OrdinalIgnoreCase));
+        foreach(var group in matches.GroupBy(x=>x.Folder,StringComparer.OrdinalIgnoreCase)) {
+            if(browsingImports) {
+                var path=group.Key;
+                var title=Path.GetFileName(path);
+                if(title.StartsWith("new-chat"))title=Path.GetFileName(Path.GetDirectoryName(path))+" · "+title;
+                bool expanded=query.Length>0 || expandedImports.Contains(path);
+                var header=Action((expanded?"▾ ":"▸ ")+title+" ("+group.Count()+")",()=>{
+                    if(!expandedImports.Add(path))expandedImports.Remove(path);
+                    RefreshProjects();
+                });
+                ToolTip.SetTip(header,path);
+                projectRows.Children.Add(header);
+                if(!expanded)continue;
+            }
+            foreach (var item in group) {
+            var button = Action(item.Title, async () => {
+                if(running!=null)return;
+                if(!settings.Folder.Equals(item.Folder,StringComparison.OrdinalIgnoreCase)) {
+                    SetFolder(item.Folder); RefreshSidebar();
+                }
+                await OpenSession(item);
+            });
             button.HorizontalAlignment = HorizontalAlignment.Stretch;
             button.HorizontalContentAlignment = HorizontalAlignment.Left;
             button.Content = new StackPanel { Children = {
                 new TextBlock { Text = item.Title, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 198 },
-                new TextBlock { Text = item.Engine, Foreground = hintText, FontSize = 11 }
+                new TextBlock { Text = item.Engine, MaxWidth=198, TextTrimming=TextTrimming.CharacterEllipsis, Foreground = hintText, FontSize = 11 }
             }};
             button.Classes.Set("accent", item.ConversationId == chatId);
-            ToolTip.SetTip(button, item.Title);
+            ToolTip.SetTip(button, item.Title+"\n"+item.Folder);
             projectRows.Children.Add(button);
+            }
         }
     }
 
