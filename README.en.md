@@ -6,13 +6,23 @@
 
 **Chernushka is a desktop app for working with AI agents on macOS and Windows.** Open a project folder, choose a model and describe the task. Use a command-line agent (CLI) with your existing account or connect a provider directly with an API key.
 
-**Chernushka 4.2.3** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-Windows-x64.zip) · [Release notes](https://github.com/porubovsky/chernushka/releases/tag/v4.2.3) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/SHA256SUMS.txt)
+**Chernushka 4.2.4** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.4/Chernushka-4.2.4-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.4/Chernushka-4.2.4-Windows-x64.zip) · [Release notes](https://github.com/porubovsky/chernushka/releases/tag/v4.2.4) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.4/SHA256SUMS.txt)
 
 ## Getting started
 
 1. **Install the app.** On macOS, open the DMG and drag Chernushka to Applications. On Windows 10 or 11, extract the ZIP and open `Chernushka.exe`.
 2. **Connect an agent.** Sign in to Codex, Claude Code or Antigravity, or add an API connection. Each connection has its own model list.
 3. **Choose a folder and mode.** Use **Plan** to review the project without editing it. Switch to **Build** to make changes with the permissions you grant.
+
+## Dictation
+
+On Mac, click the microphone or press **⇧⌘D**. Choose English or Russian, record up to 55 seconds at a time and review the transcript. You can record more phrases before inserting the text into your draft. Apple Speech defaults to on-device recognition where available. To use [whisper.cpp](https://github.com/ggml-org/whisper.cpp), install `whisper-cli` separately and select a multilingual `.bin` model.
+
+On Windows, click **Dictate · Win+H** to start Windows voice typing in the prompt field. Review the text before sending.
+
+## Projects and imported chats
+
+Folders from your history appear automatically. Expand a folder under **Imported** to see its chats. Removing a project from the list keeps its files and conversations intact.
 
 ## Web and permissions
 

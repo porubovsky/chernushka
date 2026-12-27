@@ -6,13 +6,23 @@
 
 **Chernushka — графическая оболочка для ИИ-агентов на macOS и Windows.** Откройте папку проекта, выберите модель и опишите задачу. Можно работать через агента командной строки (CLI) со своим аккаунтом или подключить сервис напрямую по API-ключу.
 
-**Chernushka 4.2.3** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/Chernushka-4.2.3-Windows-x64.zip) · [Что нового](https://github.com/porubovsky/chernushka/releases/tag/v4.2.3) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.3/SHA256SUMS.txt)
+**Chernushka 4.2.4** · [macOS 13+ · Intel / Apple Silicon](https://github.com/porubovsky/chernushka/releases/download/v4.2.4/Chernushka-4.2.4-macOS-universal.dmg) · [Windows x64](https://github.com/porubovsky/chernushka/releases/download/v4.2.4/Chernushka-4.2.4-Windows-x64.zip) · [Что нового](https://github.com/porubovsky/chernushka/releases/tag/v4.2.4) · [SHA-256](https://github.com/porubovsky/chernushka/releases/download/v4.2.4/SHA256SUMS.txt)
 
 ## Как начать
 
 1. **Установите приложение.** На Mac откройте DMG и перетащите Chernushka в «Программы». На Windows 10 или 11 распакуйте ZIP и запустите `Chernushka.exe`.
 2. **Подключите агента.** Войдите в Codex, Claude Code или Antigravity либо добавьте подключение по API-ключу. У каждого подключения свой список моделей.
 3. **Выберите папку и режим.** В **Plan** агент изучит проект и предложит план без правок. В **Build** он сможет изменить файлы и выполнить разрешённые команды.
+
+## Диктовка
+
+На Mac нажмите микрофон или **⇧⌘D**. Выберите русский или английский язык, запишите фразу до 55 секунд и проверьте текст. Можно добавить ещё одну фразу перед вставкой в запрос. Apple Speech по умолчанию работает локально, если язык доступен на устройстве. Для [whisper.cpp](https://github.com/ggml-org/whisper.cpp) отдельно установите `whisper-cli` и выберите многоязычную модель `.bin`.
+
+На Windows нажмите **Диктовка · Win+H**. Системный голосовой ввод заполнит поле запроса. Перед отправкой проверьте текст.
+
+## Проекты и импорт
+
+Папки из истории появляются в проектах автоматически. Во вкладке **Импорт** раскройте папку, чтобы увидеть её чаты. Если убрать папку из проектов, файлы и переписки сохранятся.
 
 ## Веб и разрешения
 
