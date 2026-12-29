@@ -1,0 +1,16 @@
+[
+ {"id":"openai","name":"OpenAI","protocol":"openai","baseURL":"https://api.openai.com/v1"},
+ {"id":"anthropic","name":"Anthropic","protocol":"anthropic","baseURL":"https://api.anthropic.com/v1"},
+ {"id":"google","name":"Google AI Studio","protocol":"openai","baseURL":"https://generativelanguage.googleapis.com/v1beta/openai"},
+ {"id":"deepseek","name":"DeepSeek API","protocol":"anthropic","baseURL":"https://api.deepseek.com/anthropic/v1"},
+ {"id":"openrouter","name":"OpenRouter","protocol":"anthropic","baseURL":"https://openrouter.ai/api"},
+ {"id":"xai","name":"xAI","protocol":"openai","baseURL":"https://api.x.ai/v1"},
+ {"id":"groq","name":"Groq","protocol":"openai","baseURL":"https://api.groq.com/openai/v1"},
+ {"id":"mistral","name":"Mistral","protocol":"openai","baseURL":"https://api.mistral.ai/v1"},
+ {"id":"together","name":"Together","protocol":"openai","baseURL":"https://api.together.xyz/v1"},
+ {"id":"fireworks","name":"Fireworks","protocol":"openai","baseURL":"https://api.fireworks.ai/inference/v1"},
+ {"id":"ollama","name":"Ollama","protocol":"openai","baseURL":"http://127.0.0.1:11434/v1"},
+ {"id":"lmstudio","name":"LM Studio","protocol":"openai","baseURL":"http://127.0.0.1:1234/v1"},
+ {"id":"gateway","name":"Apps Script Gateway","protocol":"gateway","baseURL":""},
+ {"id":"custom","name":"Свой endpoint","protocol":"openai","baseURL":""}
+]

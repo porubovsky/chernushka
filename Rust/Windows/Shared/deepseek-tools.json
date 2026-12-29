@@ -1,0 +1,111 @@
+[
+  {
+    "name": "list_files",
+    "description": "List non-hidden entries in one project directory. Use . for root.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Start at 0. For the next page use the exact next_offset returned."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read_file",
+    "description": "Read a page of a UTF-8 project file before editing. Offset is in UTF-8 bytes.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Start at 0. For the next page use the exact next_offset returned."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "edit_file",
+    "description": "Replace exactly one literal match in a previously read file. For a new file only, use empty old_text. Requires user confirmation.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "old_text": {
+          "type": "string"
+        },
+        "new_text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "old_text",
+        "new_text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "git_status",
+    "description": "Show short Git status restricted to the project. Requires confirmation.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "run_tests",
+    "description": "Run python -m pytest -q in project root with user confirmation.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "run_command",
+    "description": "Run one local program in the project after explicit user approval. Give a bare executable name and separate literal arguments. No shell expansion. Avoid GUI applications.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "program": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "program",
+        "arguments"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

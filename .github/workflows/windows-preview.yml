@@ -1,8 +1,9 @@
-name: Chernushka builds
+name: Chernushka 4.x builds
 on:
   push:
     branches: [main, preview/windows-avalonia, preview/windows-parity]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v4.[0-9]+.[0-9]+']
+    paths: ["Windows/**", "macOS/**", "Shared/**", "Gateway/**", "scripts/**", "tests/**"]
   workflow_dispatch:
 
 concurrency:

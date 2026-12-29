@@ -1,0 +1,548 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-LocalBridge'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'"><style>*{box-sizing:border-box}body{overflow:hidden;margin:0;--paper:#fcfaf6;--rail:#f2efe9;--ink:#302d29;--muted:#7c756b;--stroke:#dedad2;--hi:#b95230;--pill:#ede3d9;--green:#417a54;--red:#ba5444;--card:#fffefa;background:var(--paper);color:var(--ink);font:15px -apple-system,BlinkMacSystemFont,Arial;height:100vh}
+svg{width:18px;height:18px;flex-shrink:0;vertical-align:middle}aside{width:253px;flex:none;background:var(--rail);border-right:1px solid var(--stroke);padding:0 14px;display:flex;flex-direction:column}header,nav,.r,footer,.row{display:flex;align-items:center;gap:11px}header,nav{height:56px;flex-shrink:0}header{padding:0 7px;gap:8px}i{height:12px;width:12px;border-radius:20px;background:#ff6159}i+i{background:#ffbf40}i+i+i{background:#2acb49}u{flex:1;text-decoration:none}small,.dim,footer{color:var(--muted)}small,footer{font-size:13px}nav{padding:0 24px;border-bottom:1px solid var(--stroke);gap:14px}nav .row{padding:8px 11px}main{flex:1;min-width:0;display:flex;flex-direction:column}.row{padding:10px 12px;border-radius:9px;gap:10px}.on{background:var(--pill);color:var(--hi);font-weight:550}.logo{font-size:19px;font-weight:650;letter-spacing:-.6px;margin-bottom:19px}.cat{width:29px;height:29px}.label{margin:28px 12px 9px;color:var(--muted);font-size:13px;font-weight:550}.thread{padding-left:34px;font-size:14px}.thread small{font-size:12px}.bottom{margin-bottom:16px}.line{height:1px;background:var(--stroke);margin:10px}
+section{width:calc(100% - 88px);max-width:780px;margin:0 auto;flex:1;display:flex;flex-direction:column;padding-top:40px}h1{font-size:26px;letter-spacing:-.7px;margin:0 0 28px}.a h1{font:36px Georgia}.q{align-self:flex-end;background:var(--rail);padding:15px 20px;line-height:1.55;border-radius:18px 18px 4px 18px;font-size:16px;margin-bottom:29px}.agent{font-weight:600;gap:9px}.agent small{font-weight:400}.agent .cat{color:var(--hi);width:25px;height:25px}p{line-height:1.6;font-size:16px;margin:14px 0}.a p{font:19px/1.53 Georgia}.log{color:var(--muted);font-size:14px;margin:9px 0 16px}.box,.entry{border:1px solid var(--stroke);border-radius:13px;background:var(--card);overflow:hidden}.box .row{padding:12px 16px;border-radius:0;font-size:14px}.box .row+.row{border-top:1px solid var(--stroke)}.box .row:first-child{background:var(--rail)}code,.plus,.minus{font:13px Menlo}.plus,.pass{color:var(--green)}.minus{color:var(--red)}.pass{margin:18px 0;font-size:14px}.entry{padding:17px 18px;box-shadow:0 3px 12px #29231909;border-radius:19px;border-color:color-mix(in srgb,var(--stroke),var(--muted) 24%)}.placeholder{font-size:16px;height:51px;color:var(--muted)}.entry .r{gap:16px;font-size:14px}.send{background:var(--hi);color:var(--paper);padding:8px;border-radius:50%}footer{height:52px;padding:0 7px 5px}
+body.dark{--paper:#252321;--rail:#2e2b28;--ink:#f2e9dc;--muted:#b9afa2;--stroke:#48433c;--hi:#f0a27e;--pill:#48382f;--green:#a4cba3;--red:#eea59a;--card:#302d2a;color-scheme:dark}
+body.mono{--paper:#191c22;--rail:#22262e;--card:#252a32;--hi:#97bafb;--muted:#a6afbf;--pill:#303e56;--stroke:#3a424e;--ink:#eff2f7}
+#root{display:flex;height:100%}svg{stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.cat{stroke:none;fill:currentColor}
+button,input,textarea,select{font:inherit;color:inherit;outline:none;border:none;background:none;min-width:0}
+button,summary{cursor:pointer;user-select:none;-webkit-user-select:none}button{padding:5px 7px;border-radius:8px;display:inline-flex;align-items:center;gap:7px;justify-content:center;text-align:left}button:hover,summary:hover{background:var(--pill);color:var(--hi)}button:active{opacity:.68}
+button:focus-visible,summary:focus-visible,input:focus,select:focus{box-shadow:0 0 0 2px var(--hi)}
+aside button,.stack button{width:100%;justify-content:start;padding:10px 11px}.row{width:100%;justify-content:start}
+header .logo{margin:0;padding:0;white-space:nowrap}header button{width:auto}aside{padding-bottom:10px}.label{margin-top:22px}
+aside .scroll{flex:1}.scroll,#flow,.answer,pre{overflow:auto}.scroll,main,#flow,aside{min-height:0}#flow{flex:1;scroll-padding-top:45px}#flow section{padding:30px 0 20px}
+aside summary button{width:26px;height:26px;padding:4px;color:var(--muted)}aside summary button:hover{color:var(--ink)}
+summary{list-style:none;padding:9px;border-radius:8px}summary::-webkit-details-marker{display:none}summary>svg:last-child{transform:rotate(-90deg);height:13px}details[open]>summary>svg:last-child{transform:rotate(0)}details details{margin-left:11px}
+.thread{padding:8px 10px 8px 33px;font-size:14px}.cut,nav b{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0;display:block}nav button{flex-shrink:0}nav{gap:9px;padding:0 18px;font-size:14px}nav button:first-child{max-width:28%}
+#base{margin:0 auto;width:calc(100% - 88px);max-width:780px}.entry textarea{width:100%;resize:none;min-height:50px;max-height:160px;padding:0 3px;font-size:16px;line-height:1.42}.entry:focus-within{border-color:var(--muted)}
+.entry .r,footer{gap:5px}.hi{color:var(--hi)}.send,.primary{background:var(--hi);color:var(--paper)}.send:hover,.primary:hover{color:var(--paper);background:var(--hi);opacity:.85}
+#empty{margin:auto;min-height:240px;padding:0;align-items:center;justify-content:center;height:90%;gap:21px;text-align:center}#empty .cat{width:52px;height:52px;color:var(--hi)}
+h1,h2{font-weight:400;overflow-wrap:anywhere}h2{font:26px Georgia;margin:0}h3{font-size:15px;margin:17px 0 10px}
+.q{max-width:92%;white-space:pre-wrap;overflow-wrap:anywhere}.answer{font:18px/1.53 Georgia;overflow-wrap:anywhere}.answer h1,.answer h2,.answer h3{font:600 19px -apple-system}.answer p{font-size:18px}
+pre,.pre{white-space:pre-wrap;word-break:break-word;background:var(--rail);padding:14px;border-radius:10px;font:13px/1.55 Menlo;max-width:100%}
+code{background:var(--rail);border-radius:4px;padding:1px 3px}table{border-collapse:collapse;font:14px -apple-system}td,th{padding:7px;border:1px solid var(--stroke)}
+footer{height:49px;white-space:nowrap;overflow-x:auto}footer button{flex-shrink:0}.bar{display:flex;align-items:center;gap:8px}.wrap{flex-wrap:wrap}
+dialog{background:var(--card);color:var(--ink);border:1px solid var(--stroke);border-radius:19px;padding:18px;width:min(470px,94vw);max-height:85vh;box-shadow:0 10px 40px #1e170e20;font-size:14px;overflow:auto}
+dialog::backdrop{background:#21160515}dialog.drawer{margin:0;position:fixed;top:58px;right:13px;left:auto;max-height:calc(100vh - 78px);width:395px;padding:21px;animation:slide .16s ease-out} @keyframes slide{from{transform:translateX(15px);opacity:.6}}
+dialog.wide{width:min(820px,91vw)}dialog .heading{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+dialog input:not([type=checkbox]),dialog select,dialog textarea,#find input{display:block;width:100%;padding:9px 10px;background:var(--paper);border:1px solid var(--stroke);border-radius:9px;margin:6px 0 12px}
+dialog textarea{min-height:110px;resize:vertical;line-height:1.45}dialog label{font-size:13px;color:var(--muted)}dialog label input{color:var(--ink)}dialog .bar button{flex:1}
+dialog hr{height:1px;border:none;background:var(--stroke);margin:15px 0}dialog .heading button{margin-left:auto}dialog button{padding:9px 10px}
+dialog.access{width:min(600px,94vw);position:fixed;top:auto;bottom:48px;margin:0 auto;left:0;right:0;padding:7px 6px;border-radius:16px}
+.access .top{padding:8px 10px;color:var(--muted);font-size:13px;display:flex;align-items:center}
+.access button{width:100%;display:flex;justify-content:space-between;font-size:15px;border-radius:11px;padding:9px 10px}.access button span{display:grid;gap:4px}.access small{font-size:13px;line-height:1.35}.access .danger,.access .danger small{color:#d55617}.dark .access .danger,.dark .access .danger small{color:#ff9456}.access button:hover{background:var(--rail);color:inherit}.access .danger:hover{color:#e26120}.access details{padding:0 9px}.access .top button{width:auto;padding:0;font:inherit;text-decoration:underline}
+#find{width:calc(100% - 44px);margin:8px auto;background:var(--card);padding:4px 10px;border:1px solid var(--stroke);border-radius:11px}#find input{border:0;background:transparent;margin:0;box-shadow:none}#find span{flex-shrink:0}
+mark{background:#f8d896;color:#41230d;border-radius:3px}mark.current{color:white;background:#b95230}
+#notice{position:fixed;top:62px;left:50%;transform:translateX(-50%);z-index:100;background:var(--ink);color:var(--paper);border-radius:11px;padding:12px 18px;max-width:78%;overflow-wrap:anywhere;white-space:pre-wrap;max-height:45%;overflow:auto}
+[hidden],.busy #send,.busy #mic:not(.listen),body:not(.busy) #cancel{display:none!important}.listen{color:var(--red);background:var(--pill)}
+#progress{max-height:165px;overflow:auto}#live{white-space:pre-wrap;overflow-wrap:anywhere;font:18px/1.55 Georgia}.bottom{margin-bottom:20px}.monoText{font:13px/1.5 Menlo;min-height:43vh!important}
+.photo{max-height:560px;max-width:100%;border-radius:12px}.error{color:var(--red);white-space:pre-wrap;overflow-wrap:anywhere}
+body.fold aside{display:none}body:not(.fold) #expand{display:none}button:disabled{opacity:.45}#model{max-width:40%}dialog#approval{max-height:90vh}#approval pre{max-height:55vh;overflow:auto}
+/* Keep control metrics independent of the window. Only content columns flex. */
+html{-webkit-text-size-adjust:none}
+body{font-size:15px;line-height:20px}
+#base,section{width:calc(100% - 44px)}
+button,summary,header,nav,footer,.label,.agent,.heading h2,dialog h3,#count{
+ white-space:nowrap;overflow-wrap:normal;word-break:normal;flex-shrink:0
+}
+button{line-height:20px;max-width:100%;min-height:30px}
+button svg,nav svg,footer svg{flex:none}
+button svg:not(.cat){width:18px;height:18px}
+button.on{font-weight:550}
+header,nav{height:56px;min-height:56px}
+nav button,header button{height:32px;min-width:32px}
+nav [data-a=folder]{max-width:165px;flex:0 1 auto;min-width:70px}
+nav b{flex:0 1 auto;min-width:44px}
+nav [data-a=solo]{width:90px}
+nav [data-x=team]{width:116px}
+nav button[data-a=find],nav button[aria-label]{width:32px;padding:0}
+header .logo{line-height:26px}
+aside{width:253px;min-width:253px;overflow:hidden}
+aside>button,.thread,aside summary,.stack button{height:40px}
+aside .thread{height:34px}
+aside summary b,.thread .cut,.stack .cut{flex:1}
+aside header button,.label button,.heading button{width:32px;height:32px;padding:5px}
+#projects{overflow-x:hidden}
+.entry,.entry .r,#base,footer,#find{flex:none}
+.entry .r{height:34px}
+.entry button{height:32px}
+.entry .send{width:34px;height:34px;min-width:34px;min-height:34px}
+#mic:not(.listen){width:32px}
+#model{max-width:290px;flex:0 1 auto}
+#base>.r small,.agent small,.bottom small,.row span,dialog label select{
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0
+}
+.bottom small,.agent small,#base>.r small{flex:0 1 auto}
+#find{height:46px;max-width:780px}
+#find input{flex:1;min-width:0}
+#flow #empty{height:100%;min-height:165px;padding:0;gap:21px}
+#empty h1{margin:0;white-space:nowrap}
+#turns:has(#pending[hidden]:first-child):has(#live:empty):has(#progress:empty){padding:0}
+#turns>h1{max-width:100%}
+.a .answer h1{font:600 19px/1.5 -apple-system}
+dialog{width:470px}
+dialog.wide{width:min(820px,calc(100vw - 42px))}
+dialog.access{width:632px}
+dialog .heading h2{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+dialog .bar button{flex:1 1 0;min-width:0}
+dialog .bar input,dialog .bar label{min-width:0}
+dialog .row span{flex:0 1 auto}
+dialog .access small,.access small{white-space:nowrap}
+dialog .stack button,.stack button{max-width:100%}
+dialog small{overflow-wrap:anywhere}
+dialog label{display:block}
+dialog .bar button[data-a=forget]{flex:1 0 auto}
+dialog .heading button{flex:none}
+dialog.stack .heading button{height:32px}
+@media(max-width:1077px){
+ body:not(.rail-open) aside{display:none}
+ body:not(.rail-open) #expand{display:inline-flex}
+ body.rail-open aside{display:flex;position:absolute;inset:0 auto 0 0;z-index:5;box-shadow:6px 0 23px #120f091c}
+ body.rail-open #expand{display:none}
+}
+@media(max-width:760px){
+ nav{padding:0 10px;gap:5px}
+ nav [data-a=folder]{max-width:130px}
+}
+.access .top button,.stack .heading button{width:auto;flex-shrink:0}
+.access .top{white-space:nowrap;gap:8px}
+#mic.listen{width:auto;white-space:nowrap;flex-shrink:0}
+#mic.listen+#send+#cancel{background:var(--red)}
+#base:has(#mic.listen) #model{max-width:23%}
+#base:has(#mic.listen) #model~button:not(#mic):not(#cancel){display:none}
+dialog:not([open]){display:none!important}/* Settings and engine controls */
+.drawer,.controls{font:14px/20px -apple-system,BlinkMacSystemFont,sans-serif}
+.drawer h2,.controls h2{font:600 20px/26px -apple-system;letter-spacing:-.4px}
+.drawer .heading,.controls .heading{margin-bottom:18px}
+.drawer .heading button,.controls .heading button{background:var(--rail);min-width:32px}
+.drawer h3,.controls h3{margin:16px 0 10px;font-size:15px}
+.drawer button,.controls button,#team button,#rights button,#models button{
+ border:1px solid var(--stroke);border-radius:10px;min-height:36px;padding:7px 10px;
+}
+.drawer button:not(.primary):not(.on),.controls button:not(.on):not(.primary){background:var(--paper)}
+.drawer button:hover,.controls button:hover,#team button:hover{border-color:var(--hi);color:var(--hi);background:var(--pill)}
+.drawer button.on,.controls button.on,.controls button.primary{border-color:var(--hi)}
+.drawer .row,.controls>button,.keyPane>button,.controls details>button{margin:4px 0;width:100%}
+.drawer select,.controls select,.drawer input,.controls input:not([type=radio]){
+ appearance:none;-webkit-appearance:none;height:38px;line-height:20px;font-size:14px;
+ color:var(--ink);border:1px solid var(--stroke);border-radius:10px;padding:8px 11px;margin:6px 0 10px
+}
+.drawer select,.controls select{
+ padding-right:34px;text-overflow:ellipsis;cursor:pointer;
+ background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);
+ background-position:right 17px center,right 12px center;background-size:5px 5px;background-repeat:no-repeat
+}
+.controls label,.drawer label{font-size:13px;font-weight:500;margin-top:8px}
+.controls hr,.drawer hr{margin:15px 0}
+.controls .hint,.hint{font:13px/1.5 -apple-system;color:var(--muted);margin:10px 0}
+.controls details{margin:10px 0}
+.controls details summary{padding:9px 0;display:flex;align-items:center;gap:8px}
+.controls details summary:before{content:'›';font-size:20px;color:var(--muted)}
+.controls details[open] summary:before{transform:rotate(90deg)}
+.controls .engineList .bar{margin-bottom:7px}
+.controls .engine{justify-content:flex-start;gap:8px}
+.controls .engine small{margin-left:auto;font-size:12px;flex-shrink:0}
+.controls .engineList button:not(.engine){flex:0 0 86px}
+.controls .enginePicker select{margin:0;flex:1}
+.controls .enginePicker button{flex:0 0 auto}
+.controls .enginePicker{margin:0 0 12px}
+.controls .choices{max-height:230px;overflow:auto;display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin:6px 0 14px}
+.controls .choices button{justify-content:flex-start;text-align:left;min-width:0}
+#modelList button svg{margin-left:auto}
+.controls button[data-a=removeEngine],.controls button[data-a=forget]{color:var(--red)}
+.authSwitch{display:flex;padding:3px;gap:4px;background:var(--rail);border-radius:12px;border:1px solid var(--stroke)}
+.authSwitch label{position:relative;margin:0;padding:7px;flex:1;text-align:center;white-space:nowrap;cursor:pointer;border:1px solid transparent;border-radius:9px}
+.authSwitch input[type=radio]{position:absolute;inset:0;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+.authSwitch label:has(input:checked){color:var(--hi);background:var(--card);border-color:var(--stroke)}
+.authSwitch label:focus-within{border-color:var(--hi)}
+#config:has([name=use_key][value=true]:checked) .accountPane,#config:has([name=use_key][value=false]:checked) .keyPane,body:not(.busy) .loginProgress,.busy .accountPane .bar{display:none}
+.keyPane,.accountPane,.loginProgress{margin:12px 0}
+#loginStatus{display:block;margin:10px 0;white-space:normal}
+.controls .rates label{flex:1}
+.controls .heading button,.drawer .heading button{padding:5px;min-height:32px}
+dialog.drawer{width:412px}
+#limitButton{border-top:1px solid var(--stroke);border-radius:0;margin-top:6px;height:53px;gap:10px}
+#limitButton svg{width:26px;height:26px}
+#limitButton small{margin-left:auto}
+#limitPanel{position:fixed;left:14px;bottom:66px;top:auto;margin:0;width:366px;padding:18px}
+#limitPanel .gauge{height:6px;border-radius:6px;background:var(--rail);margin:8px 0}
+.gauge div{height:100%;background:var(--hi);border-radius:6px}
+#limitPanel section{padding:8px 0;width:100%;margin:0}
+#limitPanel .stats{display:flex;justify-content:space-between}
+#limitPanel .balance{font:26px Georgia;margin:12px 0}
+#limitContent button{width:100%;margin-top:5px}#limitPanel .hint{overflow-wrap:anywhere}#limitPanel .balance{overflow-wrap:anywhere}#limitPanel time{white-space:nowrap}main{position:relative}
+#jump{position:absolute;bottom:196px;left:50%;transform:translateX(-50%);z-index:2;background:var(--card);border:1px solid var(--stroke);border-radius:18px;padding:5px 13px;color:var(--hi);box-shadow:0 2px 8px #0001}
+#desk{position:fixed;right:0;top:0;width:420px;bottom:0;z-index:4;padding:15px;background:var(--rail);border-left:1px solid var(--stroke);display:flex;flex-direction:column;gap:12px;overflow:auto}
+#desk .heading{display:flex;justify-content:space-between;align-items:center}
+#desk .heading h2{font:600 17px -apple-system}
+#desk .bar button{flex:1}
+#desk input,#desk textarea,#desk button:not(.primary){background:var(--card);border:1px solid var(--stroke);border-radius:9px;padding:8px}
+#desk .stack{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}
+#desk .monoText{resize:none;flex:1;min-height:180px;tab-size:4;white-space:pre;overflow:auto}
+#desk #editPath{overflow-wrap:anywhere}
+#desk.changed #editPath:before{content:'●  ';color:var(--hi)}
+#desk pre{background:var(--card);margin:0;overflow:auto;flex:1}
+#desk .primary{padding:9px}
+#team .bar button{justify-content:center}
+#team .bar .on,#team [data-lead=true]{background:var(--pill);color:var(--hi)}
+#teamList button{margin:2px 0}
+#teamList .cut{min-width:0}
+#team>small{overflow-wrap:anywhere}
+#team .choices{max-height:210px;overflow:auto}
+#team details summary{margin:5px 0;background:var(--rail);font-weight:550}
+#team button[data-a=helper]{margin:2px 0}
+#team button[data-a=helper]:has(use[href="#iclose"]){color:var(--hi)}
+#outgoing textarea{min-height:240px}
+@media(min-width:1100px){body.desk #root{margin-right:420px}}
+@media(max-width:1099px){#desk{box-shadow:-10px 0 30px #0002}}
+@media(min-width:1100px) and (max-width:1497px){
+ body.desk:not(.rail-open) aside{display:none}
+ body.desk:not(.rail-open) #expand{display:inline-flex}
+ body.desk.rail-open aside{display:flex;position:absolute;inset:0 auto 0 0;z-index:6;box-shadow:6px 0 20px #0002}
+}
+main.classic nav{order:-3}main.classic #base{order:-2;margin-top:14px}main.classic #draft{min-height:84px}main.classic #jump{bottom:15px}main.classic #flow{border-top:1px solid var(--stroke)}main.classic #flow section{padding-top:16px}
+#repeatCommand{width:100%;margin-top:10px;border:1px solid var(--stroke);justify-content:center}
+#historyRows button{height:60px;text-align:left;border-bottom:1px solid var(--stroke)}
+#historyRows small{display:block;color:var(--muted);margin-top:5px;font-size:12px}
+#historyRows>small{padding:5px 10px}
+.table-scroll{overflow-x:auto;max-width:100%;margin:12px 0}
+.table-scroll td,.table-scroll th{min-width:92px;max-width:370px;overflow-wrap:anywhere;vertical-align:top}
+.table-scroll th{background:var(--rail);text-align:left}
+.answer blockquote{margin:12px 0;padding:1px 14px;border-left:3px solid var(--hi);color:var(--muted)}
+#approval .bar #reviewStop{flex:none;color:var(--hi);border:1px solid var(--stroke)}
+#customPrompt{padding:3px 9px;background:var(--pill);border-radius:11px;margin-bottom:5px}
+#matches button:focus{background:var(--pill);color:var(--hi)}
+</style></head><body class="a"><svg width="0" height="0" style="position:absolute;width:0;height:0"><defs><symbol id="iarchive" viewBox="0 0 24 24"><path d="M3 4H21V9H3Z M5 9V20H19V9 M10 13H14"/></symbol><symbol id="ipanel" viewBox="0 0 24 24"><path d="M3 4H21V20H3Z M10 4V20"/></symbol><symbol id="iplus" viewBox="0 0 24 24"><path d="M12 5V19M5 12H19"/></symbol><symbol id="isearch" viewBox="0 0 24 24"><path d="M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10M15 15L21 21"/></symbol><symbol id="ifolder" viewBox="0 0 24 24"><path d="M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z"/></symbol><symbol id="igit" viewBox="0 0 24 24"><path d="M6 3a3 3 0 1 0 .1 0M6 15a3 3 0 1 0 .1 0M18 3a3 3 0 1 0 .1 0M6 9V15Q18 15 18 9"/></symbol><symbol id="imic" viewBox="0 0 24 24"><path d="M9 5A3 3 0 0 1 15 5V12A3 3 0 0 1 9 12ZM5 11Q5 18 12 18T19 11M12 18V22"/></symbol><symbol id="iup" viewBox="0 0 24 24"><path d="M12 20V4M5 11L12 4L19 11"/></symbol><symbol id="icheck" viewBox="0 0 24 24"><path d="M3 12L9 18L21 6"/></symbol><symbol id="ifile" viewBox="0 0 24 24"><path d="M5 3H14L19 8V21H5ZM14 3V8H19"/></symbol><symbol id="iimage" viewBox="0 0 24 24"><path d="M3 4H21V20H3ZM3 17L10 10L15 15L18 12L21 15M16 8h.1"/></symbol><symbol id="isettings" viewBox="0 0 24 24"><path d="M3 7H10M14 7H21M3 17H6M10 17H21M10 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M6 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0"/></symbol><symbol id="ichat" viewBox="0 0 24 24"><path d="M4 4H20V17H10L4 21ZM8 9H16M8 13H13"/></symbol><symbol id="iteam" viewBox="0 0 24 24"><path d="M9 4a4 4 0 1 0 .1 0M2 20Q2 14 9 14T16 20M16 5Q22 8 16 11M18 14Q22 16 22 20"/></symbol><symbol id="ishield" viewBox="0 0 24 24"><path d="M12 2L20 5V11Q20 18 12 22Q4 18 4 11V5Z"/></symbol><symbol id="iclock" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 .1 0M12 7V12L16 14"/></symbol><symbol id="iright" viewBox="0 0 24 24"><path d="M9 5L16 12L9 19"/></symbol><symbol id="iedit" viewBox="0 0 24 24"><path d="M13 5H4V20H19V12M10 14L11 10L19 2L22 5L14 13Z"/></symbol><symbol id="igear" viewBox="0 0 24 24"><path d="M9 4L10 2H14L15 4L18 5L20 5L22 9L20 11V13L22 15L20 19L17 18L15 20L14 22H10L9 20L6 18L4 19L2 15L4 13V11L2 9L4 5L7 5ZM16 12A4 4 0 1 1 8 12A4 4 0 1 1 16 12"/></symbol><symbol id="idown" viewBox="0 0 24 24"><path d="M6 9L12 15L18 9"/></symbol><symbol id="iclose" viewBox="0 0 24 24"><path d="M5 5L19 19M19 5L5 19"/></symbol><symbol id="istop" viewBox="0 0 24 24"><path d="M6 6H18V18H6Z"/></symbol><symbol id="iweb" viewBox="0 0 24 24"><path d="M12 2A10 10 0 1 0 12.01 2M2 12H22M12 2Q3 12 12 22Q21 12 12 2"/></symbol><symbol id="idots" viewBox="0 0 24 24"><path d="M5 12h.2M12 12h.2M19 12h.2"/></symbol></defs></svg><div id="root"></div><div id="desk" hidden></div><div id="notice" hidden></div><dialog id="approval"><div class="bar"><h2>Подтверждение</h2><u></u><button id="reviewStop" data-a="stop">Остановить</button></div><pre></pre><div class="bar"><button data-a="review" data-x="no">Отказать</button><button class="on" data-a="review" data-x="yes">Разрешить один раз</button></div><button hidden id="repeatCommand" data-a="review" data-x="repeat">Разрешить повторы до конца задачи</button></dialog><script nonce="LocalBridge">
+'use strict';
+const $=id=>document.getElementById(id), all=(s,p=document)=>Array.from(p.querySelectorAll(s));
+const post=(a,x='',rest={})=>window.webkit.messageHandlers.app.postMessage(JSON.stringify({a,x,...rest}));
+const opened=()=>document.querySelector('dialog[open]');
+let startedAt, elapsedTimer, active, count, timer, searchTimer, hits=[], cursor=0;
+function notice(t){
+ const el=$('notice');
+ (opened()||document.body).append(el);
+ el.textContent=t; el.hidden=false;
+ clearTimeout(timer); timer=setTimeout(()=>el.hidden=true,5000);
+}
+function closePanel(){
+ const panel=opened();
+ if(panel?.id==='approval')post('stop');
+ panel?.close();
+}
+function filterTeam(tab){
+ const lead=tab==='lead',q=$('teamSearch').value.toLowerCase().trim();
+ $('teamList').dataset.tab=tab;
+ $('leadOptions').hidden=!lead;$('helperOptions').hidden=lead;
+ for(const b of all('[data-a=rosterTab]')){
+  const on=b.dataset.x===tab;b.classList.toggle('on',on);b.setAttribute('aria-pressed',String(on));
+ }
+ let found=false;
+ for(const d of all('#teamList details')){
+  const engine=d.querySelector('summary').textContent.toLowerCase();
+  let any=false;
+  for(const b of all('button',d)){
+   b.hidden=(!lead&&(b.dataset.lead==='true'||b.dataset.chosen==='true'))||!(engine+' '+b.textContent.toLowerCase()).includes(q);
+   any||=!b.hidden;
+  }
+  d.hidden=!any;found||=any;
+  if(q)d.open=any;
+ }
+ $('noTeam').hidden=found;
+}
+function levelName(l){return JSON.parse($('effortLabels').dataset.map)[l]||l}
+function show(id){
+ if(opened()?.id==='approval')return;
+ closePanel(); $(id).showModal();if(id==='history')post('historyQuery',$('historyQuery').value);
+ if(id==='team')filterTeam($('teamList').dataset.tab||'helper');
+ if(id==='addEngine')$('engineSearch').focus();
+ if(id==='palette'){ $('allquery').focus(); post('global',$('allquery').value); }
+}
+function clearMarks(){
+ const parents=new Set();
+ for(const m of all('mark')){parents.add(m.parentNode);m.replaceWith(document.createTextNode(m.textContent))}
+ parents.forEach(p=>p.normalize()); hits=[]; cursor=0;
+}
+function move(step){
+ if(!hits.length)return;
+ hits[cursor].forEach(m=>m.classList.remove('current'));
+ cursor=(cursor+step+hits.length)%hits.length;
+ hits[cursor].forEach(m=>m.classList.add('current'));
+ const target=hits[cursor][0];
+ if(target){const det=target.closest('details'); if(det)det.open=true; target.scrollIntoView({block:'center'})}
+ $('count').textContent=(cursor+1)+' / '+hits.length;
+}
+function markRanges({query,ranges}){
+ if($('find').hidden||query!==$('query').value)return;
+ clearMarks();
+ $('count').textContent=query.trim()?(english?'No results':'Ничего не найдено'):'';
+ const grouped=new Map();
+ for(const [block,start,end] of ranges){
+  if(!grouped.has(block))grouped.set(block,[]);
+  const marks=[]; hits.push(marks); grouped.get(block).push({start,end,marks});
+ }
+ const blocks=all('.searchable');
+ for(const [idx,rows] of grouped){
+  const walker=document.createTreeWalker(blocks[idx],NodeFilter.SHOW_TEXT);
+  let node,pos=0,k=0; const parts=[];
+  while((node=walker.nextNode())&&k<rows.length){
+   const end=pos+node.length;
+   while(k<rows.length&&rows[k].start<end){
+    const row=rows[k];
+    parts.push([node,Math.max(0,row.start-pos),Math.min(node.length,row.end-pos),row.marks]);
+    if(row.end>end)break;
+    k++;
+   }
+   pos=end;
+  }
+  for(const [n,a,b,marks] of parts.reverse()){
+   if(b<=a)continue;
+   n.splitText(b);const t=n.splitText(a),m=document.createElement('mark');
+   t.replaceWith(m); m.append(t); marks.unshift(m);
+  }
+ }
+ move(0);
+}
+function search(){
+ clearTimeout(searchTimer);
+ clearMarks(); $('count').textContent='';
+ if($('query').value.trim()) searchTimer=setTimeout(()=>post('find',$('query').value,{texts:all('.searchable').map(e=>e.textContent)}),80);
+}
+function findDialog(on){
+ $('find').hidden=!on;
+ if(on){$('query').focus();$('query').select();search()}
+ else{clearTimeout(searchTimer);clearMarks();$('draft').focus()}
+}
+function insert(text){
+ closePanel();const d=$('draft');
+ d.value+=(d.value&&!/\s$/.test(d.value)?' ':'')+text;
+ d.focus();post('draft',d.value);
+}
+const systemDark=matchMedia('(prefers-color-scheme: dark)');
+let historyTimer,english=false,paused=false;
+function render(v){
+ english=!!v.english;
+ document.documentElement.lang=english?'en':'ru';
+ const approval=$('approval');
+ $('reviewStop').textContent=english?'Stop':'Остановить';
+ approval.querySelector('h2').textContent=english?'Approval':'Подтверждение';
+ approval.querySelector('[data-x=no]').textContent=english?'Deny':'Отказать';
+ approval.querySelector('[data-x=yes]').textContent=english?'Allow once':'Разрешить один раз';
+ $('repeatCommand').textContent=english?'Allow repeats for this task':'Разрешить повторы до конца задачи';
+
+ const old=opened(), panel=old?.id, y=old?.scrollTop;
+ const roster=panel==='team'?[$('teamList').dataset.tab,$('teamSearch').value,all('#teamList details[open] summary').map(e=>e.textContent)]:null;
+ const same=active===v.active, follow=!same||count!==v.count&&!paused;
+ const pos=$('flow')?.scrollTop, rail=$('projects')?.scrollTop;
+ const query=same&&!$('find').hidden?$('query').value:null;
+ const trees=new Map(all('#projects details').map(d=>[d.dataset.tree,d.open]));
+ document.body.append($('notice'));
+ $('root').innerHTML=v.html;
+ if(roster){
+  $('teamSearch').value=roster[1];
+  for(const d of all('#teamList details'))d.open=roster[2].includes(d.querySelector('summary').textContent);
+ }
+ filterTeam(roster?.[0]||'helper');
+ for(const el of all('.bottom small,.agent small,#base>.r small,#status'))el.title=el.textContent;
+ active=v.active; count=v.count;
+ const cls=document.body.classList;
+ systemDark.onchange=()=>cls.toggle('dark',v.theme==='system'?systemDark.matches:v.dark);
+ systemDark.onchange();cls.toggle('mono',v.theme==='mono');cls.toggle('busy',!!v.busy);
+ document.body.style.setProperty('--hi',({blue:'#557cb9',green:'#478966',purple:'#9470b8',gray:'#868583'})[v.accent]||'');
+ if(same)for(const d of all('#projects details'))if(trees.has(d.dataset.tree))d.open=trees.get(d.dataset.tree);
+ $('projects').scrollTop=rail||0;
+ if(!same)paused=false;
+ $('flow').onscroll=()=>{const f=$('flow');paused=f.scrollHeight-f.clientHeight-f.scrollTop>=110;$('jump').hidden=!paused};
+ $('flow').scrollTop=follow?$('flow').scrollHeight:pos;$('flow').onscroll();
+ if(query!==null){$('query').value=query;findDialog(true)}
+ if(panel&&panel!=='approval'&&panel!=='extra'&&$(panel)){show(panel);$(panel).scrollTop=y}
+ else if(query===null)$('draft').focus({preventScroll:true});
+}
+function receive([kind,v]){
+ switch(kind){
+ case 'state':render(v);break;
+ case 'historyRows':$('historyRows').innerHTML=v;break;
+ case 'scrollRun':{
+  const el=$('turn-'+v);if(el){el.scrollIntoView({block:'start'});el.animate([{outline:'2px solid var(--hi)'},{outline:'2px solid transparent'}],1200)}
+  break;
+ }
+ case 'indexCount':{
+  const b=document.querySelector('aside [data-a="import"]');
+  if(b){const n=b.querySelector('small')||b.appendChild(document.createElement('small'));n.style.marginLeft='auto';n.textContent=v}
+  break;
+ }
+ case 'repeatable':$('repeatLast').hidden=!v;break;
+ case 'desk':closePanel();$('desk').innerHTML=v;$('desk').hidden=false;$('desk').classList.remove('changed');document.body.classList.add('desk');$('desk').scrollTop=0;break;
+ case 'deskClose':$('desk').hidden=true;$('desk').replaceChildren();document.body.classList.remove('desk');break;
+ case 'saved':if($('code')){$('code').defaultValue=$('code').value;$('desk').classList.remove('changed')}break;
+ case 'dismiss':closePanel();break;
+ case 'panel':show(v);break;
+ case 'auth':if(opened()?.id==='configure'&&$('loginStatus'))$('loginStatus').textContent=v;else notice(v);break;
+ case 'meter':
+  $('limitButton').innerHTML=v.button;
+  $('limitContent').innerHTML=v.panel;
+  for(const el of all('#limitPanel time'))el.textContent=new Date(Number(el.dataset.epoch)*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+  break;
+ case 'busy':
+  document.body.classList.toggle('busy',v);
+  clearInterval(elapsedTimer);
+  if(v){startedAt=Date.now();elapsedTimer=setInterval(()=>{$('stepTitle').textContent=(english?'Progress · ':'Ход работы · ')+Math.floor((Date.now()-startedAt)/1000)+(english?' s':' с')},1000)}
+  else $('steps').hidden=true;
+  if(!v){
+   if($('approval').open)$('approval').close();
+   $('mic').disabled=false;$('mic').classList.remove('listen');$('mic').innerHTML='<svg><use href="#imic"/></svg>';
+   if($('pending').hidden){$('progress').textContent='';$('live').textContent='';}
+   if($('empty'))$('empty').hidden=false;
+  }break;
+ case 'record':
+  $('mic').classList.add('listen');$('mic').disabled=!v;
+  $('mic').textContent=english?(v?'● Listening · Stop':'Transcribing…'):(v?'● Слушаю · остановить':'Распознаю…');break;
+ case 'speech':case 'insert':insert(v);break;
+ case 'notice':case 'error':notice(v);break;
+ case 'extra':$('extra').innerHTML=v;show('extra');break;
+ case 'filtered':if($('importList'))$('importList').innerHTML=v;break;
+ case 'matches':$('matches').innerHTML=v;break;
+ case 'ranges':markRanges(v);break;
+ case 'review':$('repeatCommand').hidden=!v.repeatable;$('approval').querySelector('pre').textContent=v.text;show('approval');break;
+ case 'outgoing':$('outgoing').querySelector('textarea').value=v;show('outgoing');break;
+ case 'sent':{
+  if(opened()?.id==='outgoing')closePanel();
+  $('customPrompt')?.remove();
+  const d=$('draft');
+  if(d.value===v)d.value='';
+  break;
+ }
+ case 'pending':case 'preview':case 'progress':{
+  const flow=$('flow'), bottom=flow.scrollHeight-flow.scrollTop-flow.clientHeight<110;
+  const el=$(kind==='preview'?'live':kind);el.hidden=false;
+  if(kind==='progress'){$('steps').hidden=false;el.textContent=(el.textContent+'\n'+v).trim().slice(-32000);el.scrollTop=el.scrollHeight}
+  else el.textContent=v;
+  if(kind==='pending'){$('steps').hidden=false;$('stepTitle').textContent=english?'Progress':'Ход работы'}
+  if($('empty')&&kind==='pending')$('empty').hidden=true;
+  if(bottom||kind==='pending')flow.scrollTop=flow.scrollHeight;flow.onscroll();
+  break;
+ }
+ }
+}
+const bool=v=>v==='true'?true:v==='false'?false:v;
+document.addEventListener('change',({target:t})=>{
+ if(t.dataset.pref)post('pref',t.dataset.pref,{value:t.type==='number'?Number(t.value):t.tagName==='SELECT'?bool(t.value):t.value});
+ if(t.dataset.action)post(t.dataset.action,t.value);
+});
+document.addEventListener('input',({target:t})=>{
+ if(t.name==='model'&&t.closest('#modelForm')){
+  const label=$('modelForm').querySelector('label[data-levels]');
+  if(label){
+   const select=label.querySelector('select'),old=select.value,map=JSON.parse(label.dataset.levels),name=t.value.trim();
+   const levels=Object.hasOwn(map,name)?map[name]:['none','minimal','low','medium','high','xhigh','max'];
+   select.replaceChildren(new Option(english?'Default':'По умолчанию',''),...levels.map(l=>new Option(levelName(l),l)));
+   label.hidden=!levels.length;select.value=levels.includes(old)?old:'';
+  }
+ }
+ if(t.name==='model'&&$('agyLevel')){$('agyLevel').hidden=true;$('agyLevel').querySelector('select').replaceChildren()}
+ if(t.id==='teamSearch')filterTeam($('teamList').dataset.tab);
+ if(t.id==='engineSearch'||t.id==='modelSearch'){
+  const engine=t.id==='engineSearch',rows=all('.choices button',t.closest('dialog'));
+  for(const row of rows)row.hidden=!row.textContent.toLowerCase().includes(t.value.trim().toLowerCase());
+  $(engine?'noEngine':'noModel').hidden=rows.some(row=>!row.hidden)
+ }
+ if(t.id==='code'){
+  const dirty=t.value!==t.defaultValue;
+  if($('desk').classList.contains('changed')!==dirty){$('desk').classList.toggle('changed',dirty);post('dirty','',{value:dirty})}
+ }
+ if(t.id==='fileFilter')for(const el of all('#desk .stack button'))el.hidden=el.textContent!=='..'&&!el.textContent.toLowerCase().includes(t.value.toLowerCase());
+ if(t.id==='draft')post('draft',t.value);
+ if(t.id==='query')search();
+ if(t.id==='importQuery')post('filterImports',t.value);
+ if(t.id==='historyQuery'){clearTimeout(historyTimer);historyTimer=setTimeout(()=>post('historyQuery',t.value),120)}
+ if(t.id==='allquery')post('global',t.value);
+});
+document.addEventListener('cancel',e=>{e.preventDefault();closePanel()},true);
+for(const event of ['dragover','drop','submit'])document.addEventListener(event,e=>e.preventDefault());
+document.addEventListener('click',e=>{
+ if(e.target.tagName==='DIALOG'){
+  const r=e.target.getBoundingClientRect();
+  if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closePanel();
+  return;
+ }
+ const button=e.target.closest('[data-a]');
+ if(button?.dataset.a!=='fold'&&(!e.target.closest('aside')||button))document.body.classList.remove('rail-open');
+ if(!button)return;
+ const {a,x='',k,field,name,form}=button.dataset;
+ switch(a){
+ case 'rosterTab':$('teamSearch').value='';filterTeam(x);return;
+ case 'teamChoice':return post($('teamList').dataset.tab,x);
+ case 'archiveProject':e.preventDefault();return post(a,x);
+ case 'runAt':closePanel();return post(a,x,{index:Number(button.dataset.index)});
+ case 'jump':$('flow').scrollTop=$('flow').scrollHeight;return;
+ case 'close':return closePanel();
+ case 'family':{
+  const form=$('modelForm'),level=$('agyLevel'),select=level.querySelector('select');
+  const levels=button.dataset.levels.split(',').filter(Boolean),old=select.value;
+  form.querySelector('[name=model]').value=x;
+  for(const item of all('[data-a=family]',form))item.classList.toggle('on',item===button);
+  select.replaceChildren(...levels.map(l=>new Option(levelName(l),l)));
+  level.hidden=!levels.length;
+  if(!levels.length)return post('model',{model:x,effort:''});
+  select.value=levels.includes(old)?old:levels.includes('low')?'low':levels[0];
+  select.focus();return;
+ }
+ case 'quickModel':return post('model',{model:x,effort:$('modelForm').querySelector('[name=effort]')?.value||''});
+ case 'limits':show('limitPanel');return post('limits');
+ case 'refreshLimits':return post('refreshLimits');
+ case 'stop':if($('approval').open)$('approval').close();return post('stop');
+ case 'review':$('approval').close();return post(a,x);
+ case 'show':return show(x);
+ case 'fold':return document.body.classList.toggle((matchMedia('(max-width:1077px)').matches||document.body.classList.contains('desk')&&innerWidth>=1100&&innerWidth<=1497)?'rail-open':'fold');
+ case 'find':closePanel();return findDialog(true);
+ case 'closefind':return findDialog(false);
+ case 'prev':return move(-1);
+ case 'next':return move(1);
+ case 'terminal':closePanel();return post(a,$('draft').value);
+ case 'send':return post(a,$('draft').value);
+ case 'record':return post(button.classList.contains('listen')?'recordStop':'record');
+ case 'insert':return insert(x);
+ case 'pref':if(k==='build')closePanel();return post(a,k,{value:bool(x)});
+ }
+ if(form){
+  const data={connection:$(form).dataset.id};
+  for(const el of all('[name]',$(form))){
+   if(el.type==='radio'&&!el.checked)continue;
+   data[el.name]=el.type==='number'?(el.value===''?null:Number(el.value)):el.name==='use_key'?bool(el.value):el.value;
+  }
+  return post(a,data);
+ }
+ if(field){
+  const value=(button.closest('dialog')||$('desk')).querySelector('[name="'+field+'"]').value;
+  if(a==='rename'||a==='page')closePanel();
+  return post(a,value,{name});
+ }
+ if(!['stop','legacyKey','copyInstaller','oldBinding','grantFolder','revokeFolder','imageModel','imageModels','sample','unsample','editEngine','hideEngine','removeEngine','passwords','unlink','write','helper','clone','forget','models','whisper','showHidden','open','git','files'].includes(a))closePanel();
+ post(a,x);
+});
+matchMedia('(max-width:1077px)').onchange=()=>document.body.classList.remove('rail-open');
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&document.body.classList.contains('rail-open')){document.body.classList.remove('rail-open');return}
+ if(e.isComposing)return;
+ if(opened()?.id==='approval'){
+  if(e.metaKey&&e.code==='Period'){e.preventDefault();$('reviewStop').click()}
+  return;
+ }
+ if(opened()?.id==='palette'&&['ArrowDown','ArrowUp','Enter'].includes(e.key)&&!e.metaKey){
+  const buttons=all('#matches button'),i=buttons.indexOf(document.activeElement);
+  if(!buttons.length||i<0&&e.target.id!=='allquery')return;
+  e.preventDefault();
+  if(e.key==='Enter')buttons[Math.max(i,0)].click();
+  else if(e.key==='ArrowUp'&&i===0)$('allquery').focus();
+  else buttons[i<0?(e.key==='ArrowUp'?buttons.length-1:0):(i+(e.key==='ArrowUp'?-1:1))%buttons.length].focus();
+  return;
+ }
+ const key=e.code;
+ if(e.key==='Escape'&&!opened()&&!$('find').hidden){e.preventDefault();return findDialog(false)}
+ if(e.target.id==='query'&&e.key==='Enter'){e.preventDefault();return move(e.shiftKey?-1:1)}
+ if(!e.metaKey)return;
+ if(key==='KeyS'&&!opened()&&$('code')){e.preventDefault();$('desk').querySelector('[data-a=write]').click();return}
+ if(key==='Enter'&&e.target.id==='code')return;
+ const action={KeyF:()=>{closePanel();findDialog(true)},KeyK:()=>show('palette'),Comma:()=>show('settings'),KeyN:()=>{closePanel();post('new')},Period:()=>post('stop'),KeyD:()=>{if(e.shiftKey&&!opened())$('mic').click()},Enter:()=>{if(!opened())$('send').click()}}[key];
+ if(action){e.preventDefault();action()}
+});
+post('ready');
+</script></body></html>
