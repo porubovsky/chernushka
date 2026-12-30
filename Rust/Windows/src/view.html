@@ -424,7 +424,15 @@ function receive([kind,v]){
 }
 const bool=v=>v==='true'?true:v==='false'?false:v;
 document.addEventListener('change',({target:t})=>{
- if(t.dataset.pref)post('pref',t.dataset.pref,{value:t.type==='number'?Number(t.value):t.tagName==='SELECT'?bool(t.value):t.value});
+ if(t.dataset.pref&&t.type==='number'){
+  if(!Number.isInteger(t.valueAsNumber)||!t.validity.valid){
+   t.value=t.defaultValue;
+   notice((english?'Enter a whole number in the range ':'Введите целое число в диапазоне ')+t.min+'…'+t.max);
+   return;
+  }
+  return post('pref',t.dataset.pref,{value:t.valueAsNumber});
+ }
+ if(t.dataset.pref)post('pref',t.dataset.pref,{value:t.tagName==='SELECT'?bool(t.value):t.value});
  if(t.dataset.action)post(t.dataset.action,t.value);
 });
 document.addEventListener('input',({target:t})=>{
@@ -498,7 +506,11 @@ document.addEventListener('click',e=>{
  case 'next':return move(1);
  case 'terminal':closePanel();return post(a,$('draft').value);
  case 'send':return post(a,$('draft').value);
- case 'record':return post(button.classList.contains('listen')?'recordStop':'record');
+ case 'record':
+  if(button.classList.contains('listen'))return post('recordStop');
+  $('draft').focus();
+  if(document.activeElement===$('draft'))post('record');
+  return;
  case 'insert':return insert(x);
  case 'pref':if(k==='build')closePanel();return post(a,k,{value:bool(x)});
  }
@@ -508,7 +520,11 @@ document.addEventListener('click',e=>{
    if(el.type==='radio'&&!el.checked)continue;
    data[el.name]=el.type==='number'?(el.value===''?null:Number(el.value)):el.name==='use_key'?bool(el.value):el.value;
   }
-  if(a==='chooseKey'){data.apiKey=$('secretEntry').value;$('secretEntry').value=''}
+  if(a==='chooseKey'||(a==='configure'&&data.use_key!==false&&$('secretEntry').value.trim())){
+   data.apiKey=$('secretEntry').value;
+   $('secretEntry').value='';
+   return post('chooseKey',data);
+  }
   return post(a,data);
  }
  if(field){
@@ -542,8 +558,16 @@ document.addEventListener('keydown',e=>{
  if(!e.ctrlKey)return;
  if(key==='KeyS'&&!opened()&&$('code')){e.preventDefault();$('desk').querySelector('[data-a=write]').click();return}
  if(key==='Enter'&&e.target.id==='code')return;
- const action={KeyF:()=>{closePanel();findDialog(true)},KeyK:()=>show('palette'),Comma:()=>show('settings'),KeyN:()=>{closePanel();post('new')},Period:()=>post('stop'),KeyD:()=>{if(e.shiftKey&&!opened())$('mic').click()},Enter:()=>{if(!opened())$('send').click()}}[key];
+ const action={KeyF:()=>{closePanel();findDialog(true)},KeyK:()=>show('palette'),Comma:()=>show('settings'),KeyN:()=>{closePanel();post('new')},Period:()=>post('stop'),KeyD:()=>{if(!e.shiftKey||opened()||e.repeat)return;if(document.querySelector('[data-pref=voice]')?.value==='windows')dictationDeadline=performance.now()+3000;else $('mic').click()},Enter:()=>{if(!opened())$('send').click()}}[key];
  if(action){e.preventDefault();action()}
+});
+let dictationDeadline=0;
+window.addEventListener('blur',()=>dictationDeadline=0);
+document.addEventListener('keyup',e=>{
+ if(!dictationDeadline||e.ctrlKey||e.shiftKey)return;
+ const valid=performance.now()<dictationDeadline&&!opened()&&!e.altKey&&!e.metaKey;
+ dictationDeadline=0;
+ if(valid)$('mic').click();
 });
 post('ready');
 </script></body></html>

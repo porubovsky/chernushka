@@ -1,8 +1,13 @@
 [package]
 name="chernushka"
-version="5.0.0"
+version = "5.0.1"
 edition="2021"
+[features]
+default=["dictation"]
+dictation=["dep:tinyasr","dep:flate2"]
 [dependencies]
+tinyasr={path="vendor/tinyasr",optional=true}
+flate2={version="1",optional=true}
 objc="0.2"
 block="0.1"
 libc="0.2"
@@ -18,3 +23,8 @@ pulldown-cmark={version="0.13",default-features=false,features=["html"]}
 strip=true
 opt-level="s"
 panic="abort"
+
+[profile.dev.package.tinyasr]
+opt-level=3
+[profile.release.package.tinyasr]
+opt-level=3

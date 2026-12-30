@@ -1,8 +1,13 @@
 [package]
 name="chernushka"
-version="5.0.0"
+version = "5.0.1"
 edition="2021"
+[features]
+default=["dictation"]
+dictation=["dep:tinyasr","dep:flate2"]
 [dependencies]
+tinyasr={path="vendor/tinyasr",optional=true}
+flate2={version="1",optional=true}
 image={version="0.25",default-features=false,features=["png","jpeg","webp"]}
 libc="0.2"
 serde={version="1",features=["derive"]}
@@ -18,7 +23,7 @@ opt-level="s"
 panic="abort"
 [dependencies.windows-sys]
 version="0.61"
-features=["Win32_Foundation","Win32_System_JobObjects","Win32_System_Threading","Win32_Security","Win32_Security_Credentials","Win32_Storage_FileSystem","Win32_System_LibraryLoader","Win32_UI_WindowsAndMessaging"]
+features=["Win32_Foundation","Win32_System_JobObjects","Win32_System_Threading","Win32_Security","Win32_Security_Credentials","Win32_Storage_FileSystem","Win32_System_LibraryLoader","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse"]
 [dependencies.wry]
 version="0.58.2"
 [dependencies.tao]
@@ -28,3 +33,8 @@ version="0.18"
 [dependencies.arboard]
 version="3"
 default-features=false
+
+[profile.dev.package.tinyasr]
+opt-level=3
+[profile.release.package.tinyasr]
+opt-level=3

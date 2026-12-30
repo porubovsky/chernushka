@@ -34,6 +34,8 @@ use std::{
     thread,
 };
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[cfg(feature = "dictation")]
+mod asr;
 mod state;
 use state::*;
 mod runner;
@@ -1451,6 +1453,7 @@ impl App {
                 );
             }
             "pref" => {
+                validate_limit(x, &v["value"])?;
                 let mut p = json!(self.st.prefs);
                 if p.get(x).is_none() || matches!(x, "access" | "reference" | "whisper_model") {
                     return fail("Недопустимый параметр");
@@ -1546,6 +1549,9 @@ impl App {
                     } else {
                         "Перед диктовкой сбросьте замену запроса"
                     });
+                }
+                if self.st.prefs.voice == "windows" {
+                    return winvoice::system_dictation(self.st.prefs.english);
                 }
                 if self.st.prefs.voice == "whisper" {
                     winvoice::whisper_exe()?;
@@ -1654,14 +1660,50 @@ fn launch() -> R<()> {
         .share_mode(0)
         .open(data().join(".lock"))?;
     let mut st = Store::open_or_restore(&path(), desktop::recover)?;
-    st.prefs.voice = "whisper".into();
+    if !matches!(st.prefs.voice.as_str(), "windows" | "whisper" | "tinyasr") {
+        st.prefs.voice = DEFAULT_VOICE.into();
+    }
     st.reset_access();
     desktop::run(st)
+}
+
+fn validate_limit(key: &str, value: &Value) -> R<()> {
+    let range = match key {
+        "timeout" => 0..=7200,
+        "max_tokens" => 256..=16384,
+        _ => return Ok(()),
+    };
+    if !value.as_u64().is_some_and(|n| range.contains(&n)) {
+        return fail(&format!(
+            "Недопустимое значение {key}. Допустимы целые числа от {} до {}",
+            range.start(),
+            range.end()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod interface_tests {
     use super::*;
+    #[test]
+    fn numeric_preferences_respect_input_bounds() {
+        for (key, min, max) in [("timeout", 0, 7200), ("max_tokens", 256, 16384)] {
+            for n in [min, max] {
+                assert!(validate_limit(key, &json!(n)).is_ok());
+            }
+            for invalid in [
+                json!(min - 1),
+                json!(max + 1),
+                json!(300.5),
+                json!(""),
+                Value::Null,
+            ] {
+                assert!(validate_limit(key, &invalid).is_err());
+            }
+        }
+        assert!(validate_limit("dark", &json!(true)).is_ok());
+    }
     #[test]
     fn agy_picker_and_scoped_access() -> R<()> {
         let mut st = Store::default();
@@ -1743,13 +1785,15 @@ mod interface_tests {
         ))
         .unwrap();
         assert!(app.dictating);
-        assert_eq!(app.st.prefs.voice, "whisper");
+        assert_eq!(app.st.prefs.voice, DEFAULT_VOICE);
     }
     #[test]
     #[ignore = "requires local whisper-cli and a WAV fixture"]
     fn local_whisper() -> R<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         let app = App::new((), (), Store::default(), tx, rx);
+        let mut app = app;
+        app.st.prefs.voice = "whisper".into();
         let file = std::env::var("TEST_WAV")?;
         let text = winvoice::transcribe(&app.job(), &file)?;
         assert!(text.to_lowercase().contains("код"));

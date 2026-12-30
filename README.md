@@ -1,12 +1,19 @@
 <p align="center"><img src="Artwork/Chernushka.png" width="100" alt="Чернушка"></p>
 
-<h1 align="center">Chernushka 5.0.0</h1>
+<h1 align="center">Chernushka 5.0.1</h1>
 
 <p align="center"><strong>Русский</strong> · <a href="README.en.md">English</a></p>
 
-**Чернушка перешла на Rust.** В версии 5.0.0 для macOS и Windows появился новый интерфейс с двумя темами — «Бумага» и «Сумерки». Откройте папку проекта, выберите агента или соберите команду моделей и начните диалог.
+**Чернушка — приложение на Rust для работы с ИИ-агентами.** В основной версии есть встроенная локальная диктовка Telegram TinyASR. Для меньшего размера загрузки выбирайте Лайт с системной диктовкой.
 
-[Скачать для macOS](https://github.com/porubovsky/chernushka/releases/download/v5.0.0/Chernushka-5.0.0-macOS-universal.dmg) · [Скачать для Windows](https://github.com/porubovsky/chernushka/releases/download/v5.0.0/Chernushka-5.0.0-Windows-x64.zip) · [Контрольные суммы](https://github.com/porubovsky/chernushka/releases/download/v5.0.0/SHA256SUMS.txt)
+| Версия | macOS 13+ · Intel и Apple Silicon | Windows 10/11 · x64 |
+|---|---|---|
+| Чернушка · TinyASR | [Скачать DMG](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-5.0.1-macOS-universal.dmg) | [Скачать ZIP](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-5.0.1-Windows-x64.zip) |
+| Чернушка Лайт · Apple Speech / Win+H | [Скачать DMG](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-Lite-5.0.1-macOS-universal.dmg) | [Скачать ZIP](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-Lite-5.0.1-Windows-x64.zip) |
+
+Установите один вариант. Обе версии используют общий профиль. После перехода проверьте выбор диктовки в настройках. Системный голосовой ввод Windows использует онлайн-службу. В обеих версиях можно подключить Whisper отдельно.
+
+[Контрольные суммы](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/SHA256SUMS.txt) · [Что нового](https://github.com/porubovsky/chernushka/releases/tag/v5.0.1) · [Исходники Лайт](https://github.com/porubovsky/chernushka/tree/lite/Rust)
 
 ![Тема «Бумага» — план работы в чате проекта](Artwork/screenshots/paper.png)
 

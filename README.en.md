@@ -1,12 +1,19 @@
 <p align="center"><img src="Artwork/Chernushka.png" width="100" alt="Chernushka"></p>
 
-<h1 align="center">Chernushka 5.0.0</h1>
+<h1 align="center">Chernushka 5.0.1</h1>
 
 <p align="center"><a href="README.md">Русский</a> · <strong>English</strong></p>
 
-**Chernushka has moved to Rust.** Version 5.0.0 brings a new interface to macOS and Windows with Paper and Dusk themes. Open a project folder and work with one AI agent or a team of models.
+**Chernushka is a Rust app for working with AI agents.** Choose the regular version for built-in offline dictation with Telegram TinyASR, or Lite for a smaller download with system dictation.
 
-[Download for macOS](https://github.com/porubovsky/chernushka/releases/download/v5.0.0/Chernushka-5.0.0-macOS-universal.dmg) · [Download for Windows](https://github.com/porubovsky/chernushka/releases/download/v5.0.0/Chernushka-5.0.0-Windows-x64.zip) · [Checksums](https://github.com/porubovsky/chernushka/releases/download/v5.0.0/SHA256SUMS.txt)
+| Edition | macOS 13+ · Intel and Apple Silicon | Windows 10/11 · x64 |
+|---|---|---|
+| Chernushka · TinyASR | [Download DMG](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-5.0.1-macOS-universal.dmg) | [Download ZIP](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-5.0.1-Windows-x64.zip) |
+| Chernushka Lite · Apple Speech / Win+H | [Download DMG](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-Lite-5.0.1-macOS-universal.dmg) | [Download ZIP](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/Chernushka-Lite-5.0.1-Windows-x64.zip) |
+
+Install one edition at a time. Both use the same local profile. Check your dictation setting after switching. Windows voice typing uses an online service. External Whisper is optional in both editions.
+
+[Checksums](https://github.com/porubovsky/chernushka/releases/download/v5.0.1/SHA256SUMS.txt) · [Release notes](https://github.com/porubovsky/chernushka/releases/tag/v5.0.1) · [Lite source](https://github.com/porubovsky/chernushka/tree/lite/Rust)
 
 ![Paper theme with a project chat](Artwork/screenshots/paper.png)
 

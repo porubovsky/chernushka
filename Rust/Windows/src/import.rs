@@ -221,10 +221,15 @@ fn legacy_chats(v: Vec<Value>, folder: &str) -> Vec<Chat> {
                 .display()
                 .to_string()
         });
-        let Some(group) = ["conversationID", "sessionID", "id"]
-            .iter()
-            .map(|k| s(&r[*k]).trim())
-            .find(|k| !k.is_empty())
+        let Some(group) = [
+            &r["conversationID"],
+            &r["routingTask"]["id"],
+            &r["sessionID"],
+            &r["id"],
+        ]
+        .into_iter()
+        .map(|value| s(value).trim())
+        .find(|k| !k.is_empty())
         else {
             continue;
         };
@@ -665,14 +670,32 @@ mod tests {
         })
     }
     #[test]
+    fn legacy_routing_groups_sessions_unless_conversation_is_explicit() {
+        let root = std::env::temp_dir().join("routing-fixture");
+        let task = id();
+        let other = id();
+        let rows = vec![
+            json!({"folder":root,"conversationID":other,"routingTask":{"id":task},"prompt":"3"}),
+            json!({"folder":root,"sessionID":id(),"routingTask":{"id":task},"prompt":"2"}),
+            json!({"folder":root,"sessionID":id(),"routingTask":{"id":task},"prompt":"1"}),
+        ];
+        let chats = legacy_chats(rows, "Chernushka");
+        assert_eq!(chats.len(), 2);
+        let chat = chats.iter().find(|c| c.imported == task).unwrap();
+        assert_eq!(chat.turns.len(), 2);
+        assert_eq!(chat.turns[0].prompt, "1");
+        assert_eq!(chat.turns[1].prompt, "2");
+        assert!(chats.iter().any(|c| c.imported == other));
+    }
+    #[test]
     fn legacy_conversation_key_includes_project() {
         let rows = json!([
- {"folder":"/fixture/a/app","conversationID":"same","prompt":"2","timestamp":2},
- {"folder":"/fixture/b/app","conversationID":"same","prompt":"other","timestamp":1},
- {"folder":"/fixture/a/app","sessionID":"same","prompt":"1","timestamp":1}]);
+ {"folder":"C:/fixture/a/app","conversationID":"same","prompt":"2","timestamp":2},
+ {"folder":"C:/fixture/b/app","conversationID":"same","prompt":"other","timestamp":1},
+ {"folder":"C:/fixture/a/app","sessionID":"same","prompt":"1","timestamp":1}]);
         let chats = legacy_chats(rows.as_array().unwrap().clone(), "Chernushka");
         assert_eq!(chats.len(), 2);
-        let c = chats.iter().find(|c| c.root == "/fixture/a/app").unwrap();
+        let c = chats.iter().find(|c| c.root == "C:/fixture/a/app").unwrap();
         assert_eq!(c.turns.len(), 2);
         assert_eq!(c.turns[0].prompt, "1");
         assert_eq!(c.turns[1].prompt, "2");

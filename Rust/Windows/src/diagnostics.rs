@@ -35,23 +35,29 @@ pub fn report(st: &Store) -> String {
             .unwrap_or_else(|| missing.into());
         lines.push(format!("{exe} · {path}"));
     }
-    lines.push(format!(
-        "Whisper · {}",
-        winvoice::whisper_exe().unwrap_or_else(|_| missing.into())
-    ));
-    lines.push(format!(
-        "{} · {}",
-        if st.prefs.english {
-            "Voice model"
-        } else {
-            "Модель диктовки"
-        },
-        if Path::new(&st.prefs.whisper_model).is_file() {
-            &st.prefs.whisper_model
-        } else {
-            missing
-        }
-    ));
+    if st.prefs.voice == "tinyasr" {
+        lines.push("TinyASR · en-ru-uk · Silero VAD".into());
+    } else if st.prefs.voice == "windows" {
+        lines.push("Windows · Win+H".into());
+    } else {
+        lines.push(format!(
+            "Whisper · {}",
+            winvoice::whisper_exe().unwrap_or_else(|_| missing.into())
+        ));
+        lines.push(format!(
+            "{} · {}",
+            if st.prefs.english {
+                "Voice model"
+            } else {
+                "Модель диктовки"
+            },
+            if Path::new(&st.prefs.whisper_model).is_file() {
+                &st.prefs.whisper_model
+            } else {
+                missing
+            }
+        ));
+    }
     lines.join("\n")
 }
 pub fn macax(st: &Store) -> String {

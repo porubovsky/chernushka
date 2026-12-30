@@ -101,14 +101,19 @@ fn toggle(en: bool, k: &str, label: &str, on: bool) -> String {
 }
 fn access(st: &Store) -> String {
     let p = &st.prefs;
-    let cli = matches!(st.conn().protocol.as_str(), "codex" | "agy");
     let en = p.english;
-    let asks = if en {
-        "Approve edits, commands and web access."
-    } else if cli {
-        "Подтверждать правки проекта один раз на задачу."
+    let asks = if matches!(st.conn().protocol.as_str(), "codex" | "agy") {
+        tr(
+            en,
+            "Подтверждать правки и доступ к вебу один раз на задачу.",
+            "Approve project edits and web access once per task.",
+        )
     } else {
-        "Спрашивать перед правками, командами и обращениями к вебу."
+        tr(
+            en,
+            "Спрашивать перед правками, командами и обращениями к вебу.",
+            "Ask before edits, commands and web requests.",
+        )
     };
     let auto = if en {
         "Allow routine project actions. Ask before risky operations."
@@ -351,6 +356,8 @@ fn settings(st: &Store) -> String {
     h += &choice(
         "voice",
         &[
+            #[cfg(feature = "dictation")]
+            ("tinyasr", tr(en, "TinyASR · локально", "TinyASR · local")),
             ("whisper", tr(en, "Whisper · локально", "Whisper · local")),
             ("apple", "Apple Speech"),
         ],
@@ -374,7 +381,7 @@ fn settings(st: &Store) -> String {
                 .and_then(|n| n.to_str())
                 .unwrap_or(tr(en, "Выбрать модель .bin", "Choose a .bin model")),
         )
-    } else {
+    } else if p.voice == "apple" {
         h += &toggle(
             en,
             "local",

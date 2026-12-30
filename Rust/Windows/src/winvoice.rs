@@ -192,11 +192,15 @@ pub fn whisper_exe() -> R<String> {
         .find(|p| p.is_file())
         .or_else(|| runner::resolve_program("whisper-cli.exe"))
         .ok_or(
-            "Не найден whisper-cli.exe. Поместите whisper.cpp в папку Voice рядом с программой.",
+            "Не найден whisper-cli.exe. Поместите whisper.cpp в папку Voice рядом с программой или выберите «Диктовка Windows» в настройках.",
         )?;
     Ok(exe.display().to_string())
 }
 pub fn transcribe(j: &Job, file: &str) -> R<String> {
+    #[cfg(feature = "dictation")]
+    if j.p.voice == "tinyasr" {
+        return asr::recognize(file, &j.p.lang, &j.stop);
+    }
     let mut cmd = command(
         &whisper_exe()?,
         Path::new(file).parent().ok_or("Нет папки аудио")?,
@@ -223,4 +227,35 @@ fn mono_16k_pcm_header() {
     assert_eq!(&bytes[4..8], &40u32.to_le_bytes());
     assert_eq!(&bytes[24..28], &16000u32.to_le_bytes());
     assert_eq!(&bytes[40..], &[4, 0, 0, 0, 1, 2, 3, 4]);
+}
+
+pub fn system_dictation(en: bool) -> R<()> {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    let key = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() },
+        },
+    };
+    let keys = [
+        key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+        key(VK_H, 0),
+        key(VK_H, KEYEVENTF_KEYUP),
+        key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        if pid == std::process::id()
+            && [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_H]
+                .iter().all(|vk| GetAsyncKeyState(*vk as i32) >= 0)
+            && SendInput(4, keys.as_ptr(), size_of::<INPUT>() as i32) == 4
+        {
+            return Ok(());
+        }
+    }
+    fail(if en { "Focus the prompt and press Win+H." } else { "Щёлкните в поле запроса и нажмите Win+H." })
 }

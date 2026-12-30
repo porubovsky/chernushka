@@ -424,7 +424,15 @@ function receive([kind,v]){
 }
 const bool=v=>v==='true'?true:v==='false'?false:v;
 document.addEventListener('change',({target:t})=>{
- if(t.dataset.pref)post('pref',t.dataset.pref,{value:t.type==='number'?Number(t.value):t.tagName==='SELECT'?bool(t.value):t.value});
+ if(t.dataset.pref&&t.type==='number'){
+  if(!Number.isInteger(t.valueAsNumber)||!t.validity.valid){
+   t.value=t.defaultValue;
+   notice((english?'Enter a whole number in the range ':'Введите целое число в диапазоне ')+t.min+'…'+t.max);
+   return;
+  }
+  return post('pref',t.dataset.pref,{value:t.valueAsNumber});
+ }
+ if(t.dataset.pref)post('pref',t.dataset.pref,{value:t.tagName==='SELECT'?bool(t.value):t.value});
  if(t.dataset.action)post(t.dataset.action,t.value);
 });
 document.addEventListener('input',({target:t})=>{

@@ -1,4 +1,5 @@
 use super::*;
+pub const DEFAULT_VOICE: &str = if cfg!(feature = "dictation") { "tinyasr" } else { "apple" };
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").expect("HOME"))
@@ -410,6 +411,8 @@ pub struct Prefs {
     pub image_provider: String,
     pub image_model: String,
     pub reference: String,
+    #[serde(default)]
+    pub tinyasr_migrated: bool,
     pub voice: String,
     pub lang: String,
     pub whisper_model: String,
@@ -480,7 +483,8 @@ impl Default for Store {
                 max_tokens: 4096,
                 lang: "ru-RU".into(),
                 image_provider: "openai".into(),
-                voice: "whisper".into(),
+                tinyasr_migrated: true,
+                voice: DEFAULT_VOICE.into(),
                 whisper_model: home()
                     .join("Library/Application Support/Chernushka/Voice/ggml-tiny.bin")
                     .display()
@@ -571,9 +575,13 @@ impl Store {
             .retain(|p| !p.is_empty() && seen.insert(p.clone()));
         st.projects
             .retain(|p| !p.is_empty() && seen.insert(p.clone()));
-        if st.prefs.voice.is_empty() {
-            st.prefs.voice = "whisper".into()
+        if st.prefs.voice.is_empty()
+            || (!cfg!(feature = "dictation") && st.prefs.voice == "tinyasr")
+            || (cfg!(feature = "dictation") && !st.prefs.tinyasr_migrated && st.prefs.voice == "whisper")
+        {
+            st.prefs.voice = DEFAULT_VOICE.into();
         }
+        st.prefs.tinyasr_migrated = true;
         st.migrate_engines();
         st.leave_archived_project();
         st.reset_access();
@@ -669,11 +677,33 @@ impl Drop for Fixture {
 mod tests {
     use super::*;
     #[test]
+    #[cfg(not(feature = "dictation"))]
+    fn lite_opens_full_profile() -> R<()> {
+        let mut profile = Store::default();
+        profile.prefs.voice = "tinyasr".into();
+        assert_eq!(Store::decode(&serde_json::to_vec(&profile)?)?.prefs.voice, DEFAULT_VOICE);
+        Ok(())
+    }
+    #[test]
+    #[cfg(feature = "dictation")]
+    fn tinyasr_migrates_only_once() -> R<()> {
+        let mut old = json!(Store::default());
+        old["prefs"].as_object_mut().unwrap().remove("tinyasr_migrated");
+        old["prefs"]["voice"] = json!("whisper");
+        let mut migrated = Store::decode(&serde_json::to_vec(&old)?)?;
+        assert_eq!(migrated.prefs.voice, "tinyasr");
+        migrated.prefs.voice = "whisper".into();
+        assert_eq!(Store::decode(&serde_json::to_vec(&migrated)?)?.prefs.voice, "whisper");
+        old["prefs"]["voice"] = json!("apple");
+        assert_eq!(Store::decode(&serde_json::to_vec(&old)?)?.prefs.voice, "apple");
+        Ok(())
+    }
+    #[test]
     fn profile_round_trip_and_conflicts() -> R<()> {
         let tmp = Fixture::create();
         let path = tmp.0.join("profile.json");
         let mut a = Store::load(&path)?;
-        assert_eq!(a.prefs.voice, "whisper");
+        assert_eq!(a.prefs.voice, DEFAULT_VOICE);
         a.new_chat(tmp.0.to_str().unwrap());
         a.new_chat(tmp.0.join(".").to_str().unwrap());
         a.prefs.access = "full".into();

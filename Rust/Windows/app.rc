@@ -1,7 +1,7 @@
 1 ICON "Chernushka.ico"
 1 VERSIONINFO
-FILEVERSION 5,0,0,0
-PRODUCTVERSION 5,0,0,0
+FILEVERSION 5,0,1,0
+PRODUCTVERSION 5,0,1,0
 FILETYPE 1
 BEGIN
  BLOCK "StringFileInfo"
@@ -10,8 +10,8 @@ BEGIN
   BEGIN
    VALUE "ProductName","Chernushka Rust"
    VALUE "FileDescription","Chernushka Rust"
-   VALUE "FileVersion","5.0.0"
-   VALUE "ProductVersion","5.0.0"
+   VALUE "FileVersion","5.0.1"
+   VALUE "ProductVersion","5.0.1"
   END
  END
  BLOCK "VarFileInfo"

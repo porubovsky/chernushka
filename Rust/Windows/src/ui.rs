@@ -101,14 +101,19 @@ fn toggle(en: bool, k: &str, label: &str, on: bool) -> String {
 }
 fn access(st: &Store) -> String {
     let p = &st.prefs;
-    let cli = matches!(st.conn().protocol.as_str(), "codex" | "agy");
     let en = p.english;
-    let asks = if en {
-        "Approve edits, commands and web access."
-    } else if cli {
-        "Подтверждать правки проекта один раз на задачу."
+    let asks = if matches!(st.conn().protocol.as_str(), "codex" | "agy") {
+        tr(
+            en,
+            "Подтверждать правки и доступ к вебу один раз на задачу.",
+            "Approve project edits and web access once per task.",
+        )
     } else {
-        "Спрашивать перед правками, командами и обращениями к вебу."
+        tr(
+            en,
+            "Спрашивать перед правками, командами и обращениями к вебу.",
+            "Ask before edits, commands and web requests.",
+        )
     };
     let auto = if en {
         "Allow routine project actions. Ask before risky operations."
@@ -339,17 +344,24 @@ fn settings(st: &Store) -> String {
     h += tr(en, "<hr><h3>Диктовка</h3>", "<hr><h3>Dictation</h3>");
     h += &choice(
         "voice",
-        &[("whisper", tr(en, "Whisper · локально", "Whisper · local"))],
+        &[
+            #[cfg(feature = "dictation")]
+            ("tinyasr", tr(en, "TinyASR · локально", "TinyASR · local")),
+            ("whisper", tr(en, "Whisper · локально", "Whisper · local")),
+            ("windows", tr(en, "Диктовка Windows · Win+H", "Windows dictation · Win+H")),
+        ],
         &p.voice,
     );
-    h += &choice(
-        "lang",
-        &[
-            ("ru-RU", tr(en, "Русский", "Russian")),
-            ("en-US", "English"),
-        ],
-        &p.lang,
-    );
+    if p.voice != "windows" {
+        h += &choice(
+            "lang",
+            &[
+                ("ru-RU", tr(en, "Русский", "Russian")),
+                ("en-US", "English"),
+            ],
+            &p.lang,
+        );
+    }
     if p.voice == "whisper" {
         h += &b(
             "whisper",
@@ -360,8 +372,8 @@ fn settings(st: &Store) -> String {
                 .and_then(|n| n.to_str())
                 .unwrap_or(tr(en, "Выбрать модель .bin", "Choose a .bin model")),
         )
-    } else {
-        h += &toggle(en, "local", tr(en, "Локально", "Offline"), p.local)
+    } else if p.voice == "windows" {
+        h += tr(en, "<small>Язык задаёт раскладка Windows. Для распознавания используется онлайн-служба Windows.</small>", "<small>Windows uses the current keyboard language and its online speech service.</small>")
     }
     h += tr(en, "<hr><h3>Проекты</h3>", "<hr><h3>Projects</h3>");
     h += &toggle(

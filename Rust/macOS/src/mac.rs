@@ -371,7 +371,7 @@ impl Voice {
             }
             self.recording = false;
             let _: () = msg_send![self.rec, stop];
-            if j.p.voice == "whisper" {
+            if j.p.voice != "apple" {
                 let file = self.path.to_string_lossy().to_string();
                 thread::spawn(move || match transcribe(&j, &file) {
                     Ok(t) => voice_event(&j.stop, Event::Speech(t)),
@@ -449,6 +449,10 @@ pub fn whisper_exe() -> R<String> {
     fail("Не найден whisper-cli. Установите whisper.cpp и повторите запись.")
 }
 pub fn transcribe(j: &Job, file: &str) -> R<String> {
+    #[cfg(feature = "dictation")]
+    if j.p.voice == "tinyasr" {
+        return asr::recognize(file, &j.p.lang, &j.stop);
+    }
     let exe = whisper_exe()?;
     let mut cmd = command(&exe, Path::new(file).parent().ok_or("Нет папки аудио")?);
     cmd.args([
