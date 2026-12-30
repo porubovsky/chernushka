@@ -3,7 +3,7 @@ name="chernushka"
 version = "5.0.1"
 edition="2021"
 [features]
-default=["dictation"]
+default=[]
 dictation=["dep:tinyasr","dep:flate2"]
 [dependencies]
 tinyasr={path="vendor/tinyasr",optional=true}

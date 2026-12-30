@@ -1,6 +1,6 @@
 <p align="center"><img src="Artwork/Chernushka.png" width="100" alt="Chernushka"></p>
 
-<h1 align="center">Chernushka 5.0.1</h1>
+<h1 align="center">Chernushka Lite 5.0.1</h1>
 
 <p align="center"><a href="README.md">Русский</a> · <strong>English</strong></p>
 

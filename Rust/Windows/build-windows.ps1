@@ -2,7 +2,6 @@ param([switch]$Lite)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $target = 'x86_64-pc-windows-gnu'
-if (-not $Lite) { python ../models.py; if ($LASTEXITCODE -ne 0) { throw "Model download failed" } }
 $features = @()
 if ($Lite) { $features += '--no-default-features' }
 cargo build @features --target $target --release --locked

@@ -8,7 +8,6 @@ cp Info.plist "$app/Contents/"
 cp vendor/tinyasr/LICENSE "$app/Contents/Resources/TinyASR-LICENSE"
 cp vendor/tinyasr/LICENSE-SILERO "$app/Contents/Resources/"
 cp AppIcon.icns "$app/Contents/Resources/"
-if [[ "${2:-}" != lite ]]; then python3 ../models.py; fi
 flags=()
 if [[ "${2:-}" == lite ]]; then flags+=(--no-default-features); fi
 for arch in x86_64 aarch64; do
